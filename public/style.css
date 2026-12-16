@@ -1889,9 +1889,27 @@ ul.chk li.warn { color: var(--warn, #f5c451); }
   max-height: calc(100vh - 24px);
   overflow: auto;
 }
-.tour-tip-head { display: flex; align-items: baseline; gap: 8px; }
+.tour-tip-head { display: flex; align-items: baseline; gap: 8px; padding-right: 24px; }
 .tour-tip-head b { font-size: 14.5px; }
-.tour-step { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+.tour-step { margin-left: auto; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+/* 右上角的 ×：任何时候一点就关，不用一路点到最后 */
+.tour-x {
+  position: absolute; top: 6px; right: 6px;
+  width: 26px; height: 26px; line-height: 1;
+  display: grid; place-items: center;
+  border: 0; border-radius: 8px; background: transparent;
+  color: var(--muted); font-size: 19px; cursor: pointer;
+}
+.tour-x:hover { background: rgba(255, 255, 255, .1); color: var(--text, #fff); }
+body.theme-light .tour-x:hover { background: rgba(0, 0, 0, .07); color: #1a2028; }
+/* 「跳过」做成明确的文字按钮，别跟旁边的上一步/下一步混在一起 */
+.tour-skip {
+  border: 0; background: transparent; padding: 2px 0;
+  color: var(--muted); font-size: 12.5px; cursor: pointer;
+  text-decoration: underline; text-underline-offset: 3px;
+}
+.tour-skip:hover { color: var(--text, #e8e6e1); }
+body.theme-light .tour-skip:hover { color: #1a2028; }
 .tour-tip-text { margin-top: 8px; color: var(--text, inherit); opacity: .92; }
 .tour-tip-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .tour-spacer { flex: 1; }

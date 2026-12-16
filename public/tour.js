@@ -76,10 +76,14 @@
     tip = document.createElement('div');
     tip.className = 'tour-tip';
     tip.innerHTML = `
-      <div class="tour-tip-head"><b id="tourTitle"></b><span id="tourStep" class="tour-step"></span></div>
+      <div class="tour-tip-head">
+        <b id="tourTitle"></b>
+        <span id="tourStep" class="tour-step"></span>
+        <button class="tour-x" type="button" id="tourClose" title="关闭新手引导（Esc）" aria-label="关闭新手引导">×</button>
+      </div>
       <div class="tour-tip-text" id="tourText"></div>
       <div class="tour-tip-actions">
-        <button class="btn small ghost" type="button" id="tourSkip">跳过</button>
+        <button class="tour-skip" type="button" id="tourSkip">跳过，我知道了</button>
         <span class="tour-spacer"></span>
         <button class="btn small ghost" type="button" id="tourPrev">上一步</button>
         <button class="btn small primary" type="button" id="tourNext">下一步</button>
@@ -89,6 +93,7 @@
     document.body.appendChild(tip);
 
     mask.addEventListener('click', (e) => e.stopPropagation());
+    tip.querySelector('#tourClose').addEventListener('click', close);
     tip.querySelector('#tourSkip').addEventListener('click', close);
     tip.querySelector('#tourPrev').addEventListener('click', () => go(idx - 1));
     tip.querySelector('#tourNext').addEventListener('click', () => {
