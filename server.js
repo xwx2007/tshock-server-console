@@ -49,7 +49,7 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
