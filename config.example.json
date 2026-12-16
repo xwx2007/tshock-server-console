@@ -1,0 +1,41 @@
+{
+  "panelPort": 8791,
+  "panelHost": "0.0.0.0",
+  "panelPassword": "换成你自己的密码",
+  "tshock": {
+    "host": "127.0.0.1",
+    "serverPort": 7777,
+    "restPort": 7878,
+    "dir": "",
+    "token": "",
+    "mode": "auto"
+  },
+  "paths": {
+    "worlds": "",
+    "players": "",
+    "plugins": "",
+    "backups": "data/backups"
+  },
+  "vanilla": {
+    "enabled": true,
+    "dir": "",
+    "exe": "TerrariaServer.exe",
+    "configFile": "serverconfig.txt",
+    "port": 7778
+  },
+  "ai": {
+    "enabled": false,
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "",
+    "permission": "confirm"
+  },
+  "engine": {
+    "url": "",
+    "sha256": ""
+  },
+  "update": {
+    "feed": ""
+  },
+  "onboarded": false
+}

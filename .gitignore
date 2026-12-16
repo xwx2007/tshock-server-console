@@ -1,0 +1,35 @@
+# 依赖与运行时（体积大，不进仓库）
+runtime/
+agent-runtime/
+node_modules/
+
+# 本机运行数据：玩家缓存、审计日志、备份、模型列表
+/data/
+
+# 含面板密码 / API Key / REST token，绝对不能提交
+config.json
+config.local.json
+*.credentials.yaml
+
+# 打包产物
+dist/
+*.7z
+*.zip
+*.exe
+!build.ps1
+
+# 编辑器与本地工具
+.vscode/
+.idea/
+.claude/
+*.log
+Thumbs.db
+desktop.ini
+# 随包分发的小组件要进仓库（上面 *.exe 会把它们误伤）
+!bin/winpty/winpty.exe
+!bin/winpty/winpty-agent.exe
+# 前端数据表要进仓库（上面的 /data/ 只挡根目录的运行时数据）
+!/public/data/
+
+# 本机工作记录：含真实路径与测试细节，不进仓库
+docs/改动记录-*.md

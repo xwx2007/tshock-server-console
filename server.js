@@ -1,0 +1,3863 @@
+'use strict';
+/**
+ * 服务器控制台 · 泰拉瑞亚 TShock 网页管理面板
+ * 零依赖 Node 服务：静态页面 + TShock REST 代理 + 存档备份
+ *
+ * 启动：node server.js  [--demo] [--port 8787]
+ */
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+
+const { TShockClient } = require('./lib/rest');
+const store = require('./lib/files');
+const demo = require('./lib/demo');
+const { Store } = require('./lib/store');
+const proc = require('./lib/proc');
+const vanilla = require('./lib/vanilla');
+const detect = require('./lib/detect');
+const { Translator } = require('./lib/translate');
+const { AI } = require('./lib/ai');
+const { Agent } = require('./lib/agent');
+const dialog = require('./lib/dialog');
+const netlan = require('./lib/netlan');
+const access = require('./lib/access');
+const endpoints = require('./lib/aiendpoints');
+const probeAll = require('./lib/aiprobe');
+const diag = require('./lib/diag');
+const updater = require('./lib/update');
+const { createManager } = require('./lib/panelplugins');
+
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DATA_DIR = path.join(ROOT, 'data');
+const CONFIG_PATH = path.join(ROOT, 'config.json');
+const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
+const VERSION = '1.1.0';
+
+/* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
+const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
+function logLine(tag, text) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    // 跨天就换文件名，只留 14 天；同一天超过 2MB 再 .1 轮转。
+    // 这样「上周三的日志」不会被今天刷掉，用户翻旧账有东西可翻。
+    try {
+      const st = fs.statSync(PANEL_LOG);
+      const day = new Date(st.mtimeMs).toISOString().slice(0, 10);
+      const today = new Date().toISOString().slice(0, 10);
+      if (day !== today) fs.renameSync(PANEL_LOG, path.join(DATA_DIR, `panel-${day}.log`));
+      else if (st.size > 2 * 1024 * 1024) fs.renameSync(PANEL_LOG, PANEL_LOG + '.1');
+    } catch {
+      /* 第一次写，没有旧文件 */
+    }
+    fs.appendFileSync(PANEL_LOG, `[${new Date().toISOString()}] [${tag}] ${text}\n`, 'utf8');
+    const olds = fs
+      .readdirSync(DATA_DIR)
+      .filter((f) => /^panel-\d{4}-\d{2}-\d{2}\.log$/.test(f))
+      .sort();
+    while (olds.length > 14) {
+      try {
+        fs.unlinkSync(path.join(DATA_DIR, olds.shift()));
+      } catch {
+        break;
+      }
+    }
+  } catch {
+    /* 日志都写不了就算了，别二次抛 */
+  }
+}
+process.on('uncaughtException', (e) => {
+  logLine('uncaught', (e && (e.stack || e.message)) || String(e));
+  try {
+    console.error('[未捕获异常，已记录并继续运行]', e && e.message);
+  } catch {
+    /* ignore */
+  }
+});
+process.on('unhandledRejection', (e) => {
+  logLine('reject', (e && (e.stack || e.message)) || String(e));
+});
+
+const CLI = parseArgs(process.argv.slice(2));
+
+/* ------------------------------------------------------------------ */
+/* 配置                                                                */
+/* ------------------------------------------------------------------ */
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--demo') out.demo = true;
+    else if (a === '--port') out.port = Number(argv[++i]);
+    else if (a === '--password') out.password = argv[++i];
+  }
+  return out;
+}
+
+function randomPassword() {
+  // 去掉容易看错的 0/O/1/l/I
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  let s = '';
+  const bytes = crypto.randomBytes(8);
+  for (let i = 0; i < 8; i++) s += alphabet[bytes[i] % alphabet.length];
+  return s;
+}
+
+function loadConfig() {
+  let cfg = null;
+  try {
+    cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  } catch {
+    cfg = null;
+  }
+  const fresh = !cfg;
+  cfg = cfg || {};
+  cfg.panelPort = Number(cfg.panelPort || CLI.port || 8787);
+  // 默认放开到局域网：这个面板是给「自己手机、自己另一台电脑、远程桌面」开的，
+  // 只绑 127.0.0.1 的话人在外面就完全进不来。密码默认是随机的强密码，
+  // 真要收紧成只本机，设置页「面板安全」里一键切回 127.0.0.1。
+  cfg.panelHost = String(cfg.panelHost || '0.0.0.0');
+  cfg.panelPassword = cfg.panelPassword || CLI.password || randomPassword();
+  // 面板密码开关：关掉之后打开页面直接进，不用输密码（家里自用方便）
+  // 但「开到局域网 + 不要密码」等于把服务器交给整个网段，所以这种组合下面会被强制打开
+  cfg.panelPasswordEnabled = cfg.panelPasswordEnabled !== false;
+  if (!cfg.panelPasswordEnabled && String(cfg.panelHost) !== '127.0.0.1') {
+    cfg.panelPasswordEnabled = true;
+    console.log('[面板] 监听范围是局域网却关着密码，已自动把密码打开（不然同网段谁都能管这台服）');
+  }
+  cfg.tshock = Object.assign({ host: '127.0.0.1', restPort: 7878, serverPort: 7777, token: '', mode: 'auto', dir: '' }, cfg.tshock || {});
+  cfg.paths = Object.assign({ worlds: '', players: '', plugins: '', backups: path.join(DATA_DIR, 'backups') }, cfg.paths || {});
+  cfg.autoBackup = Object.assign({ enabled: true, everyHours: 6, keep: 12 }, cfg.autoBackup || {});
+  cfg.ai = Object.assign(
+    {
+      enabled: false,
+      baseUrl: '',
+      apiKey: '',
+      model: '',
+      timeoutMs: 60000,
+      temperature: 0.3,
+      // 代理的权限档位：readonly 只查 / confirm 改要确认 / full 全放行
+      permission: 'confirm',
+      maxSteps: 8,
+      // 自动选优：定时把网关下所有模型测一遍，自动切到最快可用的那个
+      autoBest: true,
+      autoBestEveryMin: 180,
+      autoBestAt: 0,
+    },
+    cfg.ai || {}
+  );
+  cfg.pollMs = Number(cfg.pollMs || 5000);
+  // AI 引擎（1.2 GB）永远不打进主包：这里只存下载源，装没装看目录
+  // 更新检查：feed 留空＝关掉（本地自用不发版就不该有网络请求）
+  cfg.update = Object.assign({ feed: '', accept: 'stable' }, cfg.update || {});
+  // 首启向导走过一次就不再弹（用户在设置里能重新打开）
+  cfg.onboarded = !!cfg.onboarded;
+  // 原版服（1.4.6+ 官方跨平台）：TShock 跟不上版本时，手机/PC 同版本可以连这个
+  cfg.vanilla = Object.assign(
+    { enabled: true, dir: '', exe: 'TerrariaServer.exe', configFile: 'serverconfig.txt', port: 7778 },
+    cfg.vanilla || {}
+  );
+  if (!cfg.vanilla.dir) {
+    const guess = path.join(path.dirname(ROOT), 'Terraria-1.4.6.2-Server');
+    if (fs.existsSync(guess)) cfg.vanilla.dir = guess;
+  }
+  if (CLI.demo) cfg.tshock.mode = 'demo';
+  if (!cfg.paths.backups) cfg.paths.backups = path.join(DATA_DIR, 'backups');
+  // 打包成 exe 换台机器后，写死的盘符路径会全指错。
+  // 配置里写相对路径时一律按面板根目录解析；写绝对路径就原样用。
+  const resolvePath = (p) => (!p ? p : path.isAbsolute(p) ? p : path.resolve(ROOT, p));
+  cfg.tshock.dir = resolvePath(cfg.tshock.dir);
+  cfg.vanilla.dir = resolvePath(cfg.vanilla.dir);
+  cfg.paths.worlds = resolvePath(cfg.paths.worlds);
+  cfg.paths.players = resolvePath(cfg.paths.players);
+  cfg.paths.plugins = resolvePath(cfg.paths.plugins);
+  cfg.paths.backups = resolvePath(cfg.paths.backups);
+  store.ensureDir(cfg.paths.backups);
+  if (fresh) fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+  return cfg;
+}
+
+let config = loadConfig();
+let panelPlugins = null; // 面板原生插件（worker 线程），initPanelPlugins() 里创建
+let client = new TShockClient(config.tshock);
+
+function saveConfig() {
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
+  client = new TShockClient(config.tshock);
+}
+
+function initPanelPlugins() {
+  panelPlugins = createManager({
+    root: ROOT,
+    log: logLine,
+    state: async () => {
+      let running = false;
+      let players = 0;
+      let world = '';
+      try {
+        const st = await proc.status(config.tshock.dir || '', {
+          host: config.tshock.host || '127.0.0.1',
+          restPort: Number(config.tshock.restPort || 7878),
+          serverPort: Number(config.tshock.serverPort || 7777),
+        });
+        running = !!st.running;
+        world = st.world || '';
+      } catch {
+        /* 服务端没配也算正常 */
+      }
+      try {
+        const rr = await callTs('/v2/server/status', { players: true });
+        if (rr.ok && rr.data) players = Number(rr.data.playercount || 0);
+      } catch {
+        /* REST 没通就是 0 */
+      }
+      return { running, players, world, port: Number(config.tshock.serverPort || 7777), mode: currentMode() };
+    },
+  });
+  panelPlugins.startAll();
+  return panelPlugins;
+}
+
+/**
+ * 用记住的账号密码换一张新令牌。
+ * 为什么要这个：TShock 的 REST 令牌只活在**当前服务器进程**里，服务器一重启就全失效，
+ * 以前每次重启完都得手动去「设置」里再点一次连接。现在有凭据就自动续。
+ */
+async function refreshToken() {
+  const user = String(config.tshock.user || '').trim();
+  const secret = config.tshock.secret ? Buffer.from(config.tshock.secret, 'base64').toString('utf8') : '';
+  if (!user || !secret) return { ok: false, error: '没记住 TShock 账号密码：去「设置」里连接一次，之后重启服务器会自动续令牌' };
+  const { host, restPort } = config.tshock;
+  const url = `http://${host}:${restPort}/v2/token/create?username=${encodeURIComponent(user)}&password=${encodeURIComponent(secret)}`;
+  try {
+    const r = await fetch(url, { headers: { 'User-Agent': 'tshock-plaza' }, signal: AbortSignal.timeout(8000) });
+    const text = await r.text();
+    if (r.status === 401) return { ok: false, error: '记住的账号密码不对了，去「设置」里重连一次' };
+    if (!r.ok) return { ok: false, error: `换令牌失败：HTTP ${r.status}` };
+    let j = null;
+    try {
+      j = JSON.parse(text);
+    } catch {
+      /* ignore */
+    }
+    const token = (j && (j.token || (j.response && j.response.token))) || '';
+    if (!token) return { ok: false, error: '换令牌失败：TShock 没返回 token' };
+    config.tshock.token = token;
+    saveConfig();
+    return { ok: true };
+  } catch (err) {
+    const code = (err && err.cause && err.cause.code) || '';
+    return { ok: false, error: `换令牌失败：${code || (err && err.message) || err}` };
+  }
+}
+
+let lastAutoRefresh = 0;
+async function autoRefreshToken() {
+  if (!config.tshock.user || !config.tshock.secret) return false;
+  if (Date.now() - lastAutoRefresh < 10000) return false;
+  lastAutoRefresh = Date.now();
+  const r = await refreshToken();
+  return !!r.ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* 会话                                                                */
+/* ------------------------------------------------------------------ */
+
+const sessions = new Map(); // sid -> {expires, ip}
+const SESSION_TTL = 12 * 60 * 60 * 1000;
+
+function createSession(ip) {
+  const sid = crypto.randomBytes(24).toString('hex');
+  sessions.set(sid, { expires: Date.now() + SESSION_TTL, ip });
+  return sid;
+}
+
+function getSession(req) {
+  const cookies = parseCookies(req.headers.cookie || '');
+  const sid = cookies.plaza_sid;
+  if (!sid) return null;
+  const s = sessions.get(sid);
+  if (!s) return null;
+  if (s.expires < Date.now()) {
+    sessions.delete(sid);
+    return null;
+  }
+  return { sid, ...s };
+}
+
+function parseCookies(str) {
+  const out = {};
+  str.split(';').forEach((part) => {
+    const idx = part.indexOf('=');
+    if (idx < 0) return;
+    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  });
+  return out;
+}
+
+function passwordOk(input) {
+  const a = Buffer.from(String(input || ''));
+  const b = Buffer.from(String(config.panelPassword || ''));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/** 面板密码是否生效（关掉之后接口不再要登录态） */
+function passwordOn() {
+  return config.panelPasswordEnabled !== false;
+}
+
+/* ------------------------------------------------------------------ */
+/* 审计日志                                                            */
+/* ------------------------------------------------------------------ */
+
+function audit(req, action, detail, result) {
+  const line = JSON.stringify({
+    at: Date.now(),
+    ip: (req && req.socket && req.socket.remoteAddress) || '',
+    action,
+    detail: detail || null,
+    result: result === undefined ? null : result
+  });
+  try {
+    // 超过 2MB 就转存一份（只留最近一份旧文件），不然这个文件会一直长
+    try {
+      const st = fs.statSync(AUDIT_PATH);
+      if (st.size > 2 * 1024 * 1024) {
+        fs.renameSync(AUDIT_PATH, AUDIT_PATH + '.1');
+      }
+    } catch {
+      /* 文件还不存在 */
+    }
+    fs.appendFileSync(AUDIT_PATH, line + '\n', 'utf8');
+  } catch {
+    /* 审计失败不影响主流程 */
+  }
+}
+
+function readAudit(limit = 200) {
+  try {
+    const lines = fs.readFileSync(AUDIT_PATH, 'utf8').trim().split('\n');
+    return lines
+      .slice(-limit)
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 连接状态                                                            */
+/* ------------------------------------------------------------------ */
+
+const conn = { connected: false, checkedAt: 0, error: '', latency: null, mode: 'live' };
+
+function currentMode() {
+  if (config.tshock.mode === 'demo') return 'demo';
+  if (!config.tshock.token) return 'live';
+  return 'live';
+}
+
+async function callTs(pathname, params) {
+  if (currentMode() === 'demo') {
+    return demoCall(pathname, params);
+  }
+  if (!config.tshock.token) {
+    return {
+      ok: false,
+      status: 0,
+      error: '还没有配置 REST 令牌。点右上角「连接服务器」，用管理员账号密码换一个令牌，或在下方设置里填 ApplicationRestTokens。',
+      data: null
+    };
+  }
+  const result = await client.call(pathname, params);
+  conn.connected = !!result.ok;
+  conn.checkedAt = Date.now();
+  conn.error = result.ok ? '' : result.error || '';
+  conn.latency = result.ms;
+  return result;
+}
+
+function demoCall(pathname, params = {}) {
+  switch (pathname) {
+    case '/v2/server/status':
+      return demo.status();
+    case '/world/read':
+      return demo.world();
+    case '/v2/players/list':
+    case '/lists/players':
+      return demo.players();
+    case '/v3/players/read':
+    case '/v2/players/read':
+      return demo.player(params.player);
+    case '/v2/users/list':
+      return demo.users();
+    case '/v2/groups/list':
+      return demo.groups();
+    case '/v2/groups/read':
+      return demo.group(params.group);
+    case '/v2/bans/list':
+      return demo.bans();
+    case '/v3/server/rawcmd':
+      return demo.rawcmd(params.cmd || '');
+    case '/v2/world/save':
+      return { ok: true, data: { response: '世界已保存（演示）', _demo: true } };
+    case '/v2/world/butcher':
+      return { ok: true, data: { response: '已清理 NPC（演示）', _demo: true } };
+    case '/world/meteor':
+      return { ok: true, data: { response: '陨石即将落下（演示）', _demo: true } };
+    default:
+      return { ok: true, data: { response: `[演示模式] ${pathname} 已执行`, _demo: true } };
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP 工具                                                           */
+/* ------------------------------------------------------------------ */
+
+function sendJson(res, status, obj) {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function readBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('请求体不是合法 JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function fileKindDir(kind) {
+  if (kind === 'worlds') return config.paths.worlds;
+  if (kind === 'players') return config.paths.players;
+  return '';
+}
+
+function extOf(kind) {
+  return kind === 'worlds' ? store.WORLD_EXT : store.PLAYER_EXT;
+}
+
+/* ------------------------------------------------------------------ */
+/* 路由                                                                */
+/* ------------------------------------------------------------------ */
+
+const routes = [];
+function route(method, pathname, handler, opts = {}) {
+  routes.push({ method, pathname, handler, auth: opts.auth !== false });
+}
+
+/* ---- 公开 ---- */
+route('POST', '/api/login', async (req, res) => {
+  const body = await readBody(req);
+  if (!passwordOk(body.password)) {
+    audit(req, 'login.fail', { ip: (req.socket && req.socket.remoteAddress) || '' }, 'bad-password');
+    return sendJson(res, 401, { ok: false, error: '面板密码不正确' });
+  }
+  const sid = createSession(req.socket.remoteAddress || '');
+  res.setHeader('Set-Cookie', `plaza_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL / 1000}`);
+  audit(req, 'login.ok', null, 'ok');
+  sendJson(res, 200, { ok: true });
+}, { auth: false });
+
+route('GET', '/api/info', async (req, res) => {
+  const session = getSession(req);
+  sendJson(res, 200, {
+    ok: true,
+    version: VERSION,
+    needsLogin: passwordOn() && !session,
+    passwordEnabled: passwordOn(),
+    mode: currentMode(),
+    tshock: {
+      host: config.tshock.host,
+      restPort: config.tshock.restPort,
+      hasToken: !!config.tshock.token,
+      mode: config.tshock.mode,
+      // 前端靠这个判断「服务端装好没」——之前没带，开服台永远显示“还没配好服务端”
+      dir: config.tshock.dir || '',
+      hasDir: !!(config.tshock.dir && fs.existsSync(config.tshock.dir)),
+    },
+    paths: config.paths,
+    panelPort: config.panelPort,
+    panelHost: config.panelHost,
+    lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
+    pollMs: config.pollMs
+  });
+}, { auth: false });
+
+/* ---- 面板会话 ---- */
+route('POST', '/api/logout', async (req, res) => {
+  const session = getSession(req);
+  if (session) sessions.delete(session.sid);
+  res.setHeader('Set-Cookie', 'plaza_sid=; Path=/; Max-Age=0');
+  sendJson(res, 200, { ok: true });
+});
+
+route('POST', '/api/password', async (req, res) => {
+  const body = await readBody(req);
+  if (!body.password || String(body.password).length < 4) return sendJson(res, 400, { ok: false, error: '新密码至少 4 位' });
+  config.panelPassword = String(body.password);
+  saveConfig();
+  audit(req, 'panel.password', null, 'ok');
+  sendJson(res, 200, { ok: true });
+});
+
+/**
+ * 面板密码开关。
+ * 关掉 = 打开页面直接进（本机自用方便）；打开 = 回到要输密码。
+ * 打开时顺手把其它会话踢掉，免得之前免密进来的人还挂着。
+ */
+route('POST', '/api/password/enabled', async (req, res) => {
+  const body = await readBody(req);
+  const on = !!body.enabled;
+  const me = getSession(req);
+  if (!on && String(config.panelHost) !== '127.0.0.1') {
+    return sendJson(res, 409, {
+      ok: false,
+      error: '面板现在对整个局域网开着，不能关密码。要么先把「监听范围」改成「只有本机」，要么就留着密码。'
+    });
+  }
+  config.panelPasswordEnabled = on;
+  saveConfig();
+  let kicked = 0;
+  if (on) {
+    for (const [sid] of sessions) {
+      if (me && sid === me.sid) continue;
+      sessions.delete(sid);
+      kicked++;
+    }
+  }
+  audit(req, 'panel.passwordSwitch', { enabled: on, kicked }, 'ok');
+  sendJson(res, 200, { ok: true, enabled: on, kicked });
+});
+
+/** 关掉密码时给前端一句实话：现在谁能碰到这个端口，谁就能管这台服 */
+route('GET', '/api/password/state', async (req, res) => {
+  sendJson(res, 200, {
+    ok: true,
+    enabled: passwordOn(),
+    hasPassword: !!config.panelPassword,
+    lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
+    host: config.panelHost
+  });
+});
+
+/* ---- 连接管理 ---- */
+route('POST', '/api/connect', async (req, res) => {
+  const body = await readBody(req);
+  if (body.host) config.tshock.host = String(body.host).trim();
+  if (body.restPort) config.tshock.restPort = Number(body.restPort) || 7878;
+  if (body.token !== undefined) config.tshock.token = String(body.token).trim();
+  if (body.mode) config.tshock.mode = body.mode === 'demo' ? 'demo' : 'auto';
+  saveConfig();
+  const test = config.tshock.mode === 'demo' ? { ok: true, data: { response: '演示模式' } } : await client.call('/tokentest').catch(() => ({ ok: false }));
+  audit(req, 'connect', { host: config.tshock.host, restPort: config.tshock.restPort, mode: config.tshock.mode }, test.ok ? 'ok' : test.error);
+  sendJson(res, 200, { ok: true, tested: !!test.ok, message: test.ok ? '连接正常' : test.error || '连接失败', mode: currentMode() });
+});
+
+route('POST', '/api/token', async (req, res) => {
+  const body = await readBody(req);
+  if (!body.username || !body.password) return sendJson(res, 400, { ok: false, error: '请填写 TShock 管理员账号和密码' });
+  const result = await client.call('/v2/token/create', { username: body.username, password: body.password });
+  const token = result.data && result.data.token;
+  if (!result.ok || !token) {
+    audit(req, 'token.create', { username: body.username }, 'fail');
+    return sendJson(res, 401, { ok: false, error: result.error || '账号或密码不对，或者该账号没有登录权限' });
+  }
+  config.tshock.token = token;
+  config.tshock.mode = 'auto';
+  saveConfig();
+  audit(req, 'token.create', { username: body.username }, 'ok');
+  sendJson(res, 200, { ok: true, token, message: '已获取令牌并保存' });
+});
+
+route('GET', '/api/state', async (req, res) => {
+  const mode = currentMode();
+  let status = null;
+  let world = null;
+  if (mode === 'demo') {
+    status = demo.status().data;
+    world = demo.world().data;
+    conn.connected = true;
+    conn.error = '';
+  } else if (config.tshock.token || (config.tshock.user && config.tshock.secret)) {
+    // 令牌可能在服务器重启后失效了，先试着自动续一张
+    const [s0, w0] = config.tshock.token
+      ? await Promise.all([callTs('/v2/server/status', { players: true, rules: false }), callTs('/world/read')])
+      : [{ ok: false }, { ok: false }];
+    let s = s0;
+    let w = w0;
+    if (!s0.ok && (await autoRefreshToken())) {
+      [s, w] = await Promise.all([callTs('/v2/server/status', { players: true, rules: false }), callTs('/world/read')]);
+    }
+    status = s.ok ? s.data : null;
+    world = w.ok ? w.data : null;
+    if (!s.ok) conn.connected = false;
+    if (!s.ok) conn.error = s.error;
+  } else {
+    conn.connected = false;
+    conn.error = '还没接入真服：先启动 TShock 服务器，再到「设置」里用账号换令牌';
+  }
+
+  const worlds = store.listFiles(config.paths.worlds, store.WORLD_EXT);
+  const players = store.listFiles(config.paths.players, store.PLAYER_EXT);
+
+  sendJson(res, 200, {
+    ok: true,
+    mode,
+    conn: { connected: conn.connected, error: conn.error, checkedAt: conn.checkedAt, latency: conn.latency },
+    status,
+    world,
+    files: {
+      worlds: { dir: config.paths.worlds, exists: worlds.exists, count: worlds.files.length, latest: worlds.files[0] || null },
+      players: { dir: config.paths.players, exists: players.exists, count: players.files.length, latest: players.files[0] || null }
+    },
+    backups: store.listBackups(config.paths.backups).slice(0, 8)
+  });
+});
+
+route('GET', '/api/status', async (req, res) => {
+  const r = await callTs('/v2/server/status', { players: true, rules: true });
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data, ms: r.ms } : { ok: false, error: r.error });
+});
+
+route('GET', '/api/world', async (req, res) => {
+  const r = await callTs('/world/read');
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('GET', '/api/players', async (req, res) => {
+  const r = await callTs('/v2/players/list');
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('GET', '/api/player', async (req, res, url) => {
+  const name = url.searchParams.get('name');
+  if (!name) return sendJson(res, 400, { ok: false, error: '缺少玩家名' });
+  let r = await callTs('/v3/players/read', { player: name });
+  if (!r.ok) {
+    const fallback = await callTs('/v2/players/read', { player: name });
+    if (fallback.ok) r = fallback;
+  }
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/cmd', async (req, res) => {
+  const body = await readBody(req);
+  const cmd = String(body.cmd || '').trim();
+  if (!cmd) return sendJson(res, 400, { ok: false, error: '命令不能为空' });
+  const r = await callTs('/v3/server/rawcmd', { cmd });
+  audit(req, 'console.cmd', { cmd }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/broadcast', async (req, res) => {
+  const body = await readBody(req);
+  const msg = String(body.msg || '').trim();
+  if (!msg) return sendJson(res, 400, { ok: false, error: '广播内容不能为空' });
+  const r = currentMode() === 'demo' ? demo.broadcast({ msg }) : await callTs('/v2/server/broadcast', { msg });
+  audit(req, 'server.broadcast', { msg }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/server/reload', async (req, res) => {
+  const r = await callTs('/v3/server/reload');
+  audit(req, 'server.reload', null, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('GET', '/api/server/rules', async (req, res) => {
+  const r = await callTs('/v3/server/rules');
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+/* ---- 真服务器进程（本机 TShock.Server.exe） ---- */
+
+route('GET', '/api/server/proc', async (req, res) => {
+  const dir = config.tshock.dir || '';
+  const st = await proc.status(dir, {
+    host: config.tshock.host || '127.0.0.1',
+    restPort: Number(config.tshock.restPort || 7878),
+    serverPort: Number(config.tshock.serverPort || 7777),
+  });
+  sendJson(res, 200, { ok: true, data: st, mode: currentMode() });
+});
+
+route('GET', '/api/server/proc/files', async (req, res) => {
+  const dir = config.tshock.dir || '';
+  const worldsDir = config.paths.worlds || (dir ? path.join(dir, 'Worlds') : '');
+  const list = worldsDir ? store.listFiles(worldsDir, store.WORLD_EXT) : { exists: false, files: [] };
+  sendJson(res, 200, { ok: true, data: { worldsDir, worlds: list.files } });
+});
+
+route('POST', '/api/server/proc/launch', async (req, res) => {
+  const body = await readBody(req);
+  const dir = body.dir || config.tshock.dir || '';
+  const creating = !!body.createWorld;
+  const st = await proc.status(dir, {
+    host: config.tshock.host || '127.0.0.1',
+    restPort: Number(config.tshock.restPort || 7878),
+    serverPort: Number(config.tshock.serverPort || 7777),
+  });
+  if (st.running) {
+    return sendJson(res, 409, {
+      ok: false,
+      error: '服务器已经在跑了，别再开一个（会抢 7777 端口）。要换世界先点「停止」。',
+      code: 'RUNNING',
+    });
+  }
+  try {
+    const name = String(body.name || '').trim();
+    const r = proc.launch(dir, {
+      port: Number(config.tshock.serverPort || 7777),
+      maxPlayers: Number(body.maxPlayers || 8),
+      worldPath: config.paths.worlds || path.join(dir, 'Worlds'),
+      createWorld: creating,
+      size: Number(body.size || 2),
+      diff: Number(body.diff || 1),
+      evil: Number(body.evil || 2),
+      name: name || 'Terraria',
+      seed: body.seed ? String(body.seed) : '',
+      seedType: body.seedType === undefined ? '1' : String(body.seedType),
+      debug: !!body.debug,
+    });
+    config.tshock.dir = dir;
+    saveConfig();
+    // 服务器起来后 7878 才可用，令牌又随进程重建，所以隔一会儿自动续几张试试
+    [8000, 18000, 32000, 50000].forEach((ms) => {
+      setTimeout(() => {
+        autoRefreshToken().catch(() => {});
+      }, ms);
+    });
+    audit(req, 'server.proc.launch', { dir, pid: r.pid, creating }, 'ok');
+    sendJson(res, 200, {
+      ok: true,
+      data: r,
+      note: creating
+        ? `开始生成世界「${name || 'Terraria'}」（PID ${r.pid}）。面板会自动替你回答菜单，进度打在下面的服务器输出里。中小世界通常几十秒到两分钟。`
+        : `已启动（PID ${r.pid}），服务器输出会实时打到下面的窗口。等它把世界载完、7878 起来，面板就能连了。`,
+    });
+  } catch (err) {
+    audit(req, 'server.proc.launch', { dir, code: err.code || '' }, err.message);
+    sendJson(res, err.code === 'ALREADY' ? 409 : 400, { ok: false, error: err.message, code: err.code || '' });
+  }
+});
+
+route('POST', '/api/server/proc/input', async (req, res) => {
+  const body = await readBody(req);
+  const line = String(body.line == null ? '' : body.line);
+  try {
+    proc.sendInput(line);
+    audit(req, 'server.proc.input', { line: line.slice(0, 120) }, 'ok');
+    sendJson(res, 200, { ok: true });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message, code: err.code || '' });
+  }
+});
+
+route('GET', '/api/server/proc/log', async (req, res, url) => {
+  const since = Number(url.searchParams.get('since') || 0);
+  const d = proc.log(since);
+  sendJson(res, 200, { ok: true, data: d });
+});
+
+route('POST', '/api/server/proc/window', async (req, res) => {
+  const dir = config.tshock.dir || '';
+  try {
+    const r = proc.openWindow(dir, {
+      port: Number(config.tshock.serverPort || 7777),
+      maxPlayers: 8,
+    });
+    audit(req, 'server.proc.window', { dir }, 'ok');
+    sendJson(res, 200, {
+      ok: true,
+      data: r,
+      note: '已开一个黑窗口。第一次没有存档时它会问你用哪个世界：敲 n 回车新建，再选大小 / 难度 / 邪恶 / 名字，等它把世界存到 Worlds 里。这个窗口也能看服务器输出，只是面板这边抓不到。',
+    });
+  } catch (err) {
+    audit(req, 'server.proc.window', { dir }, err.message);
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/server/proc/stop', async (req, res) => {
+  const body = await readBody(req);
+  const force = !!body.force;
+  // 先试优雅：REST 发 exit（它会先存档再关）
+  if (!force && config.tshock.token) {
+    const r = await callTs('/v3/server/rawcmd', { cmd: 'exit' }).catch(() => ({ ok: false }));
+    if (r && r.ok) {
+      // 坑：TShock 收到 exit 后有时会退回「选世界」菜单，进程不退、7878 还占着，
+      // 下次启动就会被端口冲突挡住。所以必须确认进程真没了，没退就强杀。
+      // 正常 exit 一秒内就退了，所以前 6 秒密查（400ms），不行再补两次慢查。
+      let left = 0;
+      const waits = [400, 400, 400, 400, 400, 400, 500, 600, 800, 1000];
+      for (const w of waits) {
+        await new Promise((done) => setTimeout(done, w));
+        left = (await proc.listProcs()).length;
+        if (!left) break;
+      }
+      if (!left) {
+        audit(req, 'server.proc.stop', { via: 'rest' }, 'ok');
+        return sendJson(res, 200, {
+          ok: true,
+          data: { via: 'rest', forced: false },
+          note: '服务器已关闭，世界已存档',
+        });
+      }
+      const kr = await proc.killAll();
+      audit(req, 'server.proc.stop', { via: 'rest+kill', left: left }, 'forced');
+      return sendJson(res, 200, {
+        ok: true,
+        data: Object.assign({ via: 'rest+kill', forced: true }, kr),
+        note: '它没自己退出（停在菜单里占着端口），已强制结束',
+      });
+    }
+  }
+  const r = await proc.killAll();
+  audit(req, 'server.proc.stop', { via: 'kill', ...r }, r.killed.length ? 'ok' : 'none');
+  sendJson(res, 200, {
+    ok: true,
+    data: r,
+    note: r.found.length ? `已强制结束 ${r.killed.length} 个进程` : '本来就没在跑，没找到 TShock.Server.exe',
+  });
+});
+
+route('POST', '/api/world/save', async (req, res) => {
+  const r = await callTs('/v2/world/save');
+  audit(req, 'world.save', null, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/world/butcher', async (req, res) => {
+  const r = await callTs('/v2/world/butcher');
+  audit(req, 'world.butcher', null, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/world/meteor', async (req, res) => {
+  const r = await callTs('/world/meteor');
+  audit(req, 'world.meteor', null, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/world/bloodmoon', async (req, res) => {
+  const body = await readBody(req);
+  const state = body.state ? 'true' : 'false';
+  const r = await callTs(`/world/bloodmoon/${state}`);
+  audit(req, 'world.bloodmoon', { state }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/world/autosave', async (req, res) => {
+  const body = await readBody(req);
+  const state = body.enabled ? 'true' : 'false';
+  const r = await callTs(`/v2/world/autosave/state/${state}`);
+  audit(req, 'world.autosave', { enabled: !!body.enabled }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/player/action', async (req, res) => {
+  const body = await readBody(req);
+  const map = {
+    kick: '/v2/players/kick',
+    ban: '/v2/players/ban',
+    kill: '/v2/players/kill',
+    mute: '/v2/players/mute',
+    unmute: '/v2/players/unmute'
+  };
+  const endpoint = map[body.action];
+  if (!endpoint) return sendJson(res, 400, { ok: false, error: '不支持的操作' });
+  if (!body.player) return sendJson(res, 400, { ok: false, error: '缺少玩家名' });
+  const r =
+    currentMode() === 'demo'
+      ? demo.playerAction(body)
+      : await callTs(endpoint, { player: body.player, reason: body.reason || '' });
+  audit(req, `player.${body.action}`, { player: body.player, reason: body.reason || '' }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+/* ---- 账号 ---- */
+route('GET', '/api/users', async (req, res) => {
+  const r = await callTs('/v2/users/list');
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/users/create', async (req, res) => {
+  const body = await readBody(req);
+  const r =
+    currentMode() === 'demo'
+      ? demo.userCreate(body)
+      : await callTs('/v2/users/create', { user: body.user, group: body.group || 'default', password: body.password });
+  audit(req, 'user.create', { user: body.user, group: body.group }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/users/update', async (req, res) => {
+  const body = await readBody(req);
+  const r =
+    currentMode() === 'demo'
+      ? demo.userUpdate(body)
+      : await callTs('/v2/users/update', { user: body.user, type: body.type || 'name', password: body.password, group: body.group });
+  audit(req, 'user.update', { user: body.user, group: body.group, password: body.password ? '***' : '' }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/users/destroy', async (req, res) => {
+  const body = await readBody(req);
+  const r =
+    currentMode() === 'demo'
+      ? demo.userDestroy(body)
+      : await callTs('/v2/users/destroy', { user: body.user, type: body.type || 'name' });
+  audit(req, 'user.destroy', { user: body.user }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+/* ---- 权限组 ---- */
+route('GET', '/api/groups', async (req, res) => {
+  const r = await callTs('/v2/groups/list');
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('GET', '/api/group', async (req, res, url) => {
+  const group = url.searchParams.get('name');
+  if (!group) return sendJson(res, 400, { ok: false, error: '缺少组名' });
+  const r = await callTs('/v2/groups/read', { group });
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/group/update', async (req, res) => {
+  const body = await readBody(req);
+  const r =
+    currentMode() === 'demo'
+      ? demo.groupUpdate(body)
+      : await callTs('/v2/groups/update', {
+          group: body.group,
+          parent: body.parent || '',
+          chatcolor: body.chatcolor || '',
+          permissions: body.permissions
+        });
+  audit(req, 'group.update', { group: body.group }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/group/create', async (req, res) => {
+  const body = await readBody(req);
+  const r = await callTs('/v2/groups/create', {
+    group: body.group,
+    parent: body.parent || '',
+    chatcolor: body.chatcolor || '',
+    permissions: body.permissions || ''
+  });
+  audit(req, 'group.create', { group: body.group }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/group/destroy', async (req, res) => {
+  const body = await readBody(req);
+  const r = await callTs('/v2/groups/destroy', { group: body.group });
+  audit(req, 'group.destroy', { group: body.group }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+/* ---- 封禁 ---- */
+route('GET', '/api/bans', async (req, res) => {
+  const r = await callTs('/v2/bans/list');
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/bans/create', async (req, res) => {
+  const body = await readBody(req);
+  if (!body.ip && !body.name) return sendJson(res, 400, { ok: false, error: 'IP 和名称至少填一个' });
+  const r =
+    currentMode() === 'demo'
+      ? demo.banCreate(body)
+      : await callTs('/bans/create', { ip: body.ip, name: body.name, reason: body.reason || '' });
+  audit(req, 'ban.create', { ip: body.ip, name: body.name }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/bans/destroy', async (req, res) => {
+  const body = await readBody(req);
+  const r =
+    currentMode() === 'demo'
+      ? demo.banDestroy(body)
+      : await callTs('/v2/bans/destroy', { ban: body.ban, type: body.type || 'name', caseinsensitive: 'false' });
+  audit(req, 'ban.destroy', { ban: body.ban, type: body.type }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+/* ---- 存档文件 ---- */
+route('GET', '/api/files', async (req, res, url) => {
+  const kind = url.searchParams.get('kind') === 'players' ? 'players' : 'worlds';
+  const listed = store.listFiles(fileKindDir(kind), extOf(kind));
+  sendJson(res, 200, { ok: true, kind, ...listed });
+});
+
+route('GET', '/api/files/download', async (req, res, url) => {
+  const kind = url.searchParams.get('kind') === 'players' ? 'players' : 'worlds';
+  const name = url.searchParams.get('name') || '';
+  const dir = fileKindDir(kind);
+  if (!dir) return sendJson(res, 400, { ok: false, error: '还没有配置存档目录' });
+  try {
+    const full = store.safeJoin(dir, name);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return sendJson(res, 404, { ok: false, error: '文件不存在' });
+    const stat = fs.statSync(full);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`
+    });
+    fs.createReadStream(full).pipe(res);
+    audit(req, 'file.download', { kind, name }, 'ok');
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+/* ---- 删除存档（世界 / 角色）：先进回收站，不硬删 ---- */
+route('POST', '/api/files/delete', async (req, res) => {
+  const body = await readBody(req);
+  const kind = body.kind === 'players' ? 'players' : 'worlds';
+  const name = String(body.name || '').trim();
+  if (!name || /[\\/]/.test(name) || name.includes('..')) return sendJson(res, 400, { ok: false, error: '文件名不合法' });
+  const dir = fileKindDir(kind);
+  if (!dir) return sendJson(res, 400, { ok: false, error: '还没有配置存档目录' });
+  let target = '';
+  try {
+    target = store.safeJoin(dir, name);
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: err.message });
+  }
+  if (!fs.existsSync(target)) return sendJson(res, 404, { ok: false, error: '文件不存在' });
+
+  // 服务器正开着的时候，删它正加载的那个世界等于白删：关服时会重新写回来
+  if (kind === 'worlds') {
+    const st = await proc.status(config.tshock.dir || '', {
+      host: config.tshock.host || '127.0.0.1',
+      restPort: Number(config.tshock.restPort || 7878),
+      serverPort: Number(config.tshock.serverPort || 7777)
+    });
+    if (st.running) {
+      const cur = String(st.worldFile || '').split(/[\\/]/).pop();
+      if (!cur) {
+        return sendJson(res, 409, { ok: false, error: '服务器正开着，但认不出它加载的是哪个世界。先「停止服务器」再删，免得关服时又把这个存档写回来' });
+      }
+      if (cur.toLowerCase() === name.toLowerCase()) {
+        return sendJson(res, 409, { ok: false, error: `服务器现在正用 ${cur} 跑，先停服再删（否则关服时会重新保存一份）` });
+      }
+    }
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const trashDir = path.join(__dirname, 'data', 'recycle', stamp);
+  try {
+    fs.mkdirSync(trashDir, { recursive: true });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: `建回收站失败：${err.message}` });
+  }
+  // 世界会带 .bak / .bak2 / .bak-20261215 这些兄弟文件，一起挪走
+  const wanted = [];
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (f === name) wanted.push(f);
+      else if (f.toLowerCase().startsWith(name.toLowerCase() + '.bak')) wanted.push(f);
+    }
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: `读目录失败：${err.message}` });
+  }
+  const moved = [];
+  for (const f of wanted) {
+    const src = path.join(dir, f);
+    const dst = path.join(trashDir, f);
+    try {
+      fs.renameSync(src, dst);
+      moved.push(f);
+    } catch (err) {
+      try {
+        fs.copyFileSync(src, dst);
+        fs.unlinkSync(src);
+        moved.push(f);
+      } catch (err2) {
+        audit(req, 'file.delete', { kind, name, moved }, err2.message);
+        return sendJson(res, 500, { ok: false, error: `${f} 挪不动：${err2.message}（已经挪走：${moved.join('、') || '无'}）`, moved, trash: trashDir });
+      }
+    }
+  }
+  audit(req, 'file.delete', { kind, name, moved }, 'ok');
+  sendJson(res, 200, { ok: true, moved, trash: trashDir });
+});
+
+/* ---- 备份 ---- */
+route('GET', '/api/backups', async (req, res) => {
+  sendJson(res, 200, { ok: true, backups: store.listBackups(config.paths.backups), root: config.paths.backups });
+});
+
+route('POST', '/api/backups/create', async (req, res) => {
+  const body = await readBody(req);
+  const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds : ['worlds', 'players'];
+  if (!config.paths.worlds && !config.paths.players) return sendJson(res, 400, { ok: false, error: '先在世界/角色页设置存档目录' });
+  const backup = store.createBackup({
+    backupRoot: config.paths.backups,
+    worldsDir: config.paths.worlds,
+    playersDir: config.paths.players,
+    kinds,
+    label: body.label || 'manual'
+  });
+  audit(req, 'backup.create', { name: backup.name, count: backup.copied.length }, 'ok');
+  sendJson(res, 200, { ok: true, backup: { name: backup.name, count: backup.copied.length } });
+});
+
+route('GET', '/api/backups/download', async (req, res, url) => {
+  const name = url.searchParams.get('name') || '';
+  try {
+    const buf = store.zipBackup(config.paths.backups, name);
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Length': buf.length,
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name + '.zip')}`
+    });
+    res.end(buf);
+    audit(req, 'backup.download', { name }, 'ok');
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/backups/restore', async (req, res) => {
+  const body = await readBody(req);
+  try {
+    const result = store.restoreFile({
+      backupRoot: config.paths.backups,
+      backupName: body.backup,
+      kind: body.kind === 'players' ? 'players' : 'worlds',
+      fileName: body.name,
+      worldsDir: config.paths.worlds,
+      playersDir: config.paths.players
+    });
+    audit(req, 'backup.restore', { backup: body.backup, kind: body.kind, name: body.name }, 'ok');
+    sendJson(res, 200, { ok: true, result });
+  } catch (err) {
+    audit(req, 'backup.restore', { backup: body.backup, kind: body.kind, name: body.name }, err.message);
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+/* ---- 插件广场 ---- */
+let storeEngineInstance = null;
+function storeEngine() {
+  if (!storeEngineInstance) storeEngineInstance = new Store({ dataDir: DATA_DIR, pluginsDir: config.paths.plugins || '' });
+  storeEngineInstance.pluginsDir = config.paths.plugins || '';
+  return storeEngineInstance;
+}
+
+route('GET', '/api/store', async (req, res, url) => {
+  const source = url.searchParams.get('source') || 'cn';
+  const q = url.searchParams.get('q') || '';
+  const force = url.searchParams.get('force') === '1';
+  const r = await storeEngine().list(source, { q, force });
+  sendJson(res, r.ok ? 200 : 502, r);
+});
+
+route('GET', '/api/store/installed', async (req, res) => {
+  sendJson(res, 200, { ok: true, ...storeEngine().installed() });
+});
+
+route('POST', '/api/store/toggle', async (req, res) => {
+  const body = await readBody(req);
+  const r = storeEngine().toggle(String(body.file || ''));
+  audit(req, 'plugin.toggle', { file: body.file, enabled: r.enabled }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/store/download', async (req, res) => {
+  const body = await readBody(req);
+  if (!body.url) return sendJson(res, 400, { ok: false, error: '缺少下载地址' });
+  let r;
+  try {
+    r = await storeEngine().download(String(body.url), String(body.name || ''));
+  } catch (err) {
+    r = { ok: false, error: '下载失败：' + err.message };
+  }
+  audit(req, 'plugin.download', { url: body.url, name: body.name || '' }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+/* ---- 插件包解压安装（下载 zip → 列出 dll → 勾选装进 ServerPlugins） ---- */
+
+/**
+ * 插件包下载任务表。
+ * 原来是「点一下 → 干等几十秒 → 才回结果」，中途既看不到进度也停不下来。
+ * 现在改成一个后台任务：立刻返回 jobId，前端轮询 /progress 画进度条，/cancel 能真掐断连接。
+ */
+const dlJobs = new Map(); // id -> job
+let dlSeq = 0;
+
+function newDlJob(url, name) {
+  const id = 'dl' + Date.now().toString(36) + (++dlSeq).toString(36);
+  const ac = new AbortController();
+  const job = {
+    id,
+    url,
+    name: name || url.split('/').pop() || '插件包',
+    status: 'running', // running | done | error | cancelled
+    via: '',
+    mirror: false,
+    bytes: 0,
+    total: 0,
+    files: null,
+    token: '',
+    error: '',
+    startedAt: Date.now(),
+    endedAt: 0,
+    ac
+  };
+  dlJobs.set(id, job);
+  // 只留最近 20 条，别无限长
+  if (dlJobs.size > 20) {
+    for (const [k, v] of dlJobs) {
+      if (dlJobs.size <= 20) break;
+      if (v.status !== 'running') dlJobs.delete(k);
+    }
+  }
+  return job;
+}
+
+function dlView(job) {
+  const now = job.endedAt || Date.now();
+  return {
+    id: job.id,
+    name: job.name,
+    status: job.status,
+    via: job.via,
+    mirror: job.mirror,
+    bytes: job.bytes,
+    total: job.total,
+    pct: job.total ? Math.min(100, Math.round((job.bytes / job.total) * 100)) : 0,
+    files: job.status === 'done' && job.files ? job.files.length : 0,
+    list: job.status === 'done' && job.files ? job.files : [],
+    token: job.status === 'done' ? job.token : '',
+    error: job.error,
+    ms: now - job.startedAt
+  };
+}
+
+async function runDlJob(job, signed) {
+  try {
+    const got = await storeEngine().fetchZipBuf(job.url, {
+      signal: job.ac.signal,
+      onProgress: (ev) => {
+        job.via = ev.via || job.via;
+        job.mirror = !!ev.mirror;
+        if (typeof ev.bytes === 'number') job.bytes = ev.bytes;
+        if (typeof ev.total === 'number' && ev.total > 0) job.total = ev.total;
+      }
+    });
+    if (got.cancelled) {
+      job.status = 'cancelled';
+      job.endedAt = Date.now();
+      audit(signed, 'plugin.unpack.cancel', { url: job.url }, 'cancelled');
+      return;
+    }
+    if (!got.ok) {
+      job.status = 'error';
+      job.error = got.error || '下载失败';
+      job.endedAt = Date.now();
+      audit(signed, 'plugin.unpack', { url: job.url }, job.error);
+      return;
+    }
+    job.via = got.via;
+    job.bytes = got.buf.length;
+    job.total = got.buf.length;
+    const r = storeEngine().stageZip(got.buf, job.name);
+    if (!r.ok) {
+      job.status = 'error';
+      job.error = r.error || '解压失败';
+      job.endedAt = Date.now();
+      audit(signed, 'plugin.unpack', { url: job.url }, job.error);
+      return;
+    }
+    job.status = 'done';
+    job.files = r.files;
+    job.token = r.token;
+    job.endedAt = Date.now();
+    audit(signed, 'plugin.unpack', { url: job.url, files: r.files.length, via: got.via }, 'ok');
+  } catch (err) {
+    job.status = job.ac.signal.aborted ? 'cancelled' : 'error';
+    job.error = job.ac.signal.aborted ? '已取消下载' : (err && err.message) || String(err);
+    job.endedAt = Date.now();
+  }
+}
+
+route('POST', '/api/store/unpack', async (req, res) => {
+  const body = await readBody(req);
+  const url = String(body.url || '').trim();
+  if (!url) return sendJson(res, 400, { ok: false, error: '缺少下载地址' });
+  // 同一时间只跑一个，避免双击开出两条下载把网速和暂存目录都搞乱
+  for (const [, j] of dlJobs) {
+    if (j.status === 'running') return sendJson(res, 409, { ok: false, error: '已经有一个插件包在下了，先等它完或点取消', running: j.id });
+  }
+  const job = newDlJob(url, String(body.name || ''));
+  runDlJob(job, req);
+  sendJson(res, 200, { ok: true, job: dlView(job) });
+});
+
+route('GET', '/api/store/unpack/progress', async (req, res, url) => {
+  const id = String((url && url.searchParams.get('id')) || '');
+  const job = dlJobs.get(id);
+  if (!job) return sendJson(res, 404, { ok: false, error: '这个下载任务已经不在了' });
+  sendJson(res, 200, { ok: true, job: dlView(job) });
+});
+
+route('POST', '/api/store/unpack/cancel', async (req, res) => {
+  const body = await readBody(req);
+  const job = dlJobs.get(String(body.id || ''));
+  if (!job) return sendJson(res, 404, { ok: false, error: '这个下载任务已经不在了' });
+  if (job.status !== 'running') return sendJson(res, 200, { ok: true, job: dlView(job) });
+  job.status = 'cancelled';
+  job.error = '已取消下载';
+  job.endedAt = Date.now();
+  try {
+    job.ac.abort();
+  } catch {
+    /* 已经结束了 */
+  }
+  audit(req, 'plugin.unpack.cancel', { url: job.url }, 'user');
+  sendJson(res, 200, { ok: true, job: dlView(job) });
+});
+
+route('POST', '/api/store/unpack-local', async (req, res) => {
+  const body = await readBody(req);
+  const r = storeEngine().stageLocalZip(String(body.path || ''));
+  audit(req, 'plugin.unpackLocal', { path: body.path || '', files: r.ok ? r.files.length : 0 }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/store/install-staged', async (req, res) => {
+  const body = await readBody(req);
+  const r = storeEngine().installStaged(String(body.token || ''), body.files);
+  audit(req, 'plugin.installStaged', { token: body.token, files: body.files }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/store/install-dll', async (req, res) => {
+  const body = await readBody(req);
+  const r = storeEngine().installLocalDll(String(body.path || ''));
+  audit(req, 'plugin.installDll', { path: body.path || '' }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+/** 弹出系统「打开文件」对话框，选 zip 或 dll（浏览器拿不到真实路径，只能借本机对话框） */
+route('POST', '/api/store/pick-file', async (req, res) => {
+  const body = await readBody(req);
+  const kind = String(body.kind || 'zip') === 'dll' ? 'dll' : 'zip';
+  const filter = kind === 'dll' ? '插件 (*.dll)|*.dll|所有文件 (*.*)|*.*' : '插件包 (*.zip)|*.zip|所有文件 (*.*)|*.*';
+  const start = config.paths.plugins || ROOT;
+  const r = await dialog.pickFile({ data: DATA_DIR }, start, { title: kind === 'dll' ? '选一个插件 dll' : '选一个插件包 zip', filter });
+  audit(req, 'dialog.pickPluginFile', { kind, picked: r.path || '' }, r.ok ? 'ok' : 'fail');
+  sendJson(res, 200, r);
+});
+
+/* ---- 插件描述自动翻译（英文 → 中文） ---- */
+
+let translatorInstance = null;
+function translatorEngine() {
+  if (!translatorInstance) translatorInstance = new Translator(DATA_DIR);
+  return translatorInstance;
+}
+
+route('POST', '/api/store/translate', async (req, res) => {
+  const body = await readBody(req);
+  const texts = Array.isArray(body.texts) ? body.texts.filter((t) => typeof t === 'string') : [];
+  if (!texts.length) return sendJson(res, 400, { ok: false, error: '没有要翻译的文本' });
+  if (texts.length > 40) return sendJson(res, 400, { ok: false, error: '一次最多翻译 40 条' });
+  let r;
+  try {
+    r = await translatorEngine().translateList(texts);
+  } catch (err) {
+    return sendJson(res, 502, { ok: false, error: '翻译失败：' + err.message });
+  }
+  audit(req, 'store.translate', { asked: texts.length, translated: r.translated }, 'ok');
+  sendJson(res, 200, r);
+});
+
+route('GET', '/api/store/translate/stats', async (req, res) => {
+  sendJson(res, 200, { ok: true, ...translatorEngine().stats() });
+});
+
+/* ---- 自动环境检测（打开面板自动体检） ---- */
+
+route('GET', '/api/detect/auto', async (req, res) => {
+  let procStatus = null;
+  try {
+    procStatus = await proc.status(config.tshock.dir || '', {
+      host: config.tshock.host || '127.0.0.1',
+      restPort: Number(config.tshock.restPort || 7878),
+      serverPort: Number(config.tshock.serverPort || 7777)
+    });
+  } catch {
+    procStatus = null;
+  }
+  let r;
+  try {
+    r = await detect.run({
+      config,
+      procStatus: async () => procStatus,
+      restProbe: async () => {
+        const rr = await callTs('/v2/server/status', { players: false });
+        return { ok: !!rr.ok, error: rr.error || '' };
+      }
+    });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: '检测失败：' + err.message });
+  }
+  audit(req, 'detect.auto', { score: r.score, fail: r.counts.fail }, 'ok');
+  sendJson(res, 200, r);
+});
+
+/* ---- 定时自动备份（世界 + 角色，只保留最近 N 份） ---- */
+
+const AUTOBACKUP_STATE = path.join(DATA_DIR, 'autobackup.json');
+
+function readAbState() {
+  try {
+    return JSON.parse(fs.readFileSync(AUTOBACKUP_STATE, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAbState(s) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(AUTOBACKUP_STATE, JSON.stringify(s, null, 2), 'utf8');
+  } catch {
+    /* 写不进去就下次再说 */
+  }
+}
+
+function runAutoBackup(force) {
+  const ab = config.autoBackup || {};
+  if (!force && !ab.enabled) return { ok: false, skipped: 'disabled' };
+  if (!config.paths.worlds && !config.paths.players) return { ok: false, skipped: 'no-paths' };
+
+  const state = readAbState();
+  const everyMs = Math.max(1, Number(ab.everyHours || 6)) * 3600 * 1000;
+  const last = Number(state.lastRun || 0);
+  if (!force && Date.now() - last < everyMs) {
+    return { ok: false, skipped: 'not-due', nextAt: last + everyMs };
+  }
+
+  const backup = store.createBackup({
+    backupRoot: config.paths.backups,
+    worldsDir: config.paths.worlds,
+    playersDir: config.paths.players,
+    kinds: ['worlds', 'players'],
+    label: 'auto'
+  });
+
+  // 只清理 auto 备份，手动备份一份都不动
+  const keep = Math.max(1, Number(ab.keep || 12));
+  const autos = store.listBackups(config.paths.backups).filter((b) => b.label === 'auto');
+  const removed = [];
+  for (const old of autos.slice(keep)) {
+    try {
+      fs.rmSync(path.join(config.paths.backups, old.name), { recursive: true, force: true });
+      removed.push(old.name);
+    } catch {
+      /* 删不掉就算了 */
+    }
+  }
+
+  state.lastRun = Date.now();
+  state.lastName = backup.name;
+  state.lastCount = backup.copied.length;
+  state.total = Number(state.total || 0) + 1;
+  state.removed = removed;
+  writeAbState(state);
+
+  console.log(`[自动备份] ${backup.name} · ${backup.copied.length} 个文件${removed.length ? ' · 清理 ' + removed.length + ' 份旧备份' : ''}`);
+  return { ok: true, name: backup.name, count: backup.copied.length, removed };
+}
+
+route('GET', '/api/autobackup', async (req, res) => {
+  const state = readAbState();
+  const autos = store.listBackups(config.paths.backups).filter((b) => b.label === 'auto');
+  const everyMs = Math.max(1, Number((config.autoBackup || {}).everyHours || 6)) * 3600 * 1000;
+  sendJson(res, 200, {
+    ok: true,
+    settings: config.autoBackup,
+    lastRun: Number(state.lastRun || 0),
+    nextAt: Number(state.lastRun || 0) ? Number(state.lastRun) + everyMs : Date.now() + everyMs,
+    total: Number(state.total || 0),
+    count: autos.length,
+    recent: autos.slice(0, 5).map((b) => ({ name: b.name, mtime: b.mtime, size: b.size, count: b.count }))
+  });
+});
+
+route('POST', '/api/autobackup', async (req, res) => {
+  const body = await readBody(req);
+  if (!config.autoBackup) config.autoBackup = { enabled: true, everyHours: 6, keep: 12 };
+  if (typeof body.enabled === 'boolean') config.autoBackup.enabled = body.enabled;
+  if (body.everyHours !== undefined) config.autoBackup.everyHours = Math.min(72, Math.max(1, Number(body.everyHours) || 6));
+  if (body.keep !== undefined) config.autoBackup.keep = Math.min(100, Math.max(1, Number(body.keep) || 12));
+  saveConfig();
+
+  if (body.runNow) {
+    let r;
+    try {
+      r = runAutoBackup(true);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: '备份失败：' + err.message });
+    }
+    audit(req, 'backup.auto.run', { name: r.name, count: r.count }, r.ok ? 'ok' : 'skip');
+    return sendJson(res, 200, { ok: true, settings: config.autoBackup, ran: r });
+  }
+
+  audit(req, 'backup.auto.settings', config.autoBackup, 'ok');
+  sendJson(res, 200, { ok: true, settings: config.autoBackup });
+});
+
+/* 启动 90 秒后试一次，之后每 10 分钟看一次是否到点 */
+setTimeout(() => {
+  try {
+    runAutoBackup(false);
+  } catch (err) {
+    console.log('[自动备份] 失败：' + err.message);
+  }
+}, 90000);
+
+const AB_TIMER = setInterval(() => {
+  try {
+    runAutoBackup(false);
+  } catch (err) {
+    console.log('[自动备份] 失败：' + err.message);
+  }
+}, 10 * 60 * 1000);
+if (AB_TIMER.unref) AB_TIMER.unref();
+
+/* ---- 系统「选择文件夹」对话框 ---- */
+
+route('POST', '/api/dialog/pick-folder', async (req, res) => {
+  let body = {};
+  try {
+    body = await readBody(req);
+  } catch {
+    body = {};
+  }
+  const start = String((body && body.start) || (config.tshock && config.tshock.dir) || '').trim();
+  const r = await dialog.pickFolder({ data: DATA_DIR }, start);
+  audit(req, 'dialog.pickFolder', { picked: r.path || '' }, r.ok ? 'ok' : 'fail');
+  sendJson(res, r.ok ? 200 : 500, r);
+});
+
+/* ---- 原版服（Terraria 1.4.6+ 官方跨平台）：TShock 跟不上版本时的第二条腿 ---- */
+
+function vanillaConfPath() {
+  return path.join(config.vanilla.dir || '', config.vanilla.configFile || 'serverconfig.txt');
+}
+
+function setVanillaPort(port) {
+  try {
+    const f = vanillaConfPath();
+    let t = fs.readFileSync(f, 'utf8');
+    if (/^port=.*$/m.test(t)) t = t.replace(/^port=.*$/m, 'port=' + port);
+    else t = t.replace(/\s*$/, '\nport=' + port + '\n');
+    fs.writeFileSync(f, t, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+route('GET', '/api/vanilla/status', async (req, res) => {
+  const port = Number(config.vanilla.port || 7778);
+  const st = vanilla.status({ port });
+  let portOpen = false;
+  try {
+    portOpen = await netlan.portOpen(port, '127.0.0.1');
+  } catch {
+    portOpen = false;
+  }
+  const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791) });
+  sendJson(res, 200, {
+    ok: true,
+    data: Object.assign(st, {
+      port,
+      portOpen,
+      exe: config.vanilla.exe,
+      dirExists: !!config.vanilla.dir && fs.existsSync(config.vanilla.dir),
+      address: (lan.best && lan.best.ip) || '',
+    }),
+  });
+});
+
+route('POST', '/api/vanilla/start', async (req, res) => {
+  const body = await readBody(req);
+  const dir = String(body.dir || config.vanilla.dir || '').trim();
+  if (!dir || !fs.existsSync(dir)) return sendJson(res, 400, { ok: false, error: '原版服目录不存在：' + (dir || '(空)') });
+  if (!fs.existsSync(path.join(dir, config.vanilla.exe))) {
+    return sendJson(res, 400, { ok: false, error: '目录里没有 ' + config.vanilla.exe });
+  }
+  if (vanilla.buildingWorld()) {
+    return sendJson(res, 409, { ok: false, error: '正在建世界，等它跑完再启动（下面输出里有进度）' });
+  }
+  try {
+    const r = vanilla.start({ dir, exe: config.vanilla.exe, configFile: config.vanilla.configFile });
+    config.vanilla.dir = dir;
+    saveConfig();
+    audit(req, 'vanilla.start', { dir, pid: r.pid }, 'ok');
+    sendJson(res, 200, {
+      ok: true,
+      data: r,
+      note: '已启动（PID ' + r.pid + '）。世界加载完（日志出现「正在侦听端口」）就能连，端口 ' + config.vanilla.port,
+    });
+  } catch (err) {
+    audit(req, 'vanilla.start', { dir }, err.message);
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/vanilla/stop', async (req, res) => {
+  const body = await readBody(req);
+  try {
+    const r = await vanilla.stop(!!body.force);
+    audit(req, 'vanilla.stop', { force: !!body.force, via: r.via || '' }, 'ok');
+    sendJson(res, 200, { ok: true, data: r, note: r.note });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+route('GET', '/api/vanilla/log', async (req, res, url) => {
+  const since = Number(url.searchParams.get('since') || 0);
+  sendJson(res, 200, { ok: true, data: vanilla.log(since) });
+});
+
+route('POST', '/api/vanilla/cmd', async (req, res) => {
+  const body = await readBody(req);
+  const line = String(body.line == null ? '' : body.line).trim();
+  if (!line) return sendJson(res, 400, { ok: false, error: '命令是空的' });
+  try {
+    vanilla.send(line);
+    audit(req, 'vanilla.cmd', { line: line.slice(0, 120) }, 'ok');
+    sendJson(res, 200, { ok: true });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+/* ---- 原版服的世界：新建 / 列表 / 设为默认 / 删除 ---- */
+
+/** 原版 serverconfig.txt 是 key=value 纯文本，按行改值、注释和顺序都不动 */
+function patchVanillaConfig(pairs) {
+  const f = vanillaConfPath();
+  let t = '';
+  try {
+    t = fs.readFileSync(f, 'utf8');
+  } catch {
+    t = '';
+  }
+  const lines = t.split(/\r?\n/);
+  for (const [k, v] of Object.entries(pairs)) {
+    const re = new RegExp('^' + k + '=.*$', 'i');
+    let hit = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) {
+        lines[i] = k + '=' + v;
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) lines.push(k + '=' + v);
+  }
+  fs.writeFileSync(f, lines.join('\n'), 'utf8');
+  return f;
+}
+
+function vanillaWorldsDir() {
+  return path.join(config.vanilla.dir || '', 'Worlds');
+}
+
+/** 从 serverconfig 里读当前指向哪个世界（只认 world= 那一行） */
+function vanillaCurrentWorld() {
+  try {
+    const t = fs.readFileSync(vanillaConfPath(), 'utf8');
+    const m = t.match(/^world=(.*)$/im);
+    if (!m) return '';
+    return String(m[1]).trim().split(/[\\/]/).pop() || '';
+  } catch {
+    return '';
+  }
+}
+
+route('GET', '/api/vanilla/worlds', async (req, res) => {
+  const dir = config.vanilla.dir || '';
+  if (!dir || !fs.existsSync(dir)) return sendJson(res, 400, { ok: false, error: '还没设置原版服目录' });
+  sendJson(res, 200, { ok: true, dir: vanillaWorldsDir(), current: vanillaCurrentWorld(), worlds: vanilla.listWorlds(dir) });
+});
+
+route('POST', '/api/vanilla/world/create', async (req, res) => {
+  const body = await readBody(req);
+  try {
+    const r = vanilla.createWorld({
+      dir: config.vanilla.dir,
+      exe: config.vanilla.exe,
+      name: body.name,
+      size: body.size,
+      difficulty: body.difficulty,
+      seed: body.seed
+    });
+    audit(req, 'vanilla.world.create', { name: r.name, size: r.size, difficulty: r.difficulty, seed: r.seed }, 'ok');
+    sendJson(res, 200, {
+      ok: true,
+      data: r,
+      note: `开始建世界「${r.name}」（${r.size === '3' ? '大' : r.size === '2' ? '中' : '小'} · ${
+        { 0: '普通', 1: '专家', 2: '大师', 3: '旅途' }[r.difficulty] || '普通'
+      }）。进度打在下面的服务器输出里，建完会自动把 serverconfig 指过去，再点「启动」就进这个新世界。`
+    });
+  } catch (err) {
+    audit(req, 'vanilla.world.create', { name: body.name }, err.message);
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/vanilla/world/use', async (req, res) => {
+  const body = await readBody(req);
+  const name = String(body.name || '').trim();
+  if (!/^[^\\/:*?"<>|]+\.wld$/i.test(name)) return sendJson(res, 400, { ok: false, error: '世界文件名不合法' });
+  const full = path.join(vanillaWorldsDir(), name);
+  if (!fs.existsSync(full)) return sendJson(res, 404, { ok: false, error: '文件不存在：' + name });
+  if (vanilla.alive()) return sendJson(res, 409, { ok: false, error: '原版服正在跑，先点「停止」再换世界（换的是启动配置，要重启才生效）' });
+  const f = patchVanillaConfig({ world: 'Worlds\\' + name, worldname: name.replace(/\.wld$/i, ''), worldpath: 'Worlds' });
+  audit(req, 'vanilla.world.use', { name }, 'ok');
+  sendJson(res, 200, { ok: true, config: f, note: `已把 serverconfig 指向 ${name}，点「启动」就进这个世界` });
+});
+
+route('POST', '/api/vanilla/world/delete', async (req, res) => {
+  const body = await readBody(req);
+  const name = String(body.name || '').trim();
+  if (!/^[^\\/:*?"<>|]+\.wld$/i.test(name)) return sendJson(res, 400, { ok: false, error: '世界文件名不合法' });
+  if (vanillaCurrentWorld().toLowerCase() === name.toLowerCase()) {
+    return sendJson(res, 409, { ok: false, error: `${name} 现在是 serverconfig 指向的世界，先在列表里把别的世界「设为默认」再来删` });
+  }
+  if (vanilla.alive()) {
+    const st = vanilla.status({});
+    return sendJson(res, 409, { ok: false, error: st.building ? '正在建世界，等它跑完再删' : '原版服正在跑，先停止再删（否则关服时又会写回来）' });
+  }
+  const dir = vanillaWorldsDir();
+  const dstamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const trash = path.join(__dirname, 'data', 'recycle', 'vanilla-' + dstamp);
+  try {
+    fs.mkdirSync(trash, { recursive: true });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: '建回收站失败：' + err.message });
+  }
+  const moved = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((f) => f === name || f.toLowerCase().startsWith(name.toLowerCase() + '.bak'));
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: '读 Worlds 失败：' + err.message });
+  }
+  for (const f of names) {
+    try {
+      fs.renameSync(path.join(dir, f), path.join(trash, f));
+      moved.push(f);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: `${f} 挪不动：${err.message}（已挪：${moved.join('、') || '无'}）`, moved, trash });
+    }
+  }
+  audit(req, 'vanilla.world.delete', { name, moved }, 'ok');
+  sendJson(res, 200, { ok: true, moved, trash });
+});
+
+route('POST', '/api/vanilla/config', async (req, res) => {
+  const body = await readBody(req);
+  const next = Object.assign({}, config.vanilla);
+  if (typeof body.dir === 'string' && body.dir.trim()) next.dir = body.dir.trim();
+  if (body.port != null) {
+    const p = Number(body.port);
+    if (!(p >= 1024 && p <= 65535)) return sendJson(res, 400, { ok: false, error: '端口要在 1024–65535 之间' });
+    next.port = p;
+  }
+  if (typeof body.exe === 'string' && body.exe.trim()) next.exe = body.exe.trim();
+  if (typeof body.configFile === 'string' && body.configFile.trim()) next.configFile = body.configFile.trim();
+  config.vanilla = next;
+  saveConfig();
+  const portWritten = body.port != null ? setVanillaPort(next.port) : null;
+  audit(req, 'vanilla.config', { dir: next.dir, port: next.port }, 'ok');
+  sendJson(res, 200, { ok: true, vanilla: config.vanilla, portWritten, note: '改完重启原版服才生效' });
+});
+
+/* ------------------------------------------------------------------ */
+/* 原版服准入层：把 TShock 的密码 / 白名单 / 黑名单 / 踢人搬到 1.4.6.2 上  */
+/* （官方原版服本身只有 password 和 kick 两个命令，其余靠面板兜起来）        */
+/* ------------------------------------------------------------------ */
+
+access.load(config.vanilla.dir || '');
+
+/* 原版服世界建好之后，顺手把 serverconfig 指向它：建完点「启动」就进新世界 */
+vanilla.onBuildDone(({ ok, name }) => {
+  if (!ok || !name) return;
+  try {
+    patchVanillaConfig({ world: 'Worlds\\' + name + '.wld', worldname: name.replace(/\.wld$/i, ''), worldpath: 'Worlds' });
+    vanilla.note('[面板] serverconfig 已指向 ' + name + '.wld，点上面的「启动」就进这个世界');
+  } catch (err) {
+    vanilla.note('[面板] 世界建好了，但改 serverconfig 失败：' + err.message);
+  }
+});
+
+vanilla.onLine((line) => {
+  const m = line.m.match(/^(.{1,40}?)\s*(?:已加入|has joined)/);
+  if (!m) return;
+  const name = m[1].trim();
+  const d = access.decide(name);
+  if (d.allow) return;
+  if (!access.state.autoKick) {
+    vanilla.note('[准入] ' + name + ' ' + d.reason + '（自动踢已关，先放过）');
+    return;
+  }
+  access.noteDenied(name, d.reason);
+  try {
+    vanilla.send('kick ' + name);
+    vanilla.note('[准入] ' + name + ' ' + d.reason + '，已自动踢出');
+  } catch (err) {
+    vanilla.note('[准入] 想踢 ' + name + ' 但没成功：' + err.message);
+  }
+  audit(null, 'vanilla.autokick', { name, reason: d.reason }, 'ok');
+});
+
+route('GET', '/api/vanilla/access', async (req, res) => {
+  const dir = config.vanilla.dir || '';
+  const pwInFile = access.readConfigPassword(dir);
+  if (pwInFile !== access.state.password) access.state.password = pwInFile;
+  sendJson(res, 200, { ok: true, data: access.snapshot() });
+});
+
+route('POST', '/api/vanilla/access', async (req, res) => {
+  const body = await readBody(req);
+  if (body.mode != null && !access.setMode(body.mode)) {
+    return sendJson(res, 400, { ok: false, error: '模式只能是 open / whitelist / blacklist' });
+  }
+  if (body.list != null) access.setList(body.list);
+  if (body.autoKick != null) access.setAutoKick(body.autoKick);
+  let pwSet = false;
+  if (body.password != null) {
+    const w = access.writeConfigPassword(config.vanilla.dir, body.password);
+    if (!w.ok) return sendJson(res, 400, { ok: false, error: w.error });
+    pwSet = true;
+    // 正在跑就立刻生效，不用等人重连
+    if (vanilla.alive()) {
+      try {
+        vanilla.send('password ' + (w.password || ''));
+        vanilla.note('[准入] 密码已更新' + (w.password ? '（新密码生效）' : '（已取消密码）'));
+      } catch {
+        /* 服务器刚好在退出 */
+      }
+    }
+  }
+  audit(req, 'vanilla.access', { mode: access.state.mode, listLen: access.state.list.length, passwordSet: pwSet }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: access.snapshot(),
+    note: pwSet ? '密码已写进 serverconfig.txt，重启也有效' : '已保存'
+  });
+});
+
+route('POST', '/api/vanilla/access/kick', async (req, res) => {
+  const body = await readBody(req);
+  const name = String(body.name || '').trim();
+  if (!name) return sendJson(res, 400, { ok: false, error: '要踢谁？' });
+  try {
+    vanilla.send('kick ' + name);
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: err.message });
+  }
+  const black = !!body.black;
+  if (black) access.addName(name, true);
+  audit(req, 'vanilla.kick', { name, black }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    note: black ? name + ' 已踢出并拉进黑名单（今后自动拦）' : name + ' 已踢出'
+  });
+});
+
+/* ---- AI 助手（OpenAI 兼容协议） ---- */
+
+const aiClient = new AI(config.ai);
+
+/* ------------------------------------------------------------------ */
+/* 面板外观（AI 也能改界面：主题/字号/主色）                            */
+/* ------------------------------------------------------------------ */
+
+const UI_PATH = path.join(DATA_DIR, 'ui.json');
+const EXT_DIR = path.join(DATA_DIR, 'ext');
+
+function readUi() {
+  try {
+    return JSON.parse(fs.readFileSync(UI_PATH, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeUi(patch) {
+  const next = Object.assign(readUi(), patch || {});
+  fs.writeFileSync(UI_PATH, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+function runCmd(file, args, opts) {
+  return new Promise((resolve) => {
+    execFile(file, args, Object.assign({ timeout: 120000, windowsHide: true }, opts || {}), (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || ''), error: err ? err.message : '' });
+    });
+  });
+}
+
+function insideOrThrow(base, p) {
+  if (!base) throw new Error('还没设置服务器目录（去设置页选一下）');
+  const b = path.resolve(base);
+  const t = path.resolve(b, String(p || ''));
+  if (t !== b && !t.startsWith(b + path.sep)) throw new Error('这个路径跑到服务器目录外面了，不允许：' + p);
+  return t;
+}
+
+const TEXT_EXT = new Set(['.json', '.txt', '.cfg', '.ini', '.log', '.yml', '.yaml', '.md', '.csv', '.xml', '.conf', '.properties']);
+
+async function procStatusNow() {
+  const dir = config.tshock.dir || '';
+  return proc.status(dir, {
+    host: config.tshock.host || '127.0.0.1',
+    restPort: Number(config.tshock.restPort || 7878),
+    serverPort: Number(config.tshock.serverPort || 7777),
+  });
+}
+
+/** 优雅停服 → 查进程 → 强杀。抽出来给路由和 AI 共用。 */
+async function stopServerProc(force) {
+  if (!force && config.tshock.token) {
+    const r = await callTs('/v3/server/rawcmd', { cmd: 'exit' }).catch(() => ({ ok: false }));
+    if (r && r.ok) {
+      let left = 0;
+      const waits = [400, 400, 400, 400, 400, 400, 500, 600, 800, 1000];
+      for (const w of waits) {
+        await new Promise((done) => setTimeout(done, w));
+        left = (await proc.listProcs()).length;
+        if (!left) break;
+      }
+      if (!left) return { ok: true, via: 'rest', forced: false, note: '服务器已关闭，世界已存档' };
+      const kr = await proc.killAll();
+      return Object.assign({ ok: true, via: 'rest+kill', forced: true, note: '它没自己退出（停在菜单里占着端口），已强制结束' }, kr);
+    }
+  }
+  const r = await proc.killAll();
+  return Object.assign(
+    { ok: true, via: 'kill', note: r.found.length ? '已强制结束 ' + r.killed.length + ' 个进程' : '本来就没在跑，没找到 TShock.Server.exe' },
+    r
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* AI 代理 · 工具注册表                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 工具作用范围。
+ * server  = 只碰这台机器上跟服务器/面板有关的东西（默认给 AI 的）
+ * machine = 会伸到用户电脑其他地方去（读整块硬盘、动别的程序）
+ * 用户明确要求「AI 只该看见服务器文件夹」，所以 machine 那批默认不给。
+ */
+function toolScopeOf(name) {
+  return 'server';
+}
+
+function visibleTools() {
+  const scope = (config.ai && config.ai.toolScope) || 'server';
+  const all = agentTools();
+  if (scope === 'machine') return all;
+  return all.filter((t) => toolScopeOf(t.name) === 'server');
+}
+
+function agentTools() {
+  const dirOf = () => String(config.tshock.dir || '');
+  const pluginsDirOf = () => String(config.paths.plugins || (dirOf() ? path.join(dirOf(), 'ServerPlugins') : ''));
+  const worldsDirOf = () => String(config.paths.worlds || (dirOf() ? path.join(dirOf(), 'Worlds') : ''));
+  const playersDirOf = () => String(config.paths.players || (dirOf() ? path.join(dirOf(), 'Players') : ''));
+
+  return [
+    {
+      name: 'server_status',
+      level: 'read',
+      desc: '看服务器现在什么情况：进程在不在、7777/7878 端口通不通、世界数量、令牌有没有、当前目录和模式',
+      args: {},
+      run: async () => {
+        const st = await procStatusNow();
+        const d = {
+          running: st.running,
+          managed: st.managed,
+          serverPortOpen: st.serverPortOpen,
+          restPortOpen: st.restPortOpen,
+          dir: st.dir,
+          worlds: (st.worldList || []).map((w) => w.name),
+          creating: st.creating,
+          createName: st.createName,
+          mode: currentMode(),
+          hasToken: !!config.tshock.token,
+          lan: (netlan.collect ? netlan.collect({ gamePort: Number(config.tshock.serverPort || 7777) }).best || {} : {}).ip || '',
+        };
+        return { ok: true, note: (st.running ? '服务器在跑' : '服务器没在跑') + '；世界 ' + d.worlds.length + ' 个；7777 ' + (st.serverPortOpen ? '通' : '不通'), data: d };
+      },
+    },
+    {
+      name: 'server_log',
+      level: 'read',
+      desc: '读服务器控制台最近输出（启动菜单、报错、玩家进出都在里面）',
+      args: { lines: '要多少行，默认 40，最多 200' },
+      run: async (a) => {
+        const n = Math.max(5, Math.min(200, Number(a.lines) || 40));
+        const lg = proc.log(0);
+        const tail = (lg.lines || []).slice(-n).map((l) => '[' + l.s + '] ' + String(l.m).replace(/\r?\n$/, ''));
+        return { ok: true, note: '最近 ' + tail.length + ' 行', lines: tail, total: lg.total };
+      },
+    },
+    {
+      name: 'server_command',
+      level: 'write',
+      desc: '用 TShock REST 执行一条服务器命令（不用带斜杠也行），比如 time noon、invade goblins、give 玩家 4956 20',
+      args: { command: '命令原文，如 "time noon" 或 "/time noon"' },
+      run: async (a) => {
+        let cmd = String(a.command || '').trim();
+        if (!cmd) return { ok: false, error: '命令是空的' };
+        if (!cmd.startsWith('/')) cmd = '/' + cmd;
+        const r = await callTs('/v3/server/rawcmd', { cmd });
+        if (!r.ok) return { ok: false, error: r.error || '服务器没接受这条命令' };
+        const resp = (r.data && (r.data.response || r.data.status)) || '';
+        return { ok: true, note: '已执行 ' + cmd + (resp ? '：' + String(resp).slice(0, 120) : ''), data: r.data };
+      },
+    },
+    {
+      name: 'server_input',
+      level: 'write',
+      desc: '直接往服务器进程的 stdin 敲一行（REST 没令牌时用这个；也能替它回答启动菜单）',
+      args: { line: '要输入的一行文本，命令带斜杠' },
+      run: async (a) => {
+        const line = String(a.line == null ? '' : a.line);
+        proc.sendInput(line);
+        return { ok: true, note: '已输入：' + line.slice(0, 80) };
+      },
+    },
+    {
+      name: 'vanilla_status',
+      level: 'read',
+      desc: '看第二个服（原版 1.4.6.2）在不在跑：端口、局域网地址、在线玩家、最近十几行输出',
+      args: {},
+      run: async () => {
+        const port = Number(config.vanilla.port || 7778);
+        const st = vanilla.status({ port });
+        let portOpen = false;
+        try {
+          portOpen = await netlan.portOpen(port, '127.0.0.1');
+        } catch {
+          portOpen = false;
+        }
+        const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791) });
+        const tail = String(st.terminal || '')
+          .split('\n')
+          .filter(Boolean)
+          .slice(-15);
+        return {
+          ok: true,
+          note: st.running ? '原版服在跑，端口 ' + port + (portOpen ? '（已监听，能连）' : '（还没监听，可能还在加载世界）') : '原版服没在跑',
+          running: !!st.running,
+          pid: st.pid,
+          port,
+          portOpen,
+          address: (lan.best && lan.best.ip) || '',
+          players: st.players || [],
+          tail
+        };
+      },
+    },
+    {
+      name: 'vanilla_input',
+      level: 'write',
+      desc: '给原版 1.4.6.2 服敲一行命令。和 TShock 不一样，这里的命令不带斜杠：playing / save / say 你好 / time 12000 / kick 玩家 / password 123',
+      args: { line: '命令原文，不带斜杠', waitMs: '敲完等多久再看输出，默认 1500' },
+      run: async (a) => {
+        const line = String(a.line == null ? '' : a.line).replace(/^\s*\/+/, '').trim();
+        if (!line) return { ok: false, error: '命令是空的' };
+        const st = vanilla.status({});
+        if (!st.running) return { ok: false, error: '原版服没在跑，先让用户启动它（面板「1.4.6.2 服」页）' };
+        vanilla.send(line);
+        const wait = Math.max(400, Math.min(8000, Number(a.waitMs) || 1500));
+        await new Promise((r) => setTimeout(r, wait));
+        const tail = String(vanilla.status({}).terminal || '')
+          .split('\n')
+          .filter(Boolean)
+          .slice(-6);
+        return { ok: true, note: '已发送「' + line + '」，服务器的回应在下一条', tail };
+      },
+    },
+    {
+      name: 'lan_address',
+      level: 'read',
+      desc: '拿局域网联机地址：手机/同网段电脑连哪个 IP 和端口',
+      args: {},
+      run: async () => {
+        const lan = netlan.collect({ gamePort: Number(config.tshock.serverPort || 7777), panelPort: Number(config.panelPort || 8791) });
+        const best = lan.best || {};
+        const vPort = Number(config.vanilla.port || 7778);
+        return {
+          ok: true,
+          note: best.ip
+            ? '局域网地址 ' + best.ip + '：TShock 连 ' + best.ip + ':' + Number(config.tshock.serverPort || 7777) + '，原版 1.4.6.2 连 ' + best.ip + ':' + vPort
+            : '没抓到可用的局域网 IP（网卡没连？）',
+          best,
+          addresses: lan.list || [],
+          ports: { tshock: Number(config.tshock.serverPort || 7777), vanilla: vPort, panel: Number(config.panelPort || 8791) }
+        };
+      },
+    },
+    {
+      name: 'server_start',
+      level: 'write',
+      desc: '启动服务器（面板托管，自动替它答菜单）。已经在跑就别调',
+      args: { world: '世界名（不带 .wld），留空则用现有的唯一一个世界' },
+      run: async (a) => {
+        const dir = dirOf();
+        if (!dir) return { ok: false, error: '还没设置服务器目录' };
+        const st = await procStatusNow();
+        if (st.running) return { ok: false, error: '服务器已经在跑了，别重复开（会抢 7777）' };
+        const worlds = st.worldList || [];
+        let world = String(a.world || '').replace(/\.wld$/i, '').trim();
+        if (!world) {
+          if (!worlds.length) return { ok: false, error: 'Worlds 里没有存档，得先用 world_create 建一个' };
+          if (worlds.length > 1) return { ok: false, error: '有多个世界，得指定一个：' + worlds.map((w) => w.name).join('、') };
+          world = worlds[0].name;
+        }
+        const r = proc.launch(dir, {
+          port: Number(config.tshock.serverPort || 7777),
+          maxPlayers: 8,
+          worldPath: worldsDirOf(),
+          world,
+          debug: false,
+        });
+        [8000, 18000, 32000, 50000].forEach((ms) => setTimeout(() => autoRefreshToken().catch(() => {}), ms));
+        return { ok: true, note: '已启动（PID ' + r.pid + '），世界 ' + world + '，等它载完 7878 就能连', pid: r.pid };
+      },
+    },
+    {
+      name: 'server_stop',
+      level: 'danger',
+      desc: '停服务器（先试 REST exit 优雅存档，不听话再强杀）。会把所有玩家踢下线',
+      args: { force: 'true 表示跳过优雅流程直接杀进程，默认 false' },
+      run: async (a) => stopServerProc(!!a.force),
+    },
+    {
+      name: 'world_list',
+      level: 'read',
+      desc: '列出现有世界存档（名字、大小、改动时间）',
+      args: {},
+      run: async () => {
+        const d = worldsDirOf();
+        const r = store.listFiles(d, store.WORLD_EXT);
+        return { ok: true, note: (r.files || []).length + ' 个世界', dir: d, worlds: r.files || [] };
+      },
+    },
+    {
+      name: 'world_create',
+      level: 'write',
+      desc: '生成一个新世界并启动服务器（要几十秒到几分钟）。会占用 7777，先确认服务器没在跑',
+      args: { name: '世界名', size: '1小 2中 3大，默认 2', difficulty: '1经典 2专家 3大师 4旅程，默认 1', evil: '1腐化 2猩红，默认 2', seed: '种子，可空' },
+      run: async (a) => {
+        const dir = dirOf();
+        if (!dir) return { ok: false, error: '还没设置服务器目录' };
+        const st = await procStatusNow();
+        if (st.running) return { ok: false, error: '服务器在跑，先 server_stop 再建世界' };
+        const name = String(a.name || 'Terraria').replace(/[\\/:*?"<>|]/g, '').trim() || 'Terraria';
+        const r = proc.launch(dir, {
+          port: Number(config.tshock.serverPort || 7777),
+          maxPlayers: 8,
+          worldPath: worldsDirOf(),
+          createWorld: true,
+          size: Number(a.size || 2),
+          diff: Number(a.difficulty || 1),
+          evil: Number(a.evil || 2),
+          name,
+          seed: a.seed ? String(a.seed) : '',
+        });
+        [8000, 18000, 32000, 50000].forEach((ms) => setTimeout(() => autoRefreshToken().catch(() => {}), ms));
+        return { ok: true, note: '开始生成世界「' + name + '」（PID ' + r.pid + '），进度在 server_log 里看', pid: r.pid };
+      },
+    },
+    {
+      name: 'player_list',
+      level: 'read',
+      desc: '列出在线玩家（REST 拿不到就说明没令牌或没开服）',
+      args: {},
+      run: async () => {
+        const r = await callTs('/v2/players/list');
+        if (!r.ok) return { ok: false, error: r.error || '拿不到玩家列表' };
+        const list = (r.data && (r.data.players || r.data)) || [];
+        return { ok: true, note: (Array.isArray(list) ? list.length : 0) + ' 个在线', players: list };
+      },
+    },
+    {
+      name: 'plugin_list',
+      level: 'read',
+      desc: '列出 ServerPlugins 里已安装的插件 dll（名字 + 大小）',
+      args: {},
+      run: async () => {
+        const d = pluginsDirOf();
+        if (!d || !fs.existsSync(d)) return { ok: false, error: '找不到 ServerPlugins 目录：' + (d || '(空)') };
+        const files = fs
+          .readdirSync(d)
+          .filter((f) => /\.dll$/i.test(f))
+          .map((f) => {
+            let kb = 0;
+            try {
+              kb = Math.round(fs.statSync(path.join(d, f)).size / 1024);
+            } catch {
+              kb = 0;
+            }
+            return { file: f, kb };
+          });
+        return { ok: true, note: files.length + ' 个插件', dir: d, plugins: files };
+      },
+    },
+    {
+      name: 'plugin_install',
+      level: 'danger',
+      desc: '从直链下载一个 TShock 插件 dll 装进 ServerPlugins（校验 PE 头），可选 reload 立即热载',
+      args: { url: 'dll 直链', filename: '目标文件名，可空（按链接猜）', reload: '装完要不要 reload 插件，默认 true' },
+      run: async (a) => {
+        const url = String(a.url || '').trim();
+        if (!/^https?:\/\//i.test(url)) return { ok: false, error: '要给 http(s) 直链' };
+        const r = await storeEngine().download(url, String(a.filename || ''));
+        if (!r.ok) return { ok: false, error: r.error || '下载失败' };
+        let reloaded = null;
+        if (a.reload !== false) {
+          const rr = await callTs('/v3/server/reload').catch(() => ({ ok: false }));
+          reloaded = !!(rr && rr.ok);
+        }
+        return { ok: true, note: '插件已装：' + (r.file || r.name || '') + (reloaded ? '，已 reload 热载' : ''), data: r, reloaded };
+      },
+    },
+    {
+      name: 'plugin_remove',
+      level: 'danger',
+      desc: '删掉 ServerPlugins 里的一个插件 dll（deleteFile 只删一个文件；reload 后生效）',
+      args: { file: '文件名，如 MobileCrossplay.dll', reload: '删完 reload，默认 true' },
+      run: async (a) => {
+        const d = pluginsDirOf();
+        if (!d) return { ok: false, error: '找不到 ServerPlugins 目录' };
+        const f = String(a.file || '').trim();
+        if (!f || !/\.dll$/i.test(f)) return { ok: false, error: 'file 要是 dll 文件名' };
+        const target = insideOrThrow(d, f);
+        if (!fs.existsSync(target)) return { ok: false, error: '没有这个文件：' + f };
+        fs.unlinkSync(target);
+        let reloaded = null;
+        if (a.reload !== false) {
+          const rr = await callTs('/v3/server/reload').catch(() => ({ ok: false }));
+          reloaded = !!(rr && rr.ok);
+        }
+        return { ok: true, note: '已删除 ' + f + (reloaded ? '，reload 完成' : '，重启服务器才彻底卸载'), reloaded };
+      },
+    },
+    {
+      name: 'backup_list',
+      level: 'read',
+      desc: '列出已有备份（名字、时间、几份、标签）',
+      args: {},
+      run: async () => {
+        const list = store.listBackups(config.paths.backups) || [];
+        return { ok: true, note: list.length + ' 份备份', backups: list.slice(0, 40) };
+      },
+    },
+    {
+      name: 'backup_create',
+      level: 'write',
+      desc: '现在做一份备份（世界 + 角色），存进 data/backups',
+      args: { label: '标签，默认 agent' },
+      run: async (a) => {
+        if (!worldsDirOf() && !playersDirOf()) return { ok: false, error: '还没设置存档目录' };
+        const b = store.createBackup({
+          backupRoot: config.paths.backups,
+          worldsDir: worldsDirOf(),
+          playersDir: playersDirOf(),
+          kinds: ['worlds', 'players'],
+          label: String(a.label || 'agent').slice(0, 20),
+        });
+        return { ok: true, note: '备份好了：' + b.name + '（' + (b.copied || []).length + ' 个文件）', name: b.name };
+      },
+    },
+    {
+      name: 'backup_restore',
+      level: 'danger',
+      desc: '用某份备份里的文件覆盖当前存档（不可逆，最好先 backup_create）',
+      args: { backup: '备份名', kind: 'worlds 或 players', file: '备份里的文件名' },
+      run: async (a) => {
+        try {
+          const r = store.restoreFile({
+            backupRoot: config.paths.backups,
+            backupName: String(a.backup || ''),
+            kind: a.kind === 'players' ? 'players' : 'worlds',
+            fileName: String(a.file || ''),
+            worldsDir: worldsDirOf(),
+            playersDir: playersDirOf(),
+          });
+          return { ok: true, note: '已还原 ' + a.file, result: r };
+        } catch (e) {
+          return { ok: false, error: e.message };
+        }
+      },
+    },
+    {
+      name: 'file_list',
+      level: 'read',
+      desc: '列服务器目录下的文件：kind = world / player / plugin / root / tshock',
+      args: { kind: 'world|player|plugin|root|tshock，默认 root' },
+      run: async (a) => {
+        const kind = String(a.kind || 'root').toLowerCase();
+        if (kind === 'world') {
+          const r = store.listFiles(worldsDirOf(), store.WORLD_EXT);
+          return { ok: true, note: (r.files || []).length + ' 个世界', dir: worldsDirOf(), files: r.files || [] };
+        }
+        if (kind === 'player') {
+          const r = store.listFiles(playersDirOf(), store.PLAYER_EXT);
+          return { ok: true, note: (r.files || []).length + ' 个角色', dir: playersDirOf(), files: r.files || [] };
+        }
+        const base = kind === 'plugin' ? pluginsDirOf() : kind === 'tshock' ? path.join(dirOf(), 'tshock') : dirOf();
+        if (!base || !fs.existsSync(base)) return { ok: false, error: '目录不存在：' + (base || '(空)') };
+        const files = fs.readdirSync(base, { withFileTypes: true }).map((d) => ({
+          name: d.name,
+          dir: d.isDirectory(),
+          kb: d.isDirectory() ? 0 : Math.round((() => { try { return fs.statSync(path.join(base, d.name)).size / 1024; } catch { return 0; } })()),
+        }));
+        return { ok: true, note: files.length + ' 项', dir: base, files: files.slice(0, 200) };
+      },
+    },
+    {
+      name: 'file_read',
+      level: 'read',
+      desc: '读服务器目录里的文本文件（json/txt/cfg/ini/log 等），最多 200KB',
+      args: { path: '相对服务器目录的路径，如 tshock/config.json' },
+      run: async (a) => {
+        const p = insideOrThrow(dirOf(), a.path);
+        if (!fs.existsSync(p)) return { ok: false, error: '文件不存在：' + a.path };
+        if (!TEXT_EXT.has(path.extname(p).toLowerCase())) return { ok: false, error: '这个扩展名不让读：' + path.extname(p) };
+        const st = fs.statSync(p);
+        if (st.size > 200 * 1024) return { ok: false, error: '文件太大（' + Math.round(st.size / 1024) + 'KB），用 file_list 换个目标' };
+        const text = fs.readFileSync(p, 'utf8');
+        return { ok: true, note: '读了 ' + a.path + '（' + text.length + ' 字符）', path: a.path, content: text.slice(0, 12000) };
+      },
+    },
+    {
+      name: 'file_write',
+      level: 'danger',
+      desc: '写文本文件到服务器目录里（只能是 json/txt/cfg/ini/yml 等文本，最多 512KB；会覆盖原文件）',
+      args: { path: '相对路径，如 tshock/MyPlugin.json', content: '完整内容' },
+      run: async (a) => {
+        const p = insideOrThrow(dirOf(), a.path);
+        if (!TEXT_EXT.has(path.extname(p).toLowerCase())) return { ok: false, error: '这个扩展名不让写：' + path.extname(p) };
+        const content = String(a.content == null ? '' : a.content);
+        if (content.length > 512 * 1024) return { ok: false, error: '内容太大' };
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const had = fs.existsSync(p);
+        fs.writeFileSync(p, content, 'utf8');
+        return { ok: true, note: (had ? '已覆盖 ' : '已新建 ') + a.path + '（' + content.length + ' 字符）' };
+      },
+    },
+    {
+      name: 'panel_config_get',
+      level: 'read',
+      desc: '读面板配置。key 留空返回整体概览（密钥只给是否存在），key 如 ai.model、tshock.dir',
+      args: { key: '配置点路径，可空' },
+      run: async (a) => {
+        const key = String(a.key || '').trim();
+        const mask = (o) => {
+          if (!o || typeof o !== 'object') return o;
+          const c = JSON.parse(JSON.stringify(o));
+          if (c.apiKey) c.apiKey = '***' + String(c.apiKey).slice(-4);
+          if (c.tshock && c.tshock.token) c.tshock.token = '***';
+          if (c.tshock && c.tshock.secret) c.tshock.secret = '***';
+          if (c.panelPassword) c.panelPassword = '***';
+          return c;
+        };
+        if (!key) return { ok: true, note: '面板配置概览', config: mask(config) };
+        let cur = config;
+        for (const seg of key.split('.')) {
+          if (cur == null || typeof cur !== 'object') return { ok: false, error: '没有这个配置项：' + key };
+          cur = cur[seg];
+        }
+        return { ok: true, note: key + ' = ' + JSON.stringify(cur), key, value: cur };
+      },
+    },
+    {
+      name: 'panel_config_set',
+      level: 'danger',
+      desc: '改面板配置（白名单：panelPort/panelHost/pollMs/autoBackup.*/ai.*/tshock.dir/host/restPort/serverPort）',
+      args: { key: '点路径，如 ai.permission', value: '新值（字符串/数字/布尔）' },
+      run: async (a) => {
+        const key = String(a.key || '').trim();
+        const allow = /^(panelPort|panelHost|pollMs|panelPassword|autoBackup\.(enabled|everyHours|keep)|ai\.(enabled|baseUrl|apiKey|model|temperature|timeoutMs|permission|maxSteps|autoBest|autoBestEveryMin)|tshock\.(dir|host|restPort|serverPort))$/;
+        if (!allow.test(key)) return { ok: false, error: '这个配置项不在白名单里：' + key };
+        // 可见范围只能由用户在设置页改，AI 不能给自己扩权
+        if (key === 'ai.toolScope') return { ok: false, error: 'AI 不能改自己的可见范围，这个得用户在设置页改' };
+        const segs = key.split('.');
+        let cur = config;
+        for (let i = 0; i < segs.length - 1; i++) {
+          if (typeof cur[segs[i]] !== 'object' || cur[segs[i]] === null) cur[segs[i]] = {};
+          cur = cur[segs[i]];
+        }
+        let v = a.value;
+        if (typeof v === 'string' && /^(true|false)$/i.test(v)) v = /^true$/i.test(v);
+        else if (typeof v === 'string' && v !== '' && !isNaN(Number(v)) && /^(panelPort|pollMs|autoBackup\.|ai\.(temperature|timeoutMs|maxSteps)|tshock\.(restPort|serverPort))/.test(key)) v = Number(v);
+        cur[segs[segs.length - 1]] = v;
+        saveConfig();
+        if (key.startsWith('ai.')) aiClient.set(config.ai);
+        return { ok: true, note: key + ' 已改成 ' + JSON.stringify(v) + (/(panelHost|panelPort|panelPassword)/.test(key) ? '（这项要重启面板才生效）' : '') };
+      },
+    },
+    {
+      name: 'panel_appearance',
+      level: 'write',
+      desc: '改面板外观：主题 day/night、字号 12~20、主色（十六进制）。改完刷新页面就变',
+      args: { theme: 'day 或 night，可空', fontSize: '12~20 的数字，可空', accent: '主色，如 #2f8f5b，可空' },
+      run: async (a) => {
+        const patch = {};
+        if (a.theme === 'day' || a.theme === 'night') patch.theme = a.theme;
+        if (a.fontSize != null) {
+          const n = Number(a.fontSize);
+          if (n >= 12 && n <= 20) patch.fontSize = n;
+        }
+        if (a.accent && /^#[0-9a-f]{3,8}$/i.test(String(a.accent))) patch.accent = String(a.accent);
+        if (!Object.keys(patch).length) return { ok: false, error: '没给有效的外观参数' };
+        const next = writeUi(patch);
+        return { ok: true, note: '外观已改：' + JSON.stringify(patch) + '（刷新页面生效）', ui: next };
+      },
+    },
+    {
+      name: 'detect_run',
+      level: 'read',
+      desc: '跑一次环境体检：找 TShock 目录、dotnet、winpty、REST 令牌、端口、存档目录对不对',
+      args: {},
+      run: async () => {
+        let ps = null;
+        try {
+          ps = await procStatusNow();
+        } catch {
+          ps = null;
+        }
+        // wide: false —— AI 自己体检只认已配好的服务器路径，不去扫盘符和用户桌面/下载
+        const r = await detect.run({ config, procStatus: async () => ps, wide: false });
+        const bad = (r.items || []).filter((i) => i.status === 'bad');
+        return { ok: true, note: (r.ok ? '体检通过' : '有 ' + bad.length + ' 项要处理') + '：' + bad.map((i) => i.label).join('、'), items: r.items || [], okAll: !!r.ok };
+      },
+    },
+    {
+      name: 'audit_tail',
+      level: 'read',
+      desc: '读最近的审计日志（谁改了什么）',
+      args: { lines: '行数，默认 20' },
+      run: async (a) => {
+        const n = Math.max(5, Math.min(200, Number(a.lines) || 20));
+        let text = '';
+        try {
+          text = fs.readFileSync(AUDIT_PATH, 'utf8');
+        } catch {
+          return { ok: true, note: '还没有审计日志', lines: [] };
+        }
+        const all = text.trim().split('\n').filter(Boolean).slice(-n);
+        return { ok: true, note: '最近 ' + all.length + ' 条', lines: all };
+      },
+    },
+    {
+      name: 'ext_install',
+      level: 'danger',
+      desc: '装扩展包（.dll → 进 ServerPlugins；.zip/.js → 进面板扩展目录 data/ext）。source 可以是直链也可以是本机绝对路径',
+      args: { source: 'http(s) 直链 或 本机绝对路径', name: '自定义名字，可空', reload: '装了 dll 后 reload，默认 true' },
+      run: async (a) => {
+        const src = String(a.source || '').trim();
+        if (!src) return { ok: false, error: 'source 是空的' };
+        fs.mkdirSync(EXT_DIR, { recursive: true });
+        let local = '';
+        let base = String(a.name || '').trim();
+        if (/^https?:\/\//i.test(src)) {
+          const res = await fetch(src, { signal: AbortSignal.timeout(120000) });
+          if (!res.ok) return { ok: false, error: '下载失败：HTTP ' + res.status };
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (!base) {
+            const u = src.split('?')[0];
+            base = path.basename(u) || 'ext.bin';
+          }
+          local = path.join(EXT_DIR, base.replace(/[\\/:*?"<>|]/g, '_'));
+          fs.writeFileSync(local, buf);
+        } else {
+          if (!fs.existsSync(src)) return { ok: false, error: '本机路径不存在：' + src };
+          if (!base) base = path.basename(src);
+          local = path.join(EXT_DIR, base.replace(/[\\/:*?"<>|]/g, '_'));
+          fs.copyFileSync(src, local);
+        }
+        const ext = path.extname(local).toLowerCase();
+        const out = { file: local, kind: ext };
+        if (ext === '.dll') {
+          const head = Buffer.alloc(2);
+          const fd = fs.openSync(local, 'r');
+          fs.readSync(fd, head, 0, 2, 0);
+          fs.closeSync(fd);
+          if (head.toString('latin1') !== 'MZ') return { ok: false, error: '这不是 .NET 程序集（没有 MZ 头），可能是网页或压缩包' };
+          const dest = path.join(pluginsDirOf(), path.basename(local));
+          fs.copyFileSync(local, dest);
+          out.installed = dest;
+          out.kind = 'tshock-plugin';
+          if (a.reload !== false) {
+            const rr = await callTs('/v3/server/reload').catch(() => ({ ok: false }));
+            out.reloaded = !!(rr && rr.ok);
+          }
+        } else if (ext === '.zip') {
+          const dest = path.join(EXT_DIR, path.basename(local, ext));
+          fs.mkdirSync(dest, { recursive: true });
+          const un = await runCmd('tar', ['-xf', local, '-C', dest]);
+          if (!un.ok) return { ok: false, error: '解压失败（系统 tar 不可用？）：' + (un.error || un.stderr) };
+          out.installed = dest;
+          out.kind = 'panel-ext';
+        } else if (ext === '.js' || ext === '.mjs') {
+          out.installed = local;
+          out.kind = 'panel-script';
+        } else {
+          return { ok: false, error: '认不出这个类型：' + ext + '（支持 .dll / .zip / .js）' };
+        }
+        let idx = [];
+        try {
+          idx = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'index.json'), 'utf8')) || [];
+        } catch {
+          idx = [];
+        }
+        idx.push({ at: Date.now(), from: src, kind: out.kind, path: out.installed || local });
+        fs.writeFileSync(path.join(EXT_DIR, 'index.json'), JSON.stringify(idx.slice(-100), null, 2), 'utf8');
+        return { ok: true, note: '装好了（' + out.kind + '）：' + (out.installed || local) + (out.kind === 'panel-ext' || out.kind === 'panel-script' ? '，重启面板后生效' : ''), data: out };
+      },
+    },
+    {
+      name: 'ask_user',
+      level: 'read',
+      desc: '需要用户拿主意时问他一句（会直接把这个问题抛给用户，结束本轮）',
+      args: { question: '要问用户的话；能带选项就用「A / B / C」列出来' },
+      run: async () => ({ ok: true }),
+    },
+  ];
+}
+
+/* ---- 会话（危险操作等确认时挂起，续跑靠 sid） ---- */
+const agentSessions = new Map();
+const AGENT_SESSION_TTL = 30 * 60 * 1000;
+
+function saveAgentSession(history) {
+  const sid = crypto.randomBytes(12).toString('hex');
+  agentSessions.set(sid, { history, at: Date.now() });
+  if (agentSessions.size > 60) {
+    const old = Array.from(agentSessions.entries())
+      .sort((a, b) => a[1].at - b[1].at)
+      .slice(0, agentSessions.size - 60);
+    old.forEach(([k]) => agentSessions.delete(k));
+  }
+  return sid;
+}
+
+function takeAgentSession(sid) {
+  const s = agentSessions.get(String(sid || ''));
+  if (!s) return null;
+  if (Date.now() - s.at > AGENT_SESSION_TTL) {
+    agentSessions.delete(String(sid));
+    return null;
+  }
+  return s;
+}
+
+function agentInstance() {
+  return new Agent({
+    ai: aiClient,
+    tools: visibleTools(),
+    maxSteps: Number(config.ai.maxSteps) || 8,
+    audit: (o) => audit({ socket: { remoteAddress: 'agent' } }, o.action, o.detail, o.result),
+  });
+}
+
+function packResult(r) {
+  return {
+    ok: !!r.ok,
+    final: r.final || '',
+    ask: !!r.ask,
+    needConfirm: r.needConfirm || null,
+    steps: r.steps || [],
+    permission: r.permission || config.ai.permission || 'confirm',
+    error: r.error || '',
+  };
+}
+
+
+// 允许 AI 下发的命令首词白名单。不在表里的一律拒掉，免得模型乱发 /exit /restart。
+const AI_CMD_OK = new Set([
+  'save', 'time', 'bloodmoon', 'eclipse', 'invade', 'rain', 'sandstorm', 'butcher',
+  'settle', 'clear', 'spawn', 'dawn', 'dusk', 'noon', 'midnight', 'night', 'day',
+  'broadcast', 'say', 'tp', 'give', 'kick', 'ban', 'unban', 'heal', 'godmode',
+  'wind', 'item', 'protectspawn', 'gamemode', 'hardmode', 'boss', 'sm', 'group'
+]);
+
+const AI_CMD_DANGER = new Set(['kick', 'ban', 'unban', 'give', 'tp', 'godmode', 'item', 'boss', 'group', 'sm']);
+
+function checkAiCommands(list) {
+  const good = [];
+  const bad = [];
+  for (const raw of (Array.isArray(list) ? list : []).slice(0, 6)) {
+    const s = String(raw || '').trim();
+    if (!s.startsWith('/')) {
+      bad.push(s);
+      continue;
+    }
+    const head = s.slice(1).split(/\s+/)[0].toLowerCase();
+    if (!AI_CMD_OK.has(head)) {
+      bad.push(s);
+      continue;
+    }
+    good.push(s);
+  }
+  const dangerous = good.some((c) => AI_CMD_DANGER.has(c.slice(1).split(/\s+/)[0].toLowerCase()));
+  return { commands: good, rejected: bad, dangerous };
+}
+
+/* ---- AI 模型清单：既能从 /v1/models 实时拉，也记住你用过的，方便以后切多模型 ---- */
+
+const AI_MODELS_PATH = path.join(DATA_DIR, 'ai-models.json');
+
+function readModelList() {
+  try {
+    const j = JSON.parse(fs.readFileSync(AI_MODELS_PATH, 'utf8'));
+    if (Array.isArray(j.models)) return j.models.map(String).filter(Boolean).slice(0, 100);
+    if (Array.isArray(j)) return j.map(String).filter(Boolean).slice(0, 100);
+  } catch {
+    /* 还没有这个文件 */
+  }
+  return [];
+}
+
+function writeModelList(list) {
+  try {
+    fs.writeFileSync(AI_MODELS_PATH, JSON.stringify({ models: list.slice(0, 100) }, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rememberModel(model) {
+  const m = String(model || '').trim();
+  if (!m) return;
+  const list = readModelList();
+  const next = [m, ...list.filter((x) => x !== m)].slice(0, 100);
+  writeModelList(next);
+}
+
+route('GET', '/api/ai/models', async (req, res) => {
+  const saved = readModelList();
+  const base = String(config.ai.baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return sendJson(res, 200, { ok: true, data: { saved, live: [], current: config.ai.model || '', error: '还没填 baseURL，只列出手动用过的' } });
+  let live = [];
+  let err = '';
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const headers = {};
+    if (config.ai.apiKey) headers.Authorization = 'Bearer ' + config.ai.apiKey;
+    const r = await fetch(base + '/models', { headers, signal: ctrl.signal });
+    clearTimeout(timer);
+    const j = await r.json().catch(() => null);
+    const arr = (j && (j.data || j.models || j.result)) || [];
+    live = (Array.isArray(arr) ? arr : [])
+      .map((x) => (typeof x === 'string' ? x : x && (x.id || x.name || x.model)))
+      .filter(Boolean)
+      .slice(0, 300);
+    if (!live.length) err = r.ok ? '这个地址的 /models 没返回模型列表' : '服务回了 HTTP ' + r.status;
+  } catch (e) {
+    err = e.name === 'AbortError' ? '拉取超时（8 秒），服务可能没在跑' : '拉不到：' + e.message;
+  }
+  if (live.length) {
+    const merged = [...new Set([config.ai.model, ...live, ...saved].filter(Boolean))].slice(0, 300);
+    writeModelList(merged);
+  }
+  sendJson(res, 200, {
+    ok: true,
+    data: { saved: readModelList(), live, current: config.ai.model || '', error: err }
+  });
+});
+
+/* ---- 多 API 端点：一个面板管好几个 OpenAI 兼容服务 ---- */
+
+const AI_EP_PATH = path.join(DATA_DIR, 'ai-endpoints.json');
+endpoints.load(AI_EP_PATH);
+if (!endpoints.state.endpoints.length && config.ai.baseUrl) {
+  const seeded = endpoints.upsert({
+    name: '当前配置',
+    baseUrl: config.ai.baseUrl,
+    apiKey: config.ai.apiKey,
+    model: config.ai.model
+  });
+  if (seeded.ok) endpoints.setActive(seeded.endpoint.id);
+}
+
+/** 拉模型列表 + 真发一句话，两个都成功才算通 */
+async function probeEndpoint(e) {
+  const base = String(e.baseUrl || '').trim().replace(/\/+$/, '');
+  const headers = {};
+  if (e.apiKey) headers.Authorization = 'Bearer ' + e.apiKey;
+  const out = { at: Date.now(), ok: false, modelCount: 0, models: [], chatMs: 0, error: '' };
+  try {
+    const r = await fetch(base + '/models', { headers, signal: AbortSignal.timeout(12000) });
+    const j = await r.json().catch(() => null);
+    const arr = (j && (j.data || j.models || j.result)) || [];
+    out.models = (Array.isArray(arr) ? arr : [])
+      .map((x) => (typeof x === 'string' ? x : x && (x.id || x.name || x.model)))
+      .filter(Boolean)
+      .slice(0, 300);
+    out.modelCount = out.models.length;
+    if (!r.ok) out.error = 'HTTP ' + r.status;
+  } catch (err) {
+    out.error =
+      err.name === 'TimeoutError' || err.name === 'AbortError' ? '拉模型超时（12 秒）' : '拉模型失败：' + err.message;
+  }
+  const model = e.model || out.models[0] || '';
+  if (model) {
+    const t0 = Date.now();
+    try {
+      const r = await fetch(base + '/chat/completions', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 8,
+          temperature: 0
+        }),
+        signal: AbortSignal.timeout(25000)
+      });
+      const j = await r.json().catch(() => null);
+      out.chatMs = Date.now() - t0;
+      if (r.ok && j && (j.choices || j.output || j.result)) out.ok = true;
+      else {
+        const detail =
+          (j && j.error && (j.error.message || j.error.code)) || (j && j.message) || 'HTTP ' + r.status;
+        out.error = (out.error ? out.error + '；' : '') + '对话测试失败：' + detail;
+      }
+    } catch (err) {
+      out.chatMs = Date.now() - t0;
+      out.error =
+        (out.error ? out.error + '；' : '') +
+        (err.name === 'TimeoutError' || err.name === 'AbortError' ? '对话超时（25 秒）' : err.message);
+    }
+  } else {
+    out.error = out.error || '没有模型名，跳过对话测试';
+  }
+  return out;
+}
+
+route('GET', '/api/ai/endpoints', async (req, res) => {
+  const v = endpoints.view();
+  // 顺带把「上次扫描有多少个真能用」带出去，卡片上直接看得见
+  (v.endpoints || []).forEach((e) => {
+    const c = probeAll.readCheck(e.id);
+    const results = (c && Array.isArray(c.results) ? c.results : []);
+    e.okCount = results.filter((r) => r && r.ok).length;
+    e.checkedAt = (c && c.at) || 0;
+    e.fastest = results.filter((r) => r && r.ok).sort((a, b) => a.ms - b.ms)[0] || null;
+  });
+  sendJson(res, 200, { ok: true, data: v });
+});
+
+route('POST', '/api/ai/endpoints', async (req, res) => {
+  const body = await readBody(req);
+  const r = endpoints.upsert(body);
+  if (!r.ok) return sendJson(res, 400, { ok: false, error: r.error });
+  audit(req, 'ai.endpoint.save', { id: r.endpoint.id, baseUrl: r.endpoint.baseUrl }, 'ok');
+  sendJson(res, 200, { ok: true, data: endpoints.view(), id: r.endpoint.id, note: '已保存这个端点' });
+});
+
+route('POST', '/api/ai/endpoints/delete', async (req, res) => {
+  const body = await readBody(req);
+  const ok = endpoints.remove(String(body.id || ''));
+  audit(req, 'ai.endpoint.delete', { id: body.id }, ok ? 'ok' : 'fail');
+  if (!ok) return sendJson(res, 400, { ok: false, error: '没找到这个端点' });
+  sendJson(res, 200, { ok: true, data: endpoints.view(), note: '已删除' });
+});
+
+route('POST', '/api/ai/endpoints/activate', async (req, res) => {
+  const body = await readBody(req);
+  const e = endpoints.setActive(String(body.id || ''));
+  if (!e) return sendJson(res, 400, { ok: false, error: '没找到这个端点' });
+  const model = e.model || (e.models && e.models[0]) || config.ai.model;
+  const next = Object.assign({}, config.ai, { baseUrl: e.baseUrl, model, enabled: true });
+  if (e.apiKey) next.apiKey = e.apiKey;
+  config.ai = next;
+  saveConfig();
+  aiClient.set(next);
+  if (model) rememberModel(model);
+  audit(req, 'ai.endpoint.activate', { id: e.id, baseUrl: e.baseUrl, model }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: endpoints.view(),
+    status: aiClient.status(),
+    note: '已切到「' + e.name + '」·' + model + '，AI 助手立刻用这套'
+  });
+});
+
+route('POST', '/api/ai/endpoints/probe', async (req, res) => {
+  const body = await readBody(req);
+  const e = endpoints.get(String(body.id || ''));
+  if (!e) return sendJson(res, 400, { ok: false, error: '没找到这个端点' });
+  const check = await probeEndpoint(e);
+  if (check.models.length) endpoints.setModels(e.id, check.models);
+  endpoints.setCheck(e.id, check);
+  audit(req, 'ai.endpoint.probe', { id: e.id, modelCount: check.modelCount, ok: check.ok }, check.ok ? 'ok' : 'fail');
+  sendJson(res, 200, { ok: true, data: Object.assign({}, check, { view: endpoints.view() }) });
+});
+
+probeAll.load(path.join(DATA_DIR, 'ai-model-check.json'));
+
+/** 从一个端点拉它的模型清单（没拉过的时候用） */
+async function fetchModelsOf(ep) {
+  const base = String(ep.baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return [];
+  const headers = {};
+  if (ep.apiKey) headers.Authorization = 'Bearer ' + ep.apiKey;
+  try {
+    const r = await fetch(base + '/models', { headers, signal: AbortSignal.timeout(12000) });
+    const j = await r.json().catch(() => null);
+    const arr = (j && (j.data || j.models || j.result)) || [];
+    const models = (Array.isArray(arr) ? arr : [])
+      .map((x) => (typeof x === 'string' ? x : x && (x.id || x.name || x.model)))
+      .filter(Boolean)
+      .slice(0, 300);
+    if (models.length) endpoints.setModels(ep.id, models);
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 把扫描结果里最快（或指定）的可用模型装上，写 config + aiClient + 卡片状态。
+ * 手动「换成最快的」和后台自动选优都走这一个口子。
+ */
+function applyFastestModel(ep, wantModel) {
+  const cache = probeAll.readCheck(ep.id);
+  const good = (cache && Array.isArray(cache.results) ? cache.results : []).filter((r) => r && r.ok);
+  if (!good.length) return { ok: false, error: '这个端点还没有可用的扫描结果' };
+  good.sort((a, b) => a.ms - b.ms);
+  const pick = wantModel ? good.find((r) => r.model === wantModel) || good[0] : good[0];
+  const before = ep.model;
+  endpoints.upsert({ id: ep.id, baseUrl: ep.baseUrl, model: pick.model });
+  if (endpoints.state.active === ep.id) {
+    config.ai = Object.assign({}, config.ai, { model: pick.model, enabled: true });
+    saveConfig();
+    aiClient.set(config.ai);
+  }
+  rememberModel(pick.model);
+  // 扫描已经证明这个端点有能用的模型，别让旧的「不通」把卡片标红
+  endpoints.setCheck(ep.id, {
+    at: Date.now(),
+    ok: true,
+    modelCount: good.length,
+    chatMs: pick.ms,
+    error: ''
+  });
+  return { ok: true, model: pick.model, ms: pick.ms, from: before, okCount: good.length };
+}
+
+/**
+ * 当前模型挂了就换一个：拿上次「测全部模型」的结果，挑最快的可用模型顶上。
+ * 换完顺带把 config.ai 和 aiClient 一起更新，下一次请求就走新模型。
+ */
+async function failoverModel(epId) {
+  const ep = endpoints.get(String(epId || '')) || endpoints.get(endpoints.state.active);
+  if (!ep) return { switched: false, note: '没有可用的端点' };
+  const cache = probeAll.readCheck(ep.id);
+  const good = (cache && Array.isArray(cache.results) ? cache.results : []).filter((r) => r && r.ok);
+  if (!good.length) {
+    return { switched: false, note: '还没有扫描结果，去设置页点一次「测全部模型」' };
+  }
+  good.sort((a, b) => a.ms - b.ms);
+  const next = good.find((r) => r.model !== ep.model) || good[0];
+  if (!next || next.model === ep.model) return { switched: false, note: '没有别的可用模型' };
+  const from = ep.model;
+  endpoints.upsert({ id: ep.id, baseUrl: ep.baseUrl, model: next.model });
+  if (endpoints.state.active === ep.id) {
+    config.ai = Object.assign({}, config.ai, { model: next.model });
+    saveConfig();
+    aiClient.set(config.ai);
+  }
+  rememberModel(next.model);
+  endpoints.setCheck(ep.id, { at: Date.now(), ok: true, modelCount: good.length, chatMs: next.ms, error: '' });
+  audit(null, 'ai.failover', { from, to: next.model, ep: ep.id }, 'ok');
+  return { switched: true, from, to: next.model, note: '模型自动从 ' + from + ' 换成 ' + next.model + '（' + next.ms + 'ms）' };
+}
+
+/** 带一次自动换模型的对话；换完还是不行就把最早的错误原样抛回去 */
+async function chatWithFailover(messages, opts, jsonMode) {
+  const call = () => (jsonMode ? aiClient.chatJson(messages, opts) : aiClient.chat(messages, opts));
+  const first = await call();
+  if (first.ok) return { r: first, failover: null };
+  const f = await failoverModel();
+  if (!f.switched) return { r: first, failover: f };
+  const second = await call();
+  return { r: second.ok ? second : first, failover: f };
+}
+
+/** 起一轮扫描；auto=true 表示后台自动选优触发的，跑完会自己切 */
+async function startScanFor(ep, auto) {
+  let models = ep.models || [];
+  if (!models.length) models = await fetchModelsOf(ep);
+  return probeAll.scan({
+    endpointId: ep.id,
+    baseUrl: ep.baseUrl,
+    apiKey: ep.apiKey,
+    models,
+    auto: !!auto,
+    onDone: (job) => {
+      if (auto) autoBestAfter(job, ep.id);
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 自动选优：定时把整张模型表测一遍，坏了/慢了自动换                     */
+/* ------------------------------------------------------------------ */
+
+const autoBest = { at: 0, ok: null, model: '', note: '还没跑过', switching: false };
+
+function autoBestState() {
+  const every = Math.max(10, Number(config.ai.autoBestEveryMin || 180));
+  const last = Number(config.ai.autoBestAt || 0);
+  return {
+    enabled: !!config.ai.autoBest,
+    everyMin: every,
+    lastAt: last,
+    nextAt: last ? last + every * 60000 : 0,
+    meta: autoBest,
+    scanning: probeAll.status().running,
+    model: config.ai.model || ''
+  };
+}
+
+/**
+ * 一轮扫描跑完后的决策：
+ * 当前模型还在可用列表里、并且没被新模型拉开 40% 以上的差距 → 不动，避免每轮都来回跳；
+ * 当前模型失效，或者新模型快得多 → 直接换上。
+ */
+async function autoBestAfter(job, epId) {
+  const ok = (job.ok || []).slice().sort((a, b) => a.ms - b.ms);
+  autoBest.at = Date.now();
+  if (!ok.length) {
+    autoBest.ok = false;
+    autoBest.note = '这轮一个能用的都没有';
+    audit(null, 'ai.autobest', { okCount: 0 }, 'fail');
+    return;
+  }
+  if (!config.ai.autoBest) return;
+  const ep = endpoints.get(epId);
+  if (!ep) return;
+  const fromModel = ep.model;
+  const cur = ok.find((x) => x.model === fromModel);
+  const best = ok[0];
+  if (cur && !(best.ms < cur.ms * 0.6)) {
+    autoBest.ok = true;
+    autoBest.model = fromModel;
+    autoBest.note = '当前 ' + fromModel + ' 够快（' + cur.ms + 'ms），保持不动';
+    return;
+  }
+  autoBest.switching = true;
+  const r = applyFastestModel(ep, best.model);
+  autoBest.switching = false;
+  autoBest.ok = !!r.ok;
+  autoBest.model = r.ok ? r.model : fromModel;
+  autoBest.note = r.ok
+    ? cur
+      ? '从 ' + fromModel + ' 换到 ' + r.model + '（快 ' + (cur.ms - r.ms) + 'ms）'
+      : fromModel + ' 已经不可用，换成 ' + r.model + '（' + r.ms + 'ms）'
+    : '换不了：' + r.error;
+  audit(null, 'ai.autobest', { from: fromModel, to: r.model || '', note: autoBest.note }, r.ok ? 'ok' : 'fail');
+}
+
+/** 后台 tick：每 60 秒看一次到点没 */
+async function autoBestTick(force) {
+  if (!force && !config.ai.autoBest) return { skipped: '自动选优是关的' };
+  if (probeAll.status().running) return { skipped: '正在扫，等这轮跑完' };
+  const every = Math.max(10, Number(config.ai.autoBestEveryMin || 180));
+  const last = Number(config.ai.autoBestAt || 0);
+  if (!force && last && Date.now() - last < every * 60000) return { skipped: '还没到点' };
+  const ep = endpoints.get(endpoints.state.active);
+  if (!ep || !ep.baseUrl) return { skipped: '没有可用的端点' };
+  config.ai.autoBestAt = Date.now();
+  saveConfig();
+  const r = await startScanFor(ep, true);
+  if (!r.ok) {
+    autoBest.ok = false;
+    autoBest.note = '扫不起来：' + r.error;
+    return { skipped: r.error };
+  }
+  return { started: true, total: r.total };
+}
+
+route('GET', '/api/ai/autobest', async (req, res) => {
+  sendJson(res, 200, { ok: true, data: autoBestState() });
+});
+
+route('POST', '/api/ai/autobest', async (req, res) => {
+  const body = await readBody(req);
+  if (typeof body.enabled === 'boolean') config.ai.autoBest = body.enabled;
+  if (typeof body.everyMin === 'number' && body.everyMin > 0) {
+    config.ai.autoBestEveryMin = Math.max(10, Math.min(1440, Math.round(body.everyMin)));
+  }
+  saveConfig();
+  let run = null;
+  if (body.runNow) run = await autoBestTick(true);
+  audit(req, 'ai.autobest.config', { enabled: config.ai.autoBest, everyMin: config.ai.autoBestEveryMin }, 'ok');
+  sendJson(res, 200, { ok: true, data: autoBestState(), run });
+});
+
+// 面板起来 2 分钟后先自动跑一轮（让游戏服先站稳），之后每 60 秒对一次表
+setTimeout(() => {
+  autoBestTick(false).catch(() => {});
+}, 120000);
+setInterval(() => {
+  autoBestTick(false).catch(() => {});
+}, 60000);
+
+route('POST', '/api/ai/probe-all/start', async (req, res) => {
+  const body = await readBody(req);
+  const ep = endpoints.get(String(body.endpointId || '')) || endpoints.get(endpoints.state.active);
+  if (!ep) return sendJson(res, 400, { ok: false, error: '先选一个端点' });
+  const r = await startScanFor(ep, false);
+  if (!r.ok) return sendJson(res, 400, { ok: false, error: r.error });
+  config.ai.autoBestAt = Date.now();
+  saveConfig();
+  audit(req, 'ai.probeall.start', { ep: ep.id, total: r.total }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    total: r.total,
+    note: '开始测 ' + r.total + ' 个模型，10 路并发，跑完会自动挑一个能用的'
+  });
+});
+
+route('GET', '/api/ai/probe-all/status', async (req, res) => {
+  sendJson(res, 200, { ok: true, data: probeAll.status() });
+});
+
+route('POST', '/api/ai/probe-all/cancel', async (req, res) => {
+  const ok = probeAll.cancel();
+  sendJson(res, 200, { ok: true, cancelled: ok, data: probeAll.status() });
+});
+
+/** 扫描完（或手动点）把最快的可用模型装上去 */
+route('POST', '/api/ai/probe-all/apply', async (req, res) => {
+  const body = await readBody(req);
+  const ep = endpoints.get(String(body.endpointId || '')) || endpoints.get(endpoints.state.active);
+  if (!ep) return sendJson(res, 400, { ok: false, error: '先选一个端点' });
+  const r = applyFastestModel(ep, body.model ? String(body.model) : '');
+  if (!r.ok) return sendJson(res, 400, { ok: false, error: r.error });
+  audit(req, 'ai.probeall.apply', { ep: ep.id, model: r.model, ms: r.ms }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: endpoints.view(),
+    model: r.model,
+    status: aiClient.status(),
+    note: '已换成 ' + r.model + '（' + r.ms + 'ms）'
+  });
+});
+
+// 面板只有一个形态：AI 助手靠用户自己配的 API Key，不依赖随包引擎。
+route('GET', '/api/edition', async (req, res) => {
+  sendJson(res, 200, { ok: true, edition: 'full', aiEngine: false });
+});
+
+route('GET', '/api/ai/status', async (req, res) => {
+  sendJson(res, 200, Object.assign({ ok: true, toolScope: config.ai.toolScope || 'server' }, aiClient.status()));
+});
+
+/* ---- 面板原生插件（P5-5） ---- */
+
+route('GET', '/api/panel-plugins', async (req, res) => {
+  sendJson(res, 200, { ok: true, data: { apiVersion: panelPlugins.API_VERSION, dir: panelPlugins.dir, list: panelPlugins.list() } });
+});
+
+route('POST', '/api/panel-plugins/enable', async (req, res) => {
+  const b = await readBody(req);
+  const r = panelPlugins.enable(String(b.id || ''));
+  audit(req, 'panelplugin.enable', { id: b.id }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/panel-plugins/disable', async (req, res) => {
+  const b = await readBody(req);
+  const r = panelPlugins.disable(String(b.id || ''));
+  audit(req, 'panelplugin.disable', { id: b.id }, 'ok');
+  sendJson(res, 200, r);
+});
+
+route('POST', '/api/panel-plugins/reload', async (req, res) => {
+  const b = await readBody(req);
+  const r = panelPlugins.reload(String(b.id || ''));
+  audit(req, 'panelplugin.reload', { id: b.id }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/panel-plugins/uninstall', async (req, res) => {
+  const b = await readBody(req);
+  const r = panelPlugins.uninstall(String(b.id || ''));
+  audit(req, 'panelplugin.uninstall', { id: b.id }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/panel-plugins/pick', async (req, res) => {
+  const r = await dialog.pickFolder({ data: DATA_DIR }, path.join(ROOT, '下载'));
+  audit(req, 'panelplugin.pick', null, r.ok ? (r.cancelled ? 'cancel' : 'ok') : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('POST', '/api/panel-plugins/install', async (req, res) => {
+  const b = await readBody(req);
+  const from = String(b.path || '').trim();
+  if (!from) return sendJson(res, 400, { ok: false, error: '没给文件夹路径' });
+  const r = panelPlugins.install(from);
+  audit(req, 'panelplugin.install', { from: path.basename(from), id: r.id || '' }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+route('GET', '/api/panel-plugins/example', async (req, res) => {
+  sendJson(res, 200, {
+    ok: true,
+    data: {
+      manifest: panelPlugins.EXAMPLE,
+      main: panelPlugins.EXAMPLE_MAIN,
+      howto: '把这个文件夹放到 data\\plugins\\<id>\\，里面两个文件：panel-plugin.json 和 index.js；然后在列表里点「启用」。也可以点下面的「装示例插件」让面板自己装。',
+    },
+  });
+});
+
+route('POST', '/api/panel-plugins/example', async (req, res) => {
+  const base = path.join(DATA_DIR, 'plugins', panelPlugins.EXAMPLE.id);
+  try {
+    fs.mkdirSync(base, { recursive: true });
+    fs.writeFileSync(path.join(base, 'panel-plugin.json'), JSON.stringify(panelPlugins.EXAMPLE, null, 2), 'utf8');
+    fs.writeFileSync(path.join(base, 'index.js'), panelPlugins.EXAMPLE_MAIN, 'utf8');
+  } catch (e) {
+    return sendJson(res, 400, { ok: false, error: '写示例插件失败：' + e.message });
+  }
+  const r = panelPlugins.install(base);
+  audit(req, 'panelplugin.example', { id: panelPlugins.EXAMPLE.id }, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r);
+});
+
+/* ---- 诊断与诊断包 ---- */
+
+route('GET', '/api/diag', async (req, res) => {
+  const report = await diag.run({ config, root: ROOT, version: VERSION });
+  sendJson(res, 200, { ok: true, data: report });
+});
+
+route('GET', '/api/diag/export', async (req, res) => {
+  const report = await diag.run({ config, root: ROOT, version: VERSION });
+  const buf = diag.buildBundle({ config, root: ROOT, version: VERSION }, report);
+  const name = `诊断包-${new Date().toISOString().slice(0, 10)}.zip`;
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Length': buf.length,
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+  });
+  res.end(buf);
+  audit(req, 'diag.export', { bytes: buf.length }, 'ok');
+});
+
+/* ---- 更新检查（静默，不弹窗） ---- */
+
+route('GET', '/api/update/check', async (req, res) => {
+  const force = qs(req, 'force') === '1';
+  const r = await updater.check(config.update.feed, VERSION, { force });
+  sendJson(res, 200, Object.assign({ ok: true }, r));
+});
+
+route('GET', '/api/update/config', async (req, res) => {
+  sendJson(res, 200, { ok: true, data: { feed: config.update.feed || '', current: VERSION } });
+});
+
+route('POST', '/api/update/config', async (req, res) => {
+  const body = await readBody(req);
+  const feed = String(body.feed || '').trim();
+  if (feed && !/^https?:\/\//i.test(feed)) return sendJson(res, 400, { ok: false, error: '地址要以 http:// 或 https:// 开头' });
+  config.update.feed = feed;
+  saveConfig();
+  audit(req, 'update.config', { feed }, 'ok');
+  sendJson(res, 200, { ok: true, data: { feed } });
+});
+
+/* ---- 首启向导 ---- */
+
+route('GET', '/api/onboard/status', async (req, res) => {
+  const info = {
+    onboarded: !!config.onboarded,
+    hasTshock: !!(config.tshock.dir && fs.existsSync(path.join(config.tshock.dir, 'TShock.Server.exe'))),
+    hasVanilla: !!(config.vanilla.dir && fs.existsSync(path.join(config.vanilla.dir, config.vanilla.exe || 'TerrariaServer.exe'))),
+    hasWorlds: false,
+    version: VERSION,
+  };
+  try {
+    info.hasWorlds = fs.existsSync(config.paths.worlds) && fs.readdirSync(config.paths.worlds).some((f) => f.toLowerCase().endsWith('.wld'));
+  } catch {
+    info.hasWorlds = false;
+  }
+  sendJson(res, 200, { ok: true, data: info });
+});
+
+route('POST', '/api/onboard/save', async (req, res) => {
+  const body = await readBody(req);
+  const tsDir = String(body.tshockDir || '').trim();
+  const vDir = String(body.vanillaDir || '').trim();
+  const saved = {};
+  if (tsDir) {
+    if (!fs.existsSync(path.join(tsDir, 'TShock.Server.exe'))) {
+      return sendJson(res, 400, { ok: false, error: '这个目录里没有 TShock.Server.exe，确认选的是解压后的服务端目录' });
+    }
+    config.tshock.dir = tsDir;
+    saved.tshockDir = tsDir;
+    // Worlds / ServerPlugins 能猜到就顺手填上，用户少填两个框
+    const guessWorlds = path.join(tsDir, 'Worlds');
+    if (!config.paths.worlds && fs.existsSync(guessWorlds)) {
+      config.paths.worlds = guessWorlds;
+      saved.worlds = guessWorlds;
+    }
+    const guessPlugins = path.join(tsDir, 'ServerPlugins');
+    if (!config.paths.plugins && fs.existsSync(guessPlugins)) {
+      config.paths.plugins = guessPlugins;
+      saved.plugins = guessPlugins;
+    }
+  }
+  if (vDir) {
+    if (!fs.existsSync(path.join(vDir, 'TerrariaServer.exe'))) {
+      return sendJson(res, 400, { ok: false, error: '这个目录里没有 TerrariaServer.exe（原版服务端）' });
+    }
+    config.vanilla.dir = vDir;
+    saved.vanillaDir = vDir;
+  }
+  saveConfig();
+  audit(req, 'onboard.save', saved, 'ok');
+  sendJson(res, 200, { ok: true, data: saved });
+});
+
+route('POST', '/api/onboard/done', async (req, res) => {
+  config.onboarded = true;
+  saveConfig();
+  audit(req, 'onboard.done', null, 'ok');
+  sendJson(res, 200, { ok: true });
+});
+
+route('POST', '/api/onboard/reset', async (req, res) => {
+  config.onboarded = false;
+  saveConfig();
+  audit(req, 'onboard.reset', null, 'ok');
+  sendJson(res, 200, { ok: true });
+});
+
+/* ---- AI 代理：能自己动手的那种 ---- */
+
+route('GET', '/api/ai/agent/info', async (req, res) => {
+  const ag = agentInstance();
+  sendJson(res, 200, {
+    ok: true,
+    configured: aiClient.configured,
+    usable: aiClient.usable,
+    permission: config.ai.permission || 'confirm',
+    maxSteps: Number(config.ai.maxSteps) || 8,
+    tools: ag.list(),
+  });
+});
+
+route('POST', '/api/ai/agent/permission', async (req, res) => {
+  const body = await readBody(req);
+  const p = String(body.permission || '');
+  if (!['readonly', 'confirm', 'full'].includes(p)) return sendJson(res, 400, { ok: false, error: '只会是 readonly / confirm / full' });
+  config.ai.permission = p;
+  saveConfig();
+  audit(req, 'ai.agent.permission', { permission: p }, 'ok');
+  sendJson(res, 200, { ok: true, permission: p });
+});
+
+route('POST', '/api/ai/agent/start', async (req, res) => {
+  if (!aiClient.configured) {
+    return sendJson(res, 400, { ok: false, error: 'AI 还没配置：去「设置」页填 baseURL（走 OpenAI 兼容协议）和模型名', code: 'NO_AI' });
+  }
+  if (!aiClient.usable) return sendJson(res, 400, { ok: false, error: 'AI 开关是关的：去「设置」页打开', code: 'AI_OFF' });
+  const body = await readBody(req);
+  const text = String(body.text || '').trim();
+  if (!text) return sendJson(res, 400, { ok: false, error: '说点什么' });
+  if (text.length > 2000) return sendJson(res, 400, { ok: false, error: '一次说太多，拆成几句' });
+  const permission = ['readonly', 'confirm', 'full'].includes(body.permission) ? body.permission : config.ai.permission || 'confirm';
+  const r = await agentInstance().run({ history: [{ role: 'user', content: text }], permission });
+  audit(req, 'ai.agent.start', { text: text.slice(0, 200), permission }, r.ok ? 'ok' : r.error);
+  const out = packResult(r);
+  if (out.needConfirm) out.sid = saveAgentSession(r.history);
+  sendJson(res, r.ok ? 200 : 502, out);
+});
+
+route('POST', '/api/ai/agent/continue', async (req, res) => {
+  const body = await readBody(req);
+  const s = takeAgentSession(body.sid);
+  if (!s) return sendJson(res, 400, { ok: false, error: '这一步过期了（超过 30 分钟或面板重启过），把需求再说一遍' });
+  const allow = !!body.allow;
+  const permission = ['readonly', 'confirm', 'full'].includes(body.permission) ? body.permission : config.ai.permission || 'confirm';
+  let history = s.history;
+  let approved = null;
+  if (allow) {
+    approved = { tool: String(body.tool || ''), args: body.args || {}, thought: String(body.thought || '') };
+  } else {
+    history = history.concat([{ role: 'user', content: '【系统】用户拒绝了「' + String(body.tool || '') + '」这一步，别再重复它，换个办法或者问他为什么' }]);
+  }
+  agentSessions.delete(String(body.sid));
+  const r = await agentInstance().run({ history, permission, approved });
+  audit(req, 'ai.agent.continue', { allow, tool: body.tool || '' }, r.ok ? 'ok' : r.error);
+  const out = packResult(r);
+  if (out.needConfirm) out.sid = saveAgentSession(r.history);
+  sendJson(res, r.ok ? 200 : 502, out);
+});
+
+/* ---- 面板外观（前端启动时读一次，AI 也能改） ---- */
+
+route('GET', '/api/ui', async (req, res) => {
+  sendJson(res, 200, { ok: true, ui: readUi() });
+});
+
+route('POST', '/api/ui', async (req, res) => {
+  const body = await readBody(req);
+  const patch = {};
+  if (body.theme === 'day' || body.theme === 'night') patch.theme = body.theme;
+  if (body.fontSize != null) {
+    const n = Number(body.fontSize);
+    if (n >= 12 && n <= 20) patch.fontSize = n;
+  }
+  if (body.accent && /^#[0-9a-f]{3,8}$/i.test(String(body.accent))) patch.accent = String(body.accent);
+  if (!Object.keys(patch).length) return sendJson(res, 400, { ok: false, error: '没有可改的字段（theme/fontSize/accent）' });
+  const next = writeUi(patch);
+  audit(req, 'ui.patch', patch, 'ok');
+  sendJson(res, 200, { ok: true, ui: next });
+});
+
+/* ---- 在线人数采样（近 24 小时趋势） ---- */
+
+const STATS_FILE = path.join(DATA_DIR, 'stats.json');
+const STATS_EVERY = 5 * 60 * 1000;
+const STATS_KEEP_MS = 24 * 3600 * 1000;
+const STATS_MAX = 288;
+
+function readStats() {
+  try {
+    const s = JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'));
+    return Array.isArray(s && s.points) ? s.points : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStats(points) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(STATS_FILE, JSON.stringify({ points }), 'utf8');
+  } catch {
+    /* 写不进去下次再试 */
+  }
+}
+
+async function sampleOnline() {
+  const r = await callTs('/v2/server/status', { players: true });
+  if (!r.ok) return null;
+  const d = r.data || {};
+  const n = Number(d.playercount !== undefined ? d.playercount : (d.players || []).length) || 0;
+  const now = Date.now();
+  const pts = readStats()
+    .filter((p) => p && typeof p.t === 'number' && p.t >= now - STATS_KEEP_MS)
+    .slice(-STATS_MAX);
+  pts.push({ t: now, n });
+  writeStats(pts);
+  return n;
+}
+
+setTimeout(() => {
+  sampleOnline().catch(() => {});
+}, 25000);
+
+const STATS_TIMER = setInterval(() => {
+  sampleOnline().catch(() => {});
+}, STATS_EVERY);
+if (STATS_TIMER.unref) STATS_TIMER.unref();
+
+route('GET', '/api/stats/online', async (req, res) => {
+  const points = readStats();
+  sendJson(res, 200, {
+    ok: true,
+    points,
+    last: points.length ? points[points.length - 1].t : 0,
+    every: STATS_EVERY
+  });
+});
+
+/* ---- 局域网联机：自动挑出朋友该填的那个 IP ---- */
+
+route('GET', '/api/net/lan', async (req, res) => {
+  const gamePort = Number(config.tshock.serverPort || 7777);
+  const panelPort = Number(config.panelPort || 8791);
+  const lan = netlan.collect({ gamePort, panelPort });
+
+  // 游戏端口有没有在听，决定界面上是「现在就能连」还是「先把服务器开起来」
+  let gameUp = false;
+  try {
+    gameUp = await netlan.portOpen(gamePort, '127.0.0.1');
+  } catch {
+    gameUp = false;
+  }
+
+  // 面板自己有没有放开到局域网（默认 0.0.0.0，同网段的手机 / 另一台电脑能开）
+  const panelLan = String(config.panelHost || '0.0.0.0') !== '127.0.0.1' && String(config.panelHost) !== 'localhost';
+  // 远程地址只给真实网卡上的内网地址：VMware / VirtualBox / Clash 那些虚拟网卡的 IP
+  // 抄到手机上一定是「连接超时」，所以先挑真实内网卡，实在没有才退回全部。
+  const realIps = (lan.list || []).filter((x) => !x.virtual && x.private).map((x) => x.ip);
+  const ipList = realIps.length ? realIps : (lan.list || []).map((x) => x.ip);
+  const panelUrls = ipList.map((ip) => `http://${ip}:${panelPort}`);
+
+  sendJson(res, 200, {
+    ok: true,
+    ...lan,
+    gameUp,
+    panelLan,
+    panelHost: config.panelHost || '0.0.0.0',
+    panelPort,
+    panelUrl: panelUrls[0] || `http://127.0.0.1:${panelPort}`,
+    panelUrls,
+    tshockBind: String((config.tshock && config.tshock.host) || '127.0.0.1')
+  });
+});
+
+/* ---- 面板监听范围：只本机 / 整个局域网（改完要重启面板） ---- */
+route('POST', '/api/panel/bind', async (req, res) => {
+  const body = await readBody(req);
+  const want = String(body.host || '').trim();
+  const host = want === 'local' ? '127.0.0.1' : want === 'lan' ? '0.0.0.0' : '';
+  if (!host) return sendJson(res, 400, { ok: false, error: 'host 只能是 local 或 lan' });
+  const before = config.panelHost;
+  config.panelHost = host;
+  let extra = '';
+  // 放开到局域网的同时必须带密码，否则谁来都能管这台服
+  if (host !== '127.0.0.1' && config.panelPasswordEnabled === false) {
+    config.panelPasswordEnabled = true;
+    extra = '；同时帮你把面板密码打开了（局域网必须有密码）';
+  }
+  saveConfig();
+  audit(req, 'panel.bind', { before, after: host }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: { host, lanOpen: host !== '127.0.0.1' },
+    note: (before === host ? '监听范围没变' : `已改成 ${host}，重启面板后生效`) + extra
+  });
+});
+
+/* ---- 面板端口的防火墙放行：远程/手机进不来时最常见的原因就是这个 ---- */
+function firewallRuleName(port) {
+  return '服务器控制台面板 ' + port;
+}
+
+function firewallRuleExists(port) {
+  return firewallNamedRule(port);
+}
+
+/** 端口规则（我们自己加的那条） */
+function firewallNamedRule(port) {
+  try {
+    const out = execFileSync('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=' + firewallRuleName(port)], {
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000
+    });
+    return /是|Yes|allow/i.test(out) && /TCP/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+route('GET', '/api/panel/firewall', async (req, res) => {
+  const port = Number(config.panelPort || 8791);
+  sendJson(res, 200, { ok: true, data: { port, allowed: firewallRuleExists(port) } });
+});
+
+route('POST', '/api/panel/firewall', async (req, res) => {
+  const port = Number(config.panelPort || 8791);
+  if (firewallRuleExists(port)) return sendJson(res, 200, { ok: true, note: '防火墙已经放行过 ' + port + ' 了', data: { allowed: true } });
+  const rule = firewallRuleName(port);
+  const cmd =
+    `Start-Process -FilePath netsh -Verb RunAs -Wait -ArgumentList 'advfirewall firewall add rule name="${rule}" dir=in action=allow protocol=TCP localport=${port}'`;
+  try {
+    execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], {
+      windowsHide: true,
+      timeout: 90000
+    });
+  } catch (e) {
+    return sendJson(res, 500, { ok: false, error: '没能自动放行（大概是 UAC 被拒）。手动来：以管理员身份运行命令提示符，执行 netsh advfirewall firewall add rule name="' + rule + '" dir=in action=allow protocol=TCP localport=' + port });
+  }
+  const allowed = firewallRuleExists(port);
+  audit(req, 'panel.firewall', { port, allowed }, allowed ? 'ok' : 'unknown');
+  sendJson(res, 200, {
+    ok: allowed,
+    data: { allowed, port },
+    error: allowed ? '' : '命令跑完了但没读到规则，可能被安全软件拦了'
+  });
+});
+
+/* ---- 接入真实服务器（TShock 接入向导） ---- */
+
+function tshockCfgPath(dir) {
+  return path.join(dir, 'tshock', 'config.json');
+}
+
+route('GET', '/api/tshock/detect', async (req, res, url) => {
+  const dir = String(url.searchParams.get('dir') || config.tshock.dir || '').trim();
+  if (!dir) return sendJson(res, 400, { ok: false, error: '先填 TShock 服务器根目录（有 TShock.Server.exe 那层）' });
+  const p = tshockCfgPath(dir);
+  if (!fs.existsSync(p)) {
+    return sendJson(res, 404, {
+      ok: false,
+      dir,
+      configPath: p,
+      error: '没找到 tshock\\config.json，说明这服还没成功启动过一次。先双击 TShock.Server.exe 跑一次，让它生成配置。'
+    });
+  }
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: 'config.json 解析失败：' + err.message });
+  }
+  const s = j.Settings || j;
+  sendJson(res, 200, {
+    ok: true,
+    dir,
+    configPath: p,
+    restEnabled: !!s.RestApiEnabled,
+    restPort: Number(s.RestApiPort || 7878),
+    serverPort: Number(s.ServerPort || 7777),
+    maxReq: s.RestApiMaxRequestsPerSecond || '',
+    nested: !!j.Settings,
+    worldsExists: fs.existsSync(path.join(dir, 'Worlds')),
+    pluginsExists: fs.existsSync(path.join(dir, 'ServerPlugins')),
+    pluginsCount: fs.existsSync(path.join(dir, 'ServerPlugins'))
+      ? fs.readdirSync(path.join(dir, 'ServerPlugins')).filter((f) => f.toLowerCase().endsWith('.dll')).length
+      : 0
+  });
+});
+
+route('POST', '/api/tshock/enable-rest', async (req, res) => {
+  const body = await readBody(req);
+  const dir = String(body.dir || config.tshock.dir || '').trim();
+  const port = Number(body.port || 7878);
+  if (!dir) return sendJson(res, 400, { ok: false, error: '先填 TShock 服务器根目录' });
+  const p = tshockCfgPath(dir);
+  if (!fs.existsSync(p)) return sendJson(res, 404, { ok: false, error: `没找到 ${p}，服务器还没启动过` });
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: 'config.json 解析失败：' + err.message });
+  }
+  const backup = `${p}.bak-${Date.now()}`;
+  fs.copyFileSync(p, backup);
+  const s = j.Settings || j;
+  const before = { RestApiEnabled: s.RestApiEnabled, RestApiPort: s.RestApiPort };
+  s.RestApiEnabled = true;
+  s.RestApiPort = port;
+  fs.writeFileSync(p, JSON.stringify(j, null, 2), 'utf8');
+  config.tshock.dir = dir;
+  config.tshock.restPort = port;
+  saveConfig();
+  audit(req, 'tshock.enableRest', { dir, port, before }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    configPath: p,
+    backup,
+    port,
+    note: '改好了。重启 TShock 服务器才生效（重启命令：/off 再启动，或直接关窗口再开）。'
+  });
+});
+
+route('POST', '/api/tshock/connect', async (req, res) => {
+  const body = await readBody(req);
+  const host = String(body.host || '127.0.0.1').trim();
+  const port = Number(body.port || 7878);
+  const username = String(body.username || '').trim();
+  const password = String(body.password || '');
+  if (!username || !password) return sendJson(res, 400, { ok: false, error: '要填 TShock 账号和密码（一般是 superadmin）' });
+
+  let token = '';
+  try {
+    const u = `http://${host}:${port}/v2/token/create?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`;
+    const r = await fetch(u, { headers: { 'User-Agent': 'tshock-plaza' }, signal: AbortSignal.timeout(10000) });
+    const text = await r.text();
+    if (r.status === 401) return sendJson(res, 400, { ok: false, error: '账号或密码不对' });
+    if (!r.ok) return sendJson(res, 502, { ok: false, error: `TShock 返回 HTTP ${r.status}：${text.slice(0, 120)}` });
+    let j = null;
+    try {
+      j = JSON.parse(text);
+    } catch {
+      /* ignore */
+    }
+    token = (j && (j.token || (j.response && j.response.token))) || '';
+    if (!token) return sendJson(res, 502, { ok: false, error: '没拿到 token，返回内容是：' + text.slice(0, 160) });
+  } catch (err) {
+    const code = (err && err.cause && err.cause.code) || '';
+    const raw = `${code} ${err && err.message ? err.message : ''}`;
+    const m = /ECONNREFUSED|fetch failed/i.test(raw)
+      ? `连不上 ${host}:${port}。要么服务器没启动，要么 REST 没开（tshock/config.json 里 RestApiEnabled 得是 true），要么端口不对`
+      : /TimeoutError|ETIMEDOUT|timeout/i.test(raw)
+      ? `连 ${host}:${port} 超时，检查端口和防火墙`
+      : /ENOTFOUND|EAI_AGAIN/i.test(raw)
+      ? `域名或 IP 解析不到：${host}`
+      : raw.trim();
+    return sendJson(res, 502, { ok: false, error: m });
+  }
+
+  config.tshock.host = host;
+  config.tshock.restPort = port;
+  config.tshock.token = token;
+  // 记住账号（密码做一层 base64，只是别让 config.json 直接明文摆着），
+  // 之后服务器重启，面板自己就能换新令牌，不用你再来点一次。
+  config.tshock.user = username;
+  config.tshock.secret = Buffer.from(password, 'utf8').toString('base64');
+  config.tshock.mode = 'live';
+  if (config.tshock.dir) {
+    const w = path.join(config.tshock.dir, 'Worlds');
+    const pg = path.join(config.tshock.dir, 'ServerPlugins');
+    if (!config.paths.worlds && fs.existsSync(w)) config.paths.worlds = w;
+    if (!config.paths.plugins && fs.existsSync(pg)) config.paths.plugins = pg;
+  }
+  saveConfig();
+  audit(req, 'tshock.connect', { host, port, username }, 'ok');
+
+  const st = await client.call('/v2/server/status', { players: 'true', rules: 'true' });
+  sendJson(res, 200, {
+    ok: true,
+    token: token.slice(0, 8) + '…',
+    tokenFull: false,
+    status: st.ok ? (st.data && st.data.name) || '已连接' : '拿到 token 但读状态失败：' + (st.error || ''),
+    dotnet: true
+  });
+});
+
+route('POST', '/api/tshock/refresh', async (req, res) => {
+  const r = await refreshToken();
+  audit(req, 'tshock.refresh', {}, r.ok ? 'ok' : r.error);
+  sendJson(res, r.ok ? 200 : 400, r.ok ? { ok: true, note: '令牌已续上' } : { ok: false, error: r.error });
+});
+
+route('POST', '/api/tshock/mode', async (req, res) => {
+  const body = await readBody(req);
+  const mode = body.mode === 'demo' ? 'demo' : 'live';
+  config.tshock.mode = mode;
+  saveConfig();
+  audit(req, 'tshock.mode', { mode }, 'ok');
+  sendJson(res, 200, { ok: true, mode });
+});
+
+/* ---- 设置 ---- */
+route('POST', '/api/settings/paths', async (req, res) => {
+  const body = await readBody(req);
+  if (body.worlds !== undefined) config.paths.worlds = String(body.worlds).trim();
+  if (body.players !== undefined) config.paths.players = String(body.players).trim();
+  if (body.plugins !== undefined) config.paths.plugins = String(body.plugins).trim();
+  saveConfig();
+  audit(req, 'settings.paths', config.paths, 'ok');
+  sendJson(res, 200, { ok: true, paths: config.paths });
+});
+
+route('GET', '/api/audit', async (req, res, url) => {
+  const limit = Number(url.searchParams.get('limit')) || 200;
+  sendJson(res, 200, { ok: true, logs: readAudit(Math.min(limit, 1000)) });
+});
+
+/* ------------------------------------------------------------------ */
+/* 静态文件                                                            */
+/* ------------------------------------------------------------------ */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2'
+};
+
+function serveStatic(req, res, pathname) {
+  let rel = decodeURIComponent(pathname);
+  if (rel === '/' || rel === '') rel = '/index.html';
+  const full = path.join(PUBLIC_DIR, path.normalize(rel));
+  if (!full.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    return res.end('forbidden');
+  }
+  fs.readFile(full, (err, data) => {
+    if (err) {
+      // 单页应用兜底
+      fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (e2, html) => {
+        if (e2) {
+          res.writeHead(404);
+          return res.end('not found');
+        }
+        res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store, no-cache, must-revalidate' });
+        res.end(html);
+      });
+      return;
+    }
+    const ext = path.extname(full).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-store, no-cache, must-revalidate'
+    });
+    res.end(data);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 服务                                                                */
+/* ------------------------------------------------------------------ */
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = url.pathname;
+
+  if (!pathname.startsWith('/api/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      return res.end();
+    }
+    return serveStatic(req, res, pathname);
+  }
+
+  const handler = routes.find((r) => r.method === req.method && r.pathname === pathname);
+  if (!handler) return sendJson(res, 404, { ok: false, error: `接口不存在: ${pathname}` });
+
+  if (handler.auth && passwordOn() && !getSession(req)) return sendJson(res, 401, { ok: false, error: '未登录', needLogin: true });
+
+  try {
+    await handler.handler(req, res, url);
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err && err.message ? err.message : '服务器内部错误' });
+  }
+});
+
+function listen(port, attempt = 0) {
+  server.once('error', (err) => {
+    if (err.code === 'EADDRINUSE' && attempt < 10) {
+      listen(port + 1, attempt + 1);
+    } else {
+      console.error('启动失败：', err.message);
+      process.exit(1);
+    }
+  });
+  server.listen(port, config.panelHost, () => {
+    const addr = `http://127.0.0.1:${port}`;
+    const line = '─'.repeat(58);
+    console.log(line);
+    console.log('  服务器控制台 · 泰拉瑞亚 TShock 管理面板  v' + VERSION);
+    console.log(line);
+    console.log('  面板地址   ' + addr);
+    if (config.panelHost !== '127.0.0.1') {
+      // 远程管理地址：手机 / 另一台电脑直接开这个
+      let urls = [];
+      try {
+        const lan = netlan.collect({ gamePort: config.tshock.serverPort, panelPort: port });
+        const real = (lan.list || []).filter((x) => !x.virtual && x.private);
+        urls = (real.length ? real : lan.list || []).map((x) => `http://${x.ip}:${port}`);
+      } catch {
+        /* 网卡读不到就算了 */
+      }
+      console.log('  远程地址   ' + (urls.length ? urls.join('   ') : '没读到局域网 IP'));
+      console.log('  监听范围   ' + config.panelHost + '（同网段设备可访问；进不来先看防火墙有没有放行 ' + port + '）');
+    }
+    console.log('  访问密码   ' + config.panelPassword + '   （改 config.json 里 panelPassword）');
+    console.log('  运行模式   ' + (currentMode() === 'demo' ? '演示模式（无真实服务器，数据是假的）' : '真实服务器'));
+    console.log('  TShock     ' + config.tshock.host + ':' + config.tshock.restPort + (config.tshock.token ? '（令牌已配置）' : '（还没配令牌）'));
+    console.log('  存档目录   世界：' + (config.paths.worlds || '未设置'));
+    console.log('             角色：' + (config.paths.players || '未设置'));
+    console.log(line);
+    console.log('  关闭这个窗口 = 关闭面板，游戏服务器不受影响');
+    console.log(line);
+  });
+}
+
+// 面板原生插件（worker 线程）：启动时把启用中的拉起来，退出时收尸
+try {
+  initPanelPlugins();
+} catch (e) {
+  logLine('panelplugin.init', (e && e.message) || String(e));
+}
+process.on('exit', () => {
+  try {
+    if (panelPlugins) panelPlugins.stopAll();
+  } catch {
+    /* 退出阶段别抛 */
+  }
+});
+
+listen(config.panelPort);
+
+/* 会话过期清理 */
+setInterval(() => {
+  const now = Date.now();
+  for (const [sid, s] of sessions) if (s.expires < now) sessions.delete(sid);
+}, 10 * 60 * 1000).unref();

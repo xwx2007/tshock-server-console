@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>服务器控制台 · 泰拉瑞亚 TShock 管理面板</title>
+<link rel="stylesheet" href="/style.css?v=106" />
+</head>
+<body class="theme-dark">
+
+<!-- 登录遮罩 -->
+<div id="login" class="login hide">
+  <form class="login-card" id="loginForm">
+    <div class="logo-mark">TS</div>
+    <h1>服务器控制台</h1>
+    <p class="muted">泰拉瑞亚 TShock · 网页管理面板</p>
+    <label class="field">
+      <span>访问密码</span>
+      <input type="password" id="loginPassword" placeholder="启动面板时窗口里打印的那串密码" autocomplete="current-password" />
+    </label>
+    <button class="btn primary block" type="submit">进入控制台</button>
+    <p class="hint" id="loginHint">第一次用？启动面板的窗口里会打印访问密码，复制过来即可。</p>
+  </form>
+</div>
+
+<!-- 主框架 -->
+<div id="app" class="app hide">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">TS</div>
+      <div>
+        <b>服务器控制台</b>
+        <small>v1.1 · TShock 管理</small>
+      </div>
+    </div>
+    <nav id="nav" class="nav"></nav>
+    <div class="sidebar-foot">
+      <div id="modeBadge" class="mode-badge">检测中…</div>
+      <button class="btn ghost small" id="logoutBtn"><span class="btn-ic" data-ic="logout"></span><span>退出面板</span></button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="nav-toggle" id="navToggle" title="菜单" aria-label="打开菜单"><span class="btn-ic" data-ic="menu"></span></button>
+        <h2 id="pageTitle">总览</h2>
+        <span id="pageSub" class="muted"></span>
+        <span id="scopePill" class="pill" title="点一下在原版服务器和 TShock 之间切换视图（只切视图，不会启停进程）">TShock · 7777</span>
+      </div>
+      <div class="topbar-right">
+        <button id="remoteAddr" class="pill ok addr-pill" hidden title="手机 / 另一台电脑用这个地址打开面板，点一下复制">远程 …</button>
+        <a id="updateBadge" class="pill warn" href="#" hidden>有新版本</a>
+        <span id="connPill" class="pill">连接中…</span>
+        <button class="btn ghost small" id="themeBtn" title="切换到夜间模式（灰底白字）"><span class="btn-ic" data-ic="moon"></span><span id="themeLabel">夜间</span></button>
+        <button class="btn ghost small" id="zoomOut" title="字小一点">A−</button>
+        <button class="btn ghost small" id="zoomIn" title="字大一点">A＋</button>
+        <button class="btn ghost small" id="refreshBtn" title="刷新当前页"><span class="btn-ic" data-ic="refresh"></span><span>刷新</span></button>
+      </div>
+    </header>
+    <section id="view" class="view"></section>
+  </main>
+</div>
+
+<div id="wizard" class="wizard hide"></div>
+<div id="toasts" class="toasts"></div>
+<div id="navMask" class="nav-mask"></div>
+<div id="modal" class="modal hide">
+  <div class="modal-card">
+    <h3 id="modalTitle">确认</h3>
+    <div id="modalBody" class="modal-body"></div>
+    <div class="modal-actions">
+      <button class="btn ghost" id="modalCancel">取消</button>
+      <button class="btn danger" id="modalOk">确认</button>
+    </div>
+  </div>
+</div>
+
+<script src="/data/commands.js?v=69"></script>
+<script src="/data/permissions.js?v=69"></script>
+<script src="/data/items.js?v=69"></script>
+<script src="/icons.js?v=69"></script>
+<script src="/app.js?v=106"></script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
