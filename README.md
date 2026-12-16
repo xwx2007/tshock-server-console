@@ -2,7 +2,7 @@
 
 给 TShock 服务器用的网页控制台：**插件广场**（抓取插件市场）、世界、玩家、角色背包、账号、权限组、封禁、存档备份、命令手册，一个页面全管。
 
-- 纯 Node.js，**零第三方依赖**（Node 18+ 即可；本机已自带 `runtime\node.exe`，不用另外装）
+- 纯 Node.js，**零第三方依赖**（Node 18+ 即可；Windows 包里自带 `runtime\node.exe`，不用另外装）
 - 真实服务器 / 演示模式双跑：没开服务器也能先把界面玩明白
 - 插件广场三个源实时抓取（中文插件库 / 官方精选 / GitHub 社区），带缓存，断网也能看
 - 只放行 TShock 官方 REST 端点，不会变成任意内网代理
@@ -12,11 +12,33 @@
 
 ## 1. 怎么启动
 
+### Windows
+
 **直接双击 `start.bat`** 就行。它会：
 
 1. 优先用目录里的 `runtime\node.exe`（所以机器上没装 Node.js 也能跑）；
 2. 检测 8791 是否已被占用——已占用就直接帮你打开浏览器，不会再起一个挤到 8792；
 3. 启动面板并自动打开 `http://127.0.0.1:8791`。
+
+### Linux
+
+```bash
+tar -xzf ServerConsole-Linux-*.tar.gz
+cd ServerConsole-Linux-*
+./start-linux.sh
+```
+
+`start-linux.sh` 会自动找 `node`（PATH 里没有就去 `/opt/nodejs/*`、`~/.nvm` 里翻），版本不够会直接说；
+第一次运行会自动从 `config.example.json` 生成一份 `config.json`。只需要 Node 18+，
+开 TShock 服才需要系统的 `dotnet`（`sudo apt install -y dotnet-runtime-9.0`）。
+
+Linux 上的差别：
+
+- TShock 服务端用 `dotnet TShock.Server.dll` 起，不是 exe；
+- 原版服默认找 `TerrariaServer.bin.x86_64`；
+- 「弹终端窗口」这条在 Linux 上不出（桌面差异太大），直接用面板里的控制台；
+- 「放行防火墙」按钮改成提示，Linux 自己用 `sudo ufw allow 8791/tcp`，云服务器还要开安全组；
+- 选文件夹按钮走 `zenity` / `kdialog`，都没有就手粘路径。
 
 启动后黑窗口会打印：
 
@@ -467,16 +489,19 @@ TShock 和泰拉瑞亚服务端是第三方作品，各有各的发布渠道，�
 
 壳源码在 `launcher/Program.cs`，`build.ps1` 会用系统自带的 `csc.exe` 自动编译，改完直接重新打包。
 
-## 两个版本
+## 发布包
 
-| | 轻量开服版 | 完整版 |
+| 平台 | 拿到什么 | 怎么用 |
 | --- | --- | --- |
-| 打包命令 | `build.ps1 -Lite` | `build.ps1` |
-| 安装包 | 44.7 MB | 181.6 MB |
-| AI 助手 | 无（入口自动隐藏） | 有，含 dsh 插件能力 |
-| 适合谁 | 只想把服开起来的玩家 | 想让 AI 代管服务器的 |
+| Windows | `ServerConsole-Setup.exe` / `ServerConsole-Portable.zip` | 双击安装，或解压后双击 `start.bat` |
+| Linux | `ServerConsole-Linux-x.y.z.tar.gz` | 解压后 `./start-linux.sh` |
+| 源码 | 仓库本身 | `node server.js`，零依赖 |
 
-轻量版通过 `/api/edition` 告诉前端自己是 lite，导航里的「AI 助手」和设置页的 AI / DSH 卡片会按 CSS 自动收起，点不到也就不会报错。
+Windows 包装好即用（自带 Node、.NET、winpty、桌面壳）；Linux 包只带面板，
+Node 和 dotnet 用系统自带的——服务器上本来就有，没必要塞进去。
+
+AI 助手是可选的：面板不绑任何服务商，在「设置 → AI」里填自己的 `baseURL + 模型名 + Key` 才启用，
+不填那些入口不出现，也不会有任何网络请求。
 
 ## 随包内置的运行库
 

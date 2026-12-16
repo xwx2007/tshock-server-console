@@ -13,6 +13,11 @@ const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 
+// 服务端文件名按平台换：Windows 是 exe，Linux 是 dll（dotnet 跑）、原版服是 bin.x86_64
+const IS_WIN = process.platform === 'win32';
+const TS_EXE_NAME = IS_WIN ? 'TShock.Server.exe' : 'TShock.Server.dll';
+const VANILLA_EXE_NAME = IS_WIN ? 'TerrariaServer.exe' : 'TerrariaServer.bin.x86_64';
+
 const { TShockClient } = require('./lib/rest');
 const store = require('./lib/files');
 const demo = require('./lib/demo');
@@ -160,7 +165,7 @@ function loadConfig() {
   cfg.onboarded = !!cfg.onboarded;
   // 原版服（1.4.6+ 官方跨平台）：TShock 跟不上版本时，手机/PC 同版本可以连这个
   cfg.vanilla = Object.assign(
-    { enabled: true, dir: '', exe: 'TerrariaServer.exe', configFile: 'serverconfig.txt', port: 7778 },
+    { enabled: true, dir: '', exe: VANILLA_EXE_NAME, configFile: 'serverconfig.txt', port: 7778 },
     cfg.vanilla || {}
   );
   if (!cfg.vanilla.dir) {
@@ -3244,8 +3249,8 @@ route('POST', '/api/update/config', async (req, res) => {
 route('GET', '/api/onboard/status', async (req, res) => {
   const info = {
     onboarded: !!config.onboarded,
-    hasTshock: !!(config.tshock.dir && fs.existsSync(path.join(config.tshock.dir, 'TShock.Server.exe'))),
-    hasVanilla: !!(config.vanilla.dir && fs.existsSync(path.join(config.vanilla.dir, config.vanilla.exe || 'TerrariaServer.exe'))),
+    hasTshock: !!(config.tshock.dir && fs.existsSync(path.join(config.tshock.dir, TS_EXE_NAME))),
+    hasVanilla: !!(config.vanilla.dir && fs.existsSync(path.join(config.vanilla.dir, config.vanilla.exe || VANILLA_EXE_NAME))),
     hasWorlds: false,
     version: VERSION,
   };
@@ -3263,8 +3268,8 @@ route('POST', '/api/onboard/save', async (req, res) => {
   const vDir = String(body.vanillaDir || '').trim();
   const saved = {};
   if (tsDir) {
-    if (!fs.existsSync(path.join(tsDir, 'TShock.Server.exe'))) {
-      return sendJson(res, 400, { ok: false, error: '这个目录里没有 TShock.Server.exe，确认选的是解压后的服务端目录' });
+    if (!fs.existsSync(path.join(tsDir, TS_EXE_NAME))) {
+      return sendJson(res, 400, { ok: false, error: '这个目录里没有 ' + TS_EXE_NAME + '，确认选的是解压后的服务端目录' });
     }
     config.tshock.dir = tsDir;
     saved.tshockDir = tsDir;
@@ -3281,8 +3286,8 @@ route('POST', '/api/onboard/save', async (req, res) => {
     }
   }
   if (vDir) {
-    if (!fs.existsSync(path.join(vDir, 'TerrariaServer.exe'))) {
-      return sendJson(res, 400, { ok: false, error: '这个目录里没有 TerrariaServer.exe（原版服务端）' });
+    if (!fs.existsSync(path.join(vDir, (config.vanilla && config.vanilla.exe) || VANILLA_EXE_NAME))) {
+      return sendJson(res, 400, { ok: false, error: '这个目录里没有 ' + VANILLA_EXE_NAME + '（原版服务端）' });
     }
     config.vanilla.dir = vDir;
     saved.vanillaDir = vDir;
@@ -3517,6 +3522,16 @@ function firewallRuleExists(port) {
 
 /** 端口规则（我们自己加的那条） */
 function firewallNamedRule(port) {
+  if (process.platform !== 'win32') {
+    // Linux 用 ufw 居多：没装 / 没开 / 读不到，一律当「没拦」；开了就查端口有没有 ALLOW
+    try {
+      const status = execFileSync('sh', ['-c', 'ufw status 2>/dev/null'], { encoding: 'utf8', timeout: 5000 });
+      if (!status.trim() || /Status:\s*inactive/i.test(status)) return true;
+      return new RegExp('^\\s*' + port + '(\\/tcp)?\\s+ALLOW', 'mi').test(status);
+    } catch {
+      return true;
+    }
+  }
   try {
     const out = execFileSync('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=' + firewallRuleName(port)], {
       encoding: 'utf8',
@@ -3537,6 +3552,16 @@ route('GET', '/api/panel/firewall', async (req, res) => {
 
 route('POST', '/api/panel/firewall', async (req, res) => {
   const port = Number(config.panelPort || 8791);
+  if (process.platform !== 'win32') {
+    return sendJson(res, 200, {
+      ok: true,
+      data: { allowed: firewallRuleExists(port), port },
+      note:
+        'Linux 不用这个按钮。如果外面连不上，检查 ufw：sudo ufw allow ' +
+        port +
+        '/tcp（或云服务器的安全组要放行这个端口）'
+    });
+  }
   if (firewallRuleExists(port)) return sendJson(res, 200, { ok: true, note: '防火墙已经放行过 ' + port + ' 了', data: { allowed: true } });
   const rule = firewallRuleName(port);
   const cmd =
