@@ -115,16 +115,53 @@
     hole.style.width = Math.min(window.innerWidth - left, r.width + pad * 2) + 'px';
     hole.style.height = Math.min(window.innerHeight - top, r.height + pad * 2) + 'px';
 
-    const tw = Math.min(360, window.innerWidth - 24);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 12;
+    const tw = Math.min(360, vw - 24);
     tip.style.width = tw + 'px';
-    const below = r.bottom + 12;
-    const above = r.top - 12 - tip.offsetHeight;
-    const useBelow = below + tip.offsetHeight < window.innerHeight - 12 || above < 12;
-    tip.style.top = (useBelow ? below : Math.max(12, above)) + 'px';
-    const centerX = r.left + r.width / 2;
-    const left2 = Math.max(12, Math.min(window.innerWidth - tw - 12, centerX - tw / 2));
-    tip.style.left = left2 + 'px';
-    tip.classList.toggle('is-below', useBelow);
+    // 先定宽再读高度，句子换行后的真实高度才算得准
+    const th = Math.min(tip.offsetHeight, vh - 24);
+
+    // 目标比屏幕一半还高（侧栏、整块卡片）就别上下贴了，会顶出屏幕：
+    // 这时放它旁边、纵向贴住它上部，保证整块提示框都在视口里
+    const tall = r.height > vh * 0.55;
+    let tipTop;
+    let tipLeft;
+    if (tall) {
+      tipTop = Math.max(gap, Math.min(vh - th - gap, r.top + 24));
+      const rightSide = r.right + gap;
+      tipLeft = Math.max(gap, Math.min(vw - tw - gap, rightSide));
+    } else {
+      const below = r.bottom + gap;
+      const above = r.top - gap - th;
+      let useBelow = below + th <= vh - gap;
+      if (!useBelow && above < gap) useBelow = true;
+      tipTop = useBelow ? below : above;
+      // 兜底：还是越界就贴边，绝不让按钮那一行被窗口切掉
+      tipTop = Math.max(gap, Math.min(tipTop, vh - th - gap));
+      const centerX = r.left + r.width / 2;
+      tipLeft = Math.max(gap, Math.min(vw - tw - gap, centerX - tw / 2));
+      tip.classList.toggle('is-below', useBelow);
+    }
+    if (tall) tip.classList.remove('is-below');
+    tip.style.top = tipTop + 'px';
+    tip.style.left = tipLeft + 'px';
+  }
+
+  // 窄屏（手机 / 小窗口）侧栏是收起的抽屉，讲侧栏里的条目之前先把它拉开
+  function maybeOpenNav(el, done) {
+    const nav = document.querySelector('#nav');
+    const toggle = document.querySelector('#navToggle');
+    const inNav = nav && el && (el === nav || nav.contains(el));
+    if (!inNav) return done();
+    const r = nav.getBoundingClientRect();
+    const offscreen = r.right <= 4 || r.left < -4;
+    if (offscreen && toggle && getComputedStyle(toggle).display !== 'none') {
+      toggle.click();
+      return setTimeout(done, 280);
+    }
+    done();
   }
 
   function go(i, dir) {
@@ -140,21 +177,23 @@
       if (next < 0 || next > steps.length - 1) return close();
       return go(next, dir);
     }
-    const r = el.getBoundingClientRect();
-    if (r.top < 40 || r.bottom > window.innerHeight - 40) {
-      try {
-        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      } catch {
-        el.scrollIntoView();
-      }
-    }
     tip.querySelector('#tourTitle').textContent = st.title;
     tip.querySelector('#tourText').textContent = st.text;
     tip.querySelector('#tourStep').textContent = idx + 1 + ' / ' + steps.length;
     tip.querySelector('#tourPrev').style.visibility = idx === 0 ? 'hidden' : 'visible';
     tip.querySelector('#tourNext').textContent = idx === steps.length - 1 ? '开始用' : '下一步';
-    // 等滚动/重排落地再定位
-    setTimeout(() => place(el), 60);
+    maybeOpenNav(el, () => {
+      const r = el.getBoundingClientRect();
+      if (r.top < 40 || r.bottom > window.innerHeight - 40) {
+        try {
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        } catch {
+          el.scrollIntoView();
+        }
+      }
+      // 等滚动/重排落地再定位
+      setTimeout(() => place(el), 60);
+    });
   }
 
   function onResize() {
@@ -202,6 +241,19 @@
   function run() {
     build();
     steps = STEPS.filter((s) => document.querySelector(s.sel));
+    // 绝不让用户「看着屏幕外框」：侧栏收起时，第一步改讲左上角的 ☰
+    const nav = document.querySelector('#nav');
+    const toggle = document.querySelector('#navToggle');
+    if (nav && toggle && getComputedStyle(toggle).display !== 'none' && nav.getBoundingClientRect().right <= 4) {
+      const i = steps.findIndex((s) => s.sel === '#nav');
+      if (i >= 0) {
+        steps[i] = {
+          sel: '#navToggle',
+          title: '左上角 ☰ = 全部功能',
+          text: '窗口窄的时候左边那一列收起来了，点这个按钮展开：总览、世界、玩家、文件备份、服务器库都在里面。点错了也不要紧，不会弄坏服务器。'
+        };
+      }
+    }
     if (!steps.length) {
       close();
       return;
