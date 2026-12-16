@@ -313,7 +313,7 @@ function renderNav() {
         ? `<div class="nav-group">${n.group}</div>`
         : n.sep
         ? '<div class="nav-sep"></div>'
-        : `<a class="nav-item" data-route="${n.id}" href="#/${n.id}"><span class="ico">${icon(n.ico)}</span><span>${n.title}</span></a>`
+        : `<a class="nav-item" data-route="${n.id}" href="#/${n.id}" title="${esc(n.title)}"><span class="ico">${icon(n.ico)}</span><span>${n.title}</span></a>`
     ).join('');
   const active = (location.hash || '#/plaza').replace('#/', '').split('?')[0] || 'plaza';
   S.route = nav.some((n) => n.id === active) ? active : 'plaza';
@@ -6345,6 +6345,28 @@ $('#navToggle').addEventListener('click', () => appShell.classList.toggle('nav-o
 $('#navMask').addEventListener('click', () => appShell.classList.remove('nav-open'));
 document.addEventListener('click', (e) => {
   if (e.target.closest && e.target.closest('.nav-item')) appShell.classList.remove('nav-open');
+});
+
+/* 宽屏：左侧栏目可收起成图标条，记住选择（下次打开还是收着的） */
+const NAV_COLLAPSE_KEY = 'plazaNavCollapsed';
+function applyNavCollapsed(on) {
+  appShell.classList.toggle('nav-collapsed', !!on);
+  const btn = $('#navCollapse');
+  if (btn) {
+    btn.title = on ? '展开左侧栏目' : '收起左侧栏目，给内容腾地方';
+    btn.setAttribute('aria-expanded', on ? 'false' : 'true');
+  }
+  // 页面里有按宽度算的东西（时间轴、图表、卡片分栏），宽度变了让它重算
+  setTimeout(() => {
+    window.dispatchEvent(new Event('resize'));
+    if (window.PlazaTour) window.PlazaTour.__reflow && window.PlazaTour.__reflow();
+  }, 240);
+}
+applyNavCollapsed(localStorage.getItem(NAV_COLLAPSE_KEY) === '1');
+$('#navCollapse').addEventListener('click', () => {
+  const on = !appShell.classList.contains('nav-collapsed');
+  applyNavCollapsed(on);
+  localStorage.setItem(NAV_COLLAPSE_KEY, on ? '1' : '0');
 });
 
 $('#modalCancel').addEventListener('click', () => closeModal(false));

@@ -142,10 +142,42 @@ textarea { min-height: 96px; resize: vertical; font-family: "Cascadia Mono", Con
   height: 100vh;
 }
 
-.brand { display: flex; align-items: center; gap: 10px; padding: 4px 6px 14px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 6px 14px; padding-right: 34px; }
 .brand-mark { width: 38px; height: 38px; margin: 0; border-radius: 6px; font-size: 15px; }
 .brand b { display: block; font-size: 15px; letter-spacing: .5px; }
 .brand small { color: var(--muted); font-size: 11px; }
+
+/* 收起 / 展开左侧栏目（宽屏用，窄屏是抽屉，不需要它） */
+.nav-collapse {
+  position: absolute; top: 18px; right: 10px; z-index: 3;
+  width: 26px; height: 26px; padding: 0;
+  display: grid; place-items: center;
+  border: 1px solid var(--line); border-radius: 7px;
+  background: transparent; color: var(--muted);
+  cursor: pointer; transition: color .15s, border-color .15s, background .15s;
+}
+.nav-collapse:hover { color: var(--text); border-color: var(--line-2); background: rgba(255, 255, 255, .06); }
+.nav-collapse .ic { width: 14px; height: 14px; }
+.nav-collapse .ic-collapsed { display: none; }
+body.theme-light .nav-collapse:hover { background: rgba(0, 0, 0, .05); }
+
+/* 收起态：只剩图标，鼠标停上去看 title */
+.app.nav-collapsed { grid-template-columns: 68px 1fr; }
+.app.nav-collapsed .sidebar { padding: 16px 8px; }
+.app.nav-collapsed .brand { justify-content: center; padding: 4px 0 8px; }
+.app.nav-collapsed .brand-text { display: none; }
+.app.nav-collapsed .nav-collapse { top: 64px; right: 50%; transform: translateX(50%); }
+.app.nav-collapsed .nav-collapse .ic-open { display: none; }
+.app.nav-collapsed .nav-collapse .ic-collapsed { display: block; }
+.app.nav-collapsed .nav-group,
+.app.nav-collapsed .nav-sep { display: none; }
+.app.nav-collapsed .nav-item { justify-content: center; padding: 10px 0; gap: 0; }
+.app.nav-collapsed .nav-item > span:not(.ico) { display: none; }
+.app.nav-collapsed .nav-item .ico { width: 20px; display: grid; place-items: center; }
+.app.nav-collapsed .nav-item .ic { width: 19px; height: 19px; }
+.app.nav-collapsed .mode-badge { display: none; }
+.app.nav-collapsed #logoutBtn { justify-content: center; padding: 8px 0; }
+.app.nav-collapsed #logoutBtn span:not(.btn-ic) { display: none; }
 
 .nav { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-right: 2px; scrollbar-width: thin; scrollbar-color: #4b5561 transparent; }
 .nav::-webkit-scrollbar { width: 6px; }
@@ -1277,6 +1309,8 @@ body.theme-light .ai-reply.err { color: #c0392b; }
 
 @media (max-width: 980px) {
   .nav-toggle { display: inline-grid; }
+  /* 窄屏是抽屉，收起按钮没意义 */
+  .nav-collapse { display: none !important; }
   .app { display: block; }
   .sidebar {
     position: fixed;

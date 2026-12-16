@@ -274,6 +274,13 @@
   window.PlazaTour = {
     start,
     close,
+    /** 侧栏收起/展开、窗口变化后重新贴一次高亮框 */
+    __reflow() {
+      if (!tip) return;
+      const st = steps[idx];
+      const el = st && document.querySelector(st.sel);
+      if (el) place(el);
+    },
     /** 没看过就自动弹一次；命令行 / 设置里想强制也可以传 true */
     maybeStart(force) {
       if (!force && localStorage.getItem(KEY)) return;
