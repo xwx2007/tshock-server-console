@@ -15,7 +15,12 @@ const { execFile } = require('child_process');
 
 // 服务端文件名按平台换：Windows 是 exe，Linux 是 dll（dotnet 跑）、原版服是 bin.x86_64
 const IS_WIN = process.platform === 'win32';
-const TS_EXE_NAME = IS_WIN ? 'TShock.Server.exe' : 'TShock.Server.dll';
+// Linux 的 TShock 发布包主文件叫 TShock.Server（apphost），少数只给 dll
+const TS_EXE_NAME = IS_WIN ? 'TShock.Server.exe' : 'TShock.Server';
+function hasTsServer(dir) {
+  if (!dir) return false;
+  return fs.existsSync(path.join(dir, TS_EXE_NAME)) || (!IS_WIN && fs.existsSync(path.join(dir, 'TShock.Server.dll')));
+}
 const VANILLA_EXE_NAME = IS_WIN ? 'TerrariaServer.exe' : 'TerrariaServer.bin.x86_64';
 
 const { TShockClient } = require('./lib/rest');
@@ -3249,7 +3254,7 @@ route('POST', '/api/update/config', async (req, res) => {
 route('GET', '/api/onboard/status', async (req, res) => {
   const info = {
     onboarded: !!config.onboarded,
-    hasTshock: !!(config.tshock.dir && fs.existsSync(path.join(config.tshock.dir, TS_EXE_NAME))),
+    hasTshock: hasTsServer(config.tshock.dir),
     hasVanilla: !!(config.vanilla.dir && fs.existsSync(path.join(config.vanilla.dir, config.vanilla.exe || VANILLA_EXE_NAME))),
     hasWorlds: false,
     version: VERSION,
@@ -3268,7 +3273,7 @@ route('POST', '/api/onboard/save', async (req, res) => {
   const vDir = String(body.vanillaDir || '').trim();
   const saved = {};
   if (tsDir) {
-    if (!fs.existsSync(path.join(tsDir, TS_EXE_NAME))) {
+    if (!hasTsServer(tsDir)) {
       return sendJson(res, 400, { ok: false, error: '这个目录里没有 ' + TS_EXE_NAME + '，确认选的是解压后的服务端目录' });
     }
     config.tshock.dir = tsDir;
