@@ -3829,6 +3829,34 @@ async function renderTshockConsole(view) {
 
   <div class="card hide" id="askCard"></div>
 
+  <details class="card fold" id="tAccCard">
+    <summary>
+      <span class="dot"></span><b>进服密码与准入</b>
+      <span class="fold-sum" id="tAccSum">读取中…</span>
+    </summary>
+    <div class="fold-body">
+      <div class="kv-grid" id="tAccInfo"><div class="info">读取中…</div></div>
+      <div class="search-row" style="margin-top:12px">
+        <input id="tPwd" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
+        <button class="btn primary" id="tPwdSave">保存密码</button>
+      </div>
+      <div class="tabs" id="tModes" style="margin-top:10px">
+        <button class="tab" data-tmode="open">开放</button>
+        <button class="tab" data-tmode="whitelist">白名单</button>
+        <button class="tab" data-tmode="blacklist">黑名单</button>
+      </div>
+      <div style="margin-top:8px">
+        <textarea id="tList" rows="3" placeholder="一行一个名字，例如：&#10;小明&#10;Steve"></textarea>
+      </div>
+      <div class="btn-row" style="margin-top:8px">
+        <button class="btn primary" id="tListSave">保存名单</button>
+        <button class="btn ghost" id="tAutoKick">自动踢：开</button>
+      </div>
+      <div class="note">TShock 本身只有「封禁」（在「封禁」页），没有白名单；这里的白/黑名单是面板自己盯日志实现的：有人进来就比对名字，不在白名单或命中黑名单就立刻 <code>/kick</code>。密码写进 <code>tshock/config.json</code>，运行中用 <code>/password</code> 即时生效。名单只对<b>这台实例</b>生效，原版服那边是另一份。</div>
+      <div id="tDeniedList"></div>
+    </div>
+  </details>
+
   <div class="card">
     <h3><span class="dot"></span>服务器输出 <span class="sub">stdout / stderr 实时</span></h3>
     <div class="console-out" id="srvOut"><div class="info">服务器还没被面板启动。回到上面选好世界点「启动选中世界」，日志会一行行滚到这里；已经开着的旧进程，点「刷新状态」也能接上。</div></div>
@@ -4052,6 +4080,98 @@ async function renderTshockConsole(view) {
     if (close) close.addEventListener('click', () => card.classList.add('hide'));
   };
 
+  /* ---- 准入（白/黑名单 + 进服密码）：和原版服那套同名，只是接口走 /api/tshock ---- */
+  let tAccMode = 'open';
+  let tAccAuto = true;
+  let tAccTick = 0;
+
+  const loadTAcc = async () => {
+    const box = $('#tAccInfo');
+    if (!box) return;
+    let r;
+    try {
+      r = await api('/api/tshock/access');
+    } catch {
+      return;
+    }
+    if (!r.ok) {
+      box.innerHTML = `<div class="info">${esc(r.error || '读不到准入设置')}</div>`;
+      return;
+    }
+    const a = r.data || {};
+    tAccMode = a.mode || 'open';
+    tAccAuto = a.autoKick !== false;
+    const modeShort = { open: '开放', whitelist: '白名单', blacklist: '黑名单' }[tAccMode] || tAccMode;
+    const n = (a.list || []).length;
+    const sum = $('#tAccSum');
+    if (sum) {
+      sum.textContent = `${modeShort} · ${a.password ? '有密码' : '无密码'} · ${n ? n + ' 人名单' : '名单空'} · 自动踢${tAccAuto ? '开' : '关'}`;
+    }
+    const pwd = a.password
+      ? '<span class="pill ok">已设置</span> <span class="mono">' + esc(a.password) + '</span>'
+      : '<span class="pill warn">没设</span> 谁都能进';
+    box.innerHTML = `
+      <div><span class="k">进服密码</span><span class="v">${pwd}</span></div>
+      <div><span class="k">准入模式</span><span class="v">${esc(
+        { open: '开放（谁都能进）', whitelist: '白名单', blacklist: '黑名单' }[tAccMode] || tAccMode
+      )}</span></div>
+      <div><span class="k">名单</span><span class="v">${
+        n ? n + ' 人：' + esc(a.list.slice(0, 8).join('、')) + (n > 8 ? ' 等' : '') : '空的'
+      }</span></div>
+      <div><span class="k">自动踢</span><span class="v">${tAccAuto ? '开（不合规矩的进来就踢）' : '关'}</span></div>`;
+    document.querySelectorAll('#tModes .tab').forEach((b) => b.classList.toggle('active', b.dataset.tmode === tAccMode));
+    const ta = $('#tList');
+    if (ta && document.activeElement !== ta) ta.value = (a.list || []).join('\n');
+    const ak = $('#tAutoKick');
+    if (ak) ak.textContent = '自动踢：' + (tAccAuto ? '开' : '关');
+    const pi = $('#tPwd');
+    if (pi && document.activeElement !== pi) pi.value = a.password || '';
+    const dn = $('#tDeniedList');
+    if (dn) {
+      const list = a.denied || [];
+      dn.innerHTML = list.length
+        ? '<div class="mini muted" style="margin-top:8px">最近被拦下：</div>' +
+          list
+            .slice(0, 8)
+            .map((x) => `<div class="mini">· ${esc(x.name)} — ${esc(x.reason)} · ${new Date(x.at).toLocaleTimeString()}</div>`)
+            .join('')
+        : '';
+    }
+  };
+
+  view.addEventListener('click', async (e) => {
+    const t = e.target;
+    if (t.id === 'tPwdSave') {
+      const v = (($('#tPwd') || {}).value || '').trim();
+      const r = await api('/api/tshock/access', { body: { password: v } });
+      toast(r.ok ? '已保存' : '保存失败', r.ok ? v ? '密码：' + v : '已取消密码' : r.error, r.ok ? '' : 'err');
+      await loadTAcc();
+      return;
+    }
+    if (t.id === 'tListSave') {
+      const v = (($('#tList') || {}).value || '');
+      const r = await api('/api/tshock/access', { body: { list: v.split('\n') } });
+      toast(r.ok ? '已保存' : '保存失败', r.ok ? '名单 ' + ((r.data && r.data.list) || []).length + ' 人' : r.error, r.ok ? '' : 'err');
+      await loadTAcc();
+      return;
+    }
+    if (t.id === 'tAutoKick') {
+      const r = await api('/api/tshock/access', { body: { autoKick: !tAccAuto } });
+      if (r.ok) toast('自动踢', tAccAuto ? '已关闭（不在名单里也放进来）' : '已开启');
+      else toast('没改成', r.error, 'err');
+      await loadTAcc();
+      return;
+    }
+    const mb = t.closest('[data-tmode]');
+    if (mb) {
+      const r = await api('/api/tshock/access', { body: { mode: mb.dataset.tmode } });
+      if (r.ok) toast('已切换', mb.textContent.trim());
+      else toast('切换失败', r.error, 'err');
+      await loadTAcc();
+    }
+  });
+
+  setTimeout(loadTAcc, 80);
   setTimeout(loadProc, 60);
   setTimeout(loadLog, 60);
   const procTimer = setInterval(() => {
@@ -4061,6 +4181,7 @@ async function renderTshockConsole(view) {
     }
     loadProc();
     loadLog();
+    if (++tAccTick % 3 === 0) loadTAcc();
   }, 2500);
 
   const out = $('#out');

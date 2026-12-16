@@ -48,7 +48,7 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
@@ -2424,7 +2424,69 @@ route('POST', '/api/vanilla/config', async (req, res) => {
 /* （官方原版服本身只有 password 和 kick 两个命令，其余靠面板兜起来）        */
 /* ------------------------------------------------------------------ */
 
-access.load(config.vanilla.dir || '');
+/* ------------------------------------------------------------------ */
+/* 进服准入层：每台实例一份名单（TShock / 原版都能用）                      */
+/* TShock 原生只有封禁（/ban）、白名单得装插件；原版只有 password + kick。   */
+/* 这里统一用面板兜：盯「xxx 已加入」，命中名单立刻踢；密码写进各自配置文件。   */
+/* ------------------------------------------------------------------ */
+
+access.init(DATA_DIR);
+
+/** 准入名单按实例隔离；key 用实例 id（tshock-1 / vanilla-1 …） */
+function accessKey(type) {
+  const list = config.servers || [];
+  const act = list.find((s) => s.id === config.activeServer);
+  if (act && act.type === type) return act.id;
+  const first = list.find((s) => s.type === type);
+  return first ? first.id : type;
+}
+
+function accessOf(type) {
+  const api = access.ns(accessKey(type));
+  const dir = type === 'vanilla' ? config.vanilla.dir : config.tshock.dir;
+  if (!api.state.dir) {
+    // 老版本把名单写在服目录的 vanilla-access.json 里，第一次读到就搬进 data/access
+    const legacy = type === 'vanilla' && dir ? path.join(dir, 'vanilla-access.json') : '';
+    api.load(dir || '', legacy);
+  }
+  return api;
+}
+
+/** 真正的踢人动作：原版走 kick，TShock 走 /kick */
+function kickByName(type, name) {
+  if (type === 'vanilla') {
+    vanilla.send('kick ' + name);
+    return;
+  }
+  proc.sendInput('/kick ' + name);
+}
+
+/** 统一的「有人进来了 → 查名单 → 踢」，两种服共用 */
+function enforceAccess(type, name, note) {
+  const api = accessOf(type);
+  const d = api.decide(name);
+  if (d.allow) return;
+  if (!api.state.autoKick) {
+    note('[准入] ' + name + ' ' + d.reason + '（自动踢已关，先放过）');
+    return;
+  }
+  api.noteDenied(name, d.reason);
+  try {
+    kickByName(type, name);
+    note('[准入] ' + name + ' ' + d.reason + '，已自动踢出');
+  } catch (err) {
+    note('[准入] 想踢 ' + name + ' 但没成功：' + err.message);
+  }
+  audit(null, type + '.autokick', { name, reason: d.reason }, 'ok');
+}
+
+/** TShock 的 stdout 也要盯（日志形如「玩家名 has joined.」） */
+proc.onLine((rec) => {
+  if (!rec || !rec.m) return;
+  const m = rec.m.match(/^(.{1,40}?)\s*(?:已加入|has joined)/i);
+  if (!m) return;
+  enforceAccess('tshock', m[1].trim(), (t) => logLine(t));
+});
 
 /* 原版服世界建好之后，顺手把 serverconfig 指向它：建完点「启动」就进新世界 */
 vanilla.onBuildDone(({ ok, name }) => {
@@ -2438,42 +2500,30 @@ vanilla.onBuildDone(({ ok, name }) => {
 });
 
 vanilla.onLine((line) => {
-  const m = line.m.match(/^(.{1,40}?)\s*(?:已加入|has joined)/);
+  const m = line.m.match(/^(.{1,40}?)\s*(?:已加入|has joined)/i);
   if (!m) return;
-  const name = m[1].trim();
-  const d = access.decide(name);
-  if (d.allow) return;
-  if (!access.state.autoKick) {
-    vanilla.note('[准入] ' + name + ' ' + d.reason + '（自动踢已关，先放过）');
-    return;
-  }
-  access.noteDenied(name, d.reason);
-  try {
-    vanilla.send('kick ' + name);
-    vanilla.note('[准入] ' + name + ' ' + d.reason + '，已自动踢出');
-  } catch (err) {
-    vanilla.note('[准入] 想踢 ' + name + ' 但没成功：' + err.message);
-  }
-  audit(null, 'vanilla.autokick', { name, reason: d.reason }, 'ok');
+  enforceAccess('vanilla', m[1].trim(), (t) => vanilla.note(t));
 });
 
 route('GET', '/api/vanilla/access', async (req, res) => {
+  const api = accessOf('vanilla');
   const dir = config.vanilla.dir || '';
   const pwInFile = access.readConfigPassword(dir);
-  if (pwInFile !== access.state.password) access.state.password = pwInFile;
-  sendJson(res, 200, { ok: true, data: access.snapshot() });
+  if (pwInFile !== api.state.password) api.state.password = pwInFile;
+  sendJson(res, 200, { ok: true, data: api.snapshot() });
 });
 
 route('POST', '/api/vanilla/access', async (req, res) => {
   const body = await readBody(req);
-  if (body.mode != null && !access.setMode(body.mode)) {
+  const api = accessOf('vanilla');
+  if (body.mode != null && !api.setMode(body.mode)) {
     return sendJson(res, 400, { ok: false, error: '模式只能是 open / whitelist / blacklist' });
   }
-  if (body.list != null) access.setList(body.list);
-  if (body.autoKick != null) access.setAutoKick(body.autoKick);
+  if (body.list != null) api.setList(body.list);
+  if (body.autoKick != null) api.setAutoKick(body.autoKick);
   let pwSet = false;
   if (body.password != null) {
-    const w = access.writeConfigPassword(config.vanilla.dir, body.password);
+    const w = access.writeConfigPassword(config.vanilla.dir, body.password, api);
     if (!w.ok) return sendJson(res, 400, { ok: false, error: w.error });
     pwSet = true;
     // 正在跑就立刻生效，不用等人重连
@@ -2486,10 +2536,10 @@ route('POST', '/api/vanilla/access', async (req, res) => {
       }
     }
   }
-  audit(req, 'vanilla.access', { mode: access.state.mode, listLen: access.state.list.length, passwordSet: pwSet }, 'ok');
+  audit(req, 'vanilla.access', { mode: api.state.mode, listLen: api.state.list.length, passwordSet: pwSet }, 'ok');
   sendJson(res, 200, {
     ok: true,
-    data: access.snapshot(),
+    data: api.snapshot(),
     note: pwSet ? '密码已写进 serverconfig.txt，重启也有效' : '已保存'
   });
 });
@@ -2504,8 +2554,79 @@ route('POST', '/api/vanilla/access/kick', async (req, res) => {
     return sendJson(res, 400, { ok: false, error: err.message });
   }
   const black = !!body.black;
-  if (black) access.addName(name, true);
+  if (black) accessOf('vanilla').addName(name, true);
   audit(req, 'vanilla.kick', { name, black }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    note: black ? name + ' 已踢出并拉进黑名单（今后自动拦）' : name + ' 已踢出'
+  });
+});
+
+/* ---------------- TShock 侧：同一套名单 + /kick + config.json 密码 ---------------- */
+
+route('GET', '/api/tshock/access', async (req, res) => {
+  const api = accessOf('tshock');
+  const pwInFile = access.readTshockPassword(config.tshock.dir);
+  if (pwInFile !== api.state.password) api.state.password = pwInFile;
+  const st = proc.status(config.tshock.dir, {
+    host: config.tshock.host || '127.0.0.1',
+    restPort: Number(config.tshock.restPort || 7878),
+    serverPort: Number(config.tshock.serverPort || 7777)
+  });
+  sendJson(res, 200, {
+    ok: true,
+    data: { ...api.snapshot(), running: !!st.running, kind: 'tshock' }
+  });
+});
+
+route('POST', '/api/tshock/access', async (req, res) => {
+  const body = await readBody(req);
+  const api = accessOf('tshock');
+  if (body.mode != null && !api.setMode(body.mode)) {
+    return sendJson(res, 400, { ok: false, error: '模式只能是 open / whitelist / blacklist' });
+  }
+  if (body.list != null) api.setList(body.list);
+  if (body.autoKick != null) api.setAutoKick(body.autoKick);
+  let pwSet = false;
+  if (body.password != null) {
+    const w = access.writeTshockPassword(config.tshock.dir, body.password, api);
+    if (!w.ok) return sendJson(res, 400, { ok: false, error: w.error });
+    pwSet = true;
+    // TShock 的 /password 立即生效；config.json 里那份保证重启后还在
+    const st = proc.status(config.tshock.dir, {
+      host: config.tshock.host || '127.0.0.1',
+      restPort: Number(config.tshock.restPort || 7878),
+      serverPort: Number(config.tshock.serverPort || 7777)
+    });
+    if (st.running) {
+      try {
+        proc.sendInput('/password ' + (w.password || ''));
+        logLine('[准入] TShock 密码已更新' + (w.password ? '（立即生效）' : '（已取消密码）'));
+      } catch {
+        /* 服务器刚好在退出 */
+      }
+    }
+  }
+  audit(req, 'tshock.access', { mode: api.state.mode, listLen: api.state.list.length, passwordSet: pwSet }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: api.snapshot(),
+    note: pwSet ? '密码已写进 tshock/config.json（运行中已用 /password 立即生效）' : '已保存'
+  });
+});
+
+route('POST', '/api/tshock/access/kick', async (req, res) => {
+  const body = await readBody(req);
+  const name = String(body.name || '').trim();
+  if (!name) return sendJson(res, 400, { ok: false, error: '要踢谁？' });
+  try {
+    proc.sendInput('/kick ' + name);
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: err.message + '（服务器没在跑就踢不了）' });
+  }
+  const black = !!body.black;
+  if (black) accessOf('tshock').addName(name, true);
+  audit(req, 'tshock.kick', { name, black }, 'ok');
   sendJson(res, 200, {
     ok: true,
     note: black ? name + ' 已踢出并拉进黑名单（今后自动拦）' : name + ' 已踢出'
