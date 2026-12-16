@@ -229,6 +229,13 @@ async function boot() {
       location.hash = '#/console';
     });
   }
+  // 右上角「新手引导」：随时重开，不再问
+  const tourBtn = $('#tourBtn');
+  if (tourBtn) {
+    tourBtn.addEventListener('click', () => {
+      if (window.PlazaTour) window.PlazaTour.start();
+    });
+  }
   await loadState();
   if (!location.hash) {
     let last = '';
@@ -246,6 +253,7 @@ async function boot() {
   loadPanelAddr();
   maybeWizard();
   warnIfLanOpen();
+  if (window.PlazaTour) window.PlazaTour.maybeStart();
 }
 
 /**
@@ -3326,6 +3334,14 @@ async function renderConsole(view) {
       <button class="btn small ghost" id="srvReload" type="button">刷新状态</button>
       <button class="btn small ghost" id="srvLibLink" type="button">服务器库 →</button>
     </div>
+    <div class="netbar" id="netBar">
+      <div class="netbar-head">
+        <b>能不能联机</b>
+        <span class="netbar-sum" id="netSum">检查中…</span>
+        <button class="btn small ghost" id="netRefresh" type="button">重新检查</button>
+      </div>
+      <div class="netbar-body" id="netBody"><div class="mini muted">正在看端口和防火墙…</div></div>
+    </div>
     <div class="wiz hide" id="srvWizard">
       <div class="wiz-head">
         <span class="wiz-step" data-step="1">1 选类型</span>
@@ -3377,6 +3393,149 @@ async function renderConsole(view) {
       /* 拉不到就保持旧的 */
     }
   };
+
+  /* ---------------- 联机体检条 ----------------
+     三件事一次说清：端口在不在听、防火墙放没放、是不是云服务器（安全组）。
+     文案尽量说人话，别让人去猜「入站规则」「安全组」是什么意思。 */
+  let netState = null;
+
+  const loadNet = async (afterStart) => {
+    const body = $('#netBody');
+    if (!body) return;
+    try {
+      const qs = active && active.id ? '?id=' + encodeURIComponent(active.id) : '';
+      const r = await api('/api/net/check' + qs);
+      if (!r.ok) {
+        body.innerHTML = `<div class="mini err">${esc(r.error || '体检失败')}</div>`;
+        return;
+      }
+      netState = r.data || {};
+      renderNet(afterStart);
+    } catch (err) {
+      body.innerHTML = `<div class="mini err">体检失败：${esc(String((err && err.message) || err))}</div>`;
+    }
+  };
+
+  const renderNet = (afterStart) => {
+    const d = netState || {};
+    const ports = d.ports || [];
+    const todo = d.todo || [];
+    const warns = todo.filter((t) => t.level === 'warn');
+    const sum = $('#netSum');
+    if (sum) {
+      sum.textContent = warns.length ? `${warns.length} 件事要处理一下` : '看起来能连';
+      sum.className = 'netbar-sum ' + (warns.length ? 'warn' : 'ok');
+    }
+    const body = $('#netBody');
+    if (!body) return;
+
+    const whatOf = (p) =>
+      p.kind === 'panel' ? '面板网页（手机 / 别的电脑打开）' : p.kind === 'rest' ? 'REST（面板管服务器用，朋友不用管）' : '游戏（朋友进服）';
+    const rows = ports
+      .map((p) => {
+        const fw = p.firewall || {};
+        const fwText =
+          fw.allowed === true
+            ? '<span class="pill ok">防火墙已放行</span>'
+            : fw.allowed === false
+              ? '<span class="pill bad">防火墙拦着</span>'
+              : '<span class="pill warn">防火墙没放行</span>';
+        const listenText = p.listening ? '<span class="pill ok">端口在听</span>' : '<span class="pill">端口没听</span>';
+        const needOpen = fw.allowed !== true;
+        return `<div class="net-row">
+          <span class="net-what">${esc(whatOf(p))}</span>
+          <span class="net-port mono">${p.port}</span>
+          ${listenText}${fwText}
+          ${needOpen ? `<button class="btn small primary" type="button" data-netopen="${p.port}">放行这个端口</button>` : ''}
+        </div>`;
+      })
+      .join('');
+
+    const lan = d.lan || {};
+    const best = lan.best || null;
+    const gamePort = (ports.find((p) => p.kind === 'game') || {}).port || 0;
+    const gameAddr = best && gamePort ? `${best.ip}:${gamePort}` : '';
+    const todoHTML = todo
+      .map(
+        (t) =>
+          `<div class="net-todo ${t.level}"><span class="net-badge">${t.level === 'ok' ? '✓' : t.level === 'warn' ? '!' : '·'}</span>${esc(t.text)}</div>`
+      )
+      .join('');
+
+    const allPorts = ports.filter((p) => p.firewall && p.firewall.allowed !== true).map((p) => p.port);
+    const manual = d.manual || [];
+
+    body.innerHTML = `
+      ${rows}
+      ${gameAddr ? `<div class="net-addr">朋友在游戏里填：<b class="mono">${esc(gameAddr)}</b><span class="mini muted">（同一个 WiFi / 同一个路由器下）</span></div>` : ''}
+      ${todoHTML}
+      ${
+        manual.length
+          ? `<details class="net-cmd"><summary>手动放行命令（面板没权限时会用到）</summary>
+               ${manual
+                 .map(
+                   (c) =>
+                     `<div class="net-cmd-row"><code>${esc(c)}</code><button class="btn small ghost" type="button" data-netcopy="${esc(c)}">复制</button></div>`
+                 )
+                 .join('')}
+               <div class="mini muted">Windows：开始菜单搜「PowerShell」→ 右键「以管理员身份运行」→ 粘进去回车。Linux：直接 sudo 跑。</div>
+             </details>`
+          : ''
+      }
+      <div class="mini muted" style="margin-top:6px">${
+        d.cloud && d.cloud.id
+          ? `这台是 ${esc(d.cloud.name)}：本机防火墙放行完，还得去云控制台按上面的端口开安全组，不然外面照样连不进来。`
+          : '同一个 WiFi / 同一个路由器下的朋友，按上面的地址直接进；外网联机还要在路由器上做端口映射。'
+      }</div>`;
+
+    if (afterStart && warns.length) {
+      toast('服务器起来了，但外面还连不进来', '看「能不能联机」这条：端口没放行的话点一下「放行这个端口」', 'err');
+    }
+  };
+
+  window.__plazaNetCheck = (afterStart) => loadNet(!!afterStart);
+
+  view.addEventListener('click', async (e) => {
+    if (e.target.id === 'netRefresh') {
+      loadNet(false);
+      return;
+    }
+    const open = e.target.closest('[data-netopen]');
+    if (open) {
+      const ports = String(open.dataset.netopen || '')
+        .split(',')
+        .map(Number)
+        .filter(Boolean);
+      const ok = await confirmDialog({
+        title: '帮你放行端口',
+        body: `要让外面的人连进来，得在系统防火墙里给 <b>${ports.join('、')}</b> 开一条「允许进入」的规则。<br><span class="muted">只加防火墙规则，不动别的东西；不想让面板动手，也可以复制下面的命令自己跑。</span>`,
+        okText: '放行',
+        danger: false
+      });
+      if (!ok) return;
+      open.disabled = true;
+      const r = await api('/api/net/open', { body: { ports } });
+      open.disabled = false;
+      if (!r.ok) return toast('没放行成功', r.error, 'err');
+      const dd = r.data || {};
+      if (dd.pending) {
+        toast('弹了个系统授权窗口', '点「是」，等它闪一下消失，再点「重新检查」');
+        setTimeout(() => loadNet(false), 3000);
+      } else if (dd.ok) {
+        toast('已放行', dd.note || '');
+        setTimeout(() => loadNet(false), 900);
+      } else {
+        toast('需要你手动跑一下', dd.note || '按下面的命令来', 'err');
+        setTimeout(() => loadNet(false), 600);
+      }
+      return;
+    }
+    const cp = e.target.closest('[data-netcopy]');
+    if (cp) {
+      await copyText(cp.dataset.netcopy);
+      toast('命令已复制', '用管理员身份的窗口粘进去回车');
+    }
+  });
 
   /* 3 步新建实例向导：选类型 → 选版本（从库里挑 / 手填目录）→ 起实例 */
   const wiz = { step: 1, kind: 'tshock', libId: '', dir: '' };
@@ -3552,6 +3711,7 @@ async function renderConsole(view) {
   } else {
     await renderTshockConsole(body);
   }
+  loadNet(false);
 }
 
 /** 服务器库：一套服务端文件一条记录，实例只引用、不复制 */
@@ -4219,6 +4379,8 @@ async function renderTshockConsole(view) {
       if (r.ok) {
         srvWrite(`[面板] ${r.note || '已启动'}`, 'cmd');
         [1500, 4000, 8000].forEach((ms) => setTimeout(() => { loadLog(); loadProc(); }, ms));
+        // 起来了就顺手看一眼外面的朋友能不能连进来
+        if (window.__plazaNetCheck) setTimeout(() => window.__plazaNetCheck(true), 4500);
       } else {
         srvWrite(`[面板] 启动失败：${r.error}`, 'err');
       }
@@ -4664,6 +4826,7 @@ async function renderVanilla(view, opts = {}) {
       if (r.ok) {
         toast('已启动', r.note);
         write('[面板] ' + r.note, 'cmd');
+        if (window.__plazaNetCheck) setTimeout(() => window.__plazaNetCheck(true), 4500);
       } else {
         toast('启动失败', r.error, 'err');
         write('[面板] 启动失败：' + r.error, 'err');

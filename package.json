@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node server.js --port 8791",
     "check": "node --check server.js",
-    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File ./build.ps1"
+    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build.ps1"
   },
   "keywords": [
     "terraria",

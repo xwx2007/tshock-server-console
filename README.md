@@ -18,12 +18,12 @@
 | --- | --- | --- |
 | Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（46 MB） | 双击安装，装完自动开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
 | Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（66 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
-| Linux / 云服务器 | [`ServerConsole-Linux-1.2.2.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.2.2.tar.gz)（0.25 MB） | 解压后 `./start-linux.sh`；云服务器上直接 `sudo bash deploy-linux.sh` 一把装好 |
+| Linux / 云服务器 | [`ServerConsole-Linux-1.2.2.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.2.2.tar.gz)（0.25 MB） | 解压后 `./start.sh`；云服务器上直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
 
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体（那是官方的东西，体积也大）。Windows 安装版装完会让你选服务端目录；
-> Linux 上 `deploy-linux.sh` 会自动从 TShock 官方 release 下载并配好。
+> Linux 上 `scripts/deploy-linux.sh` 会自动从 TShock 官方 release 下载并配好。
 
-想从源码跑（开发/改代码）：`git clone` 之后 `node server.js`，或者 Windows 双击 `start.bat`。打包脚本是 `build.ps1`（Windows）/ `build-linux.sh`（Linux）。
+想从源码跑（开发/改代码）：`git clone` 之后 `node server.js`，或者 Windows 双击 `start.bat`。打包脚本是 `scripts/build.ps1`（Windows）/ `scripts/build-linux.sh`（Linux）。
 
 ---
 
@@ -42,21 +42,21 @@
 ```bash
 tar -xzf ServerConsole-Linux-*.tar.gz
 cd ServerConsole-Linux-*
-./start-linux.sh
+./start.sh
 ```
 
-`start-linux.sh` 会自动找 `node`（PATH 里没有就去 `/opt/nodejs/*`、`~/.nvm` 里翻），版本不够会直接说；
+`scripts/start-linux.sh` 会自动找 `node`（PATH 里没有就去 `/opt/nodejs/*`、`~/.nvm` 里翻），版本不够会直接说；
 第一次运行会自动从 `config.example.json` 生成一份 `config.json`。只需要 Node 18+，
 开 TShock 服才需要系统的 `dotnet`（`sudo apt install -y dotnet-runtime-9.0`）。
 
 想在云服务器上一把装好（Node + .NET + TShock + systemd + 可选 Caddy HTTPS），直接跑：
 
 ```bash
-sudo bash deploy-linux.sh                    # 只装面板 + TShock
-sudo bash deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反代
+sudo bash scripts/deploy-linux.sh                    # 只装面板 + TShock
+sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反代
 ```
 
-细节见 [`README-LINUX.md`](README-LINUX.md)。
+细节见 [`docs/README-LINUX.md`](docs/README-LINUX.md)。
 
 Linux 上的差别：
 
@@ -94,7 +94,7 @@ Linux 上的差别：
 想先看界面（不连服务器，用假数据，端口 8793）：
 
 ```
-双击 start-demo.bat
+双击 `scripts\start-demo.bat`
 ```
 
 > **换机器 / 换盘注意**：`runtime\node.exe` 是随项目带的（83 MB）。如果只拷源码不拷这个文件，就退回"系统装 Node.js"这条路。
@@ -259,37 +259,6 @@ TShock 的 REST 只能**读**在线玩家背包（`/v3/players/read`），没有
 
 ---
 
-## 5. 目录结构
-
-```
-tshock-plaza/
-├─ server.js              # 入口：HTTP 服务、REST 代理、会话、审计
-├─ config.json            # 首次启动自动生成（端口/密码/令牌/目录）
-├─ lib/
-│  ├─ rest.js             # TShock REST 客户端 + 端点白名单
-│  ├─ files.js            # 存档列表、备份、还原
-│  ├─ zip.js              # 零依赖 ZIP 打包（备份下载）
-│  ├─ store.js            # 插件广场：三个源抓取 + 解析 + 缓存 + 已装插件
-│  └─ demo.js             # 演示模式的假数据
-├─ public/
-│  ├─ index.html          # 页面骨架
-│  ├─ style.css           # 暗色像素风主题
-│  ├─ app.js              # 全部交互逻辑（原生 JS，无框架）
-│  └─ data/
-│     ├─ commands.js      # 命令手册数据
-│     ├─ permissions.js   # 权限节点数据
-│     └─ items.js         # 物品名（中英对照）
-├─ data/
-│  ├─ audit.log           # 操作审计
-│  ├─ store-cache.json    # 插件广场抓取缓存
-│  └─ backups/            # 备份目录
-├─ start.bat              # 正常启动
-├─ start-demo.bat         # 演示模式
-└─ README.md
-```
-
----
-
 ## 6. 常用参数
 
 ```powershell
@@ -355,228 +324,51 @@ node server.js --demo             # 演示模式
 - 定期备份。世界文件炸了，备份就是命。
 - 插件从广场下载后先看兼容版本，正式服上线前在测试服跑一遍；面板只负责搬文件，不保证第三方 dll 安全。
 
-## 自动备份（新增）
-
-「文件与备份」页 → **自动备份** 卡：
-
-- 默认开启，每 **6 小时** 把世界 + 角色存档复制一份到 `data/backups/`，保留最近 **12** 份。
-- 只清理自己产生的 `*-auto` 备份，你手动建的备份一份都不会动。
-- 面板启动 90 秒后试跑第一次，之后每 10 分钟检查一次是否到点。
-- 「现在备份一次」＝ 立刻补一份；设置写进 `config.json` 的 `autoBackup` 字段。
-
-## 插件广场自动翻译（新增）
-
-广场右上「中 文 ✓」按钮：
-
-- 官方精选 / 社区新插件两个源的英文简介，一键翻成中文，逐条落到卡片和详情弹窗。
-- 翻过的存在 `data/translate-cache.json`，第二次打开直接走缓存，不再请求外网。
-- 译文会自动修正 TShock 术语（Player→玩家、Boss→Boss、Pylon→晶塔、Chest→箱子、Terraria→泰拉瑞亚……）。
-- 详情弹窗里保留「看英文原文」，想核对原文随时展开。
-
-## 环境自检（新增）
-
-总览页底部和设置页都会自动跑一遍体检（13 项：服务器目录 / 配置 / REST 开关 / REST 端口 / 游戏进程 / 令牌 / 世界 / 插件 / 玩家存档 / 备份 / .NET / 面板密码 / 局域网地址），每项给状态和「怎么修」的按钮，不用手点检测。
-
-## 在线人数趋势（近 24 小时）
-
-服务器连上后，面板每 5 分钟向 TShock 要一次在线人数，记到 `data/stats.json`，只保留最近 24 小时（最多 288 个点）。总览页用纯 SVG 画折线，不引任何图表库。
-
-- 接口：`GET /api/stats/online` → `{ ok, points:[{t,n}], last, every }`
-- 采样：启动后 25 秒首采，之后每 5 分钟一次；没连服务器时跳过，不会写脏数据
-- 页面：总览「在线人数 · 近 24 小时」，显示当前在线 / 采样点数 / 峰值 + 时间轴
-- 数据不足 2 个点时显示空态提示，不会画出一条假线
-
-## 首页上手引导
-
-没连接服务器时，总览顶部不再只显示「未连接」，而是给出三步：**启动 → 等就绪 → 进游戏**，并把世界名、端口、局域网地址直接写进提示里。
-侧栏底部那颗状态徽标也可以点了，直接跳控制台。
-
-## AI 助手（OpenAI 兼容协议）
-
-不绑死任何一家：只按 `/v1/chat/completions` 这个形状写，改 **baseURL + 模型名** 就能换服务商（DeepSeek、OpenAI、通义、Kimi、智谱、方舟、中转站、本机 Ollama / LM Studio / vLLM 都吃这一套）。
-
-- 配置入口：设置页「AI 助手」卡（保存 / 开关 / 测试连通），或直接写 `config.json` 的 `ai` 字段
-- 接口：
-  - `GET /api/ai/status` — 当前配置（Key 只回尾号）
-  - `POST /api/ai/config` — 保存 `{ enabled, baseUrl, model, apiKey }`，Key 传空表示不改，`clearKey:true` 清空
-  - `POST /api/ai/test` — 发一条 ping 验连通，返回往返毫秒
-  - `POST /api/ai/nl2cmd` — 中文口语 → 命令，只生成不执行
-  - `POST /api/ai/translate` — 批量翻译（插件介绍用，一次最多 30 条）
-- 安全：AI 只能下发**白名单首词**的命令（save / time / invade / butcher / settle / broadcast …），`/exit` `/restart` `/shutdown` 一类直接拦掉并在界面标出「被拦下」；踢人、封禁、给物品、传送、改难度会标红，点执行前弹确认框。
-- 常用填法：
-  - DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`
-  - OpenAI：`https://api.openai.com/v1` + `gpt-4o-mini`
-  - 通义：`https://dashscope.aliyuncs.com/compatible-mode/v1` + `qwen-plus`
-  - 本机 Ollama：`http://127.0.0.1:11434/v1` + `qwen2.5:7b`（不要 Key）
-
-Key 只落本机 `config.json`，不往任何第三方传。
-
-### 选择文件夹按钮
-
-设置页「1 · 找到服务器目录」旁边有「选择文件夹」，点了会弹 Windows 原生的选择窗口，选完自动回填并自动跑检测。
-
-为什么要后端弹：浏览器的 `<input type="file" webkitdirectory>` 只给相对路径，拿不到 `E:\...` 这种绝对路径，填不进 config.json。所以由面板在本机拉一个 PowerShell（`lib/dialog.js`），用 `FolderBrowserDialog` 弹窗，选中的路径写进临时文件再读回来，全程不经过浏览器。
-
-- 接口：`POST /api/dialog/pick-folder`，body `{ start }`（初始目录），返回 `{ ok, path }`；用户取消时 `path` 为空
-- 窗口置顶（TopMost），5 分钟没人选就自己结束
-- 取消或窗口被关掉，页面会明确提示，不会卡在「等待中」
-
-## 启动 / 停止
-
-总览页顶部会根据进程状态换按钮：
-
-- 没跑：绿色「启动泰拉瑞亚服务器」
-- 在跑：绿色「看日志」+ 红色「停止服务器」（点了先弹确认，提示会踢掉在线玩家、未存档进度会丢）
-
-停止的实现有两段：
-
-1. 先通过 REST 发 `exit`，让 TShock 自己存档再关
-2. **然后必须确认进程真的没了**——TShock 收到 `exit` 后有时会退回「选世界」菜单，进程不退、`7878` 还占着，下次启动就被端口冲突挡住。所以会轮询 10 秒，还活着就 `taskkill /F /T` 强杀，返回里 `data.forced` 标出来，界面提示「它没自己退出（停在菜单里占着端口），已强制结束」
-
-## 总览页不再显示假数据
-
-没连上服务器时，不再显示「世界：未知 · 端口 -」「白天」「无血月」「世界时间 --:--」这些占位（看着像数据其实没意义），换成一句说明。时间条也修了：TShock 给的 `13500` 这种刻数会换算成游戏内 `10:30` 显示。
 
 ---
 
-## 本次完善（v1.1 收尾）
+## 9. 联机：朋友进不来先看这里
 
-对着 TServerWeb / TSManager 这类成熟面板的功能表过了一遍，加上自己用下来发现的问题，这轮补的是「用起来不别扭」的部分：
+总控制台的「能不能联机」那一栏会直接告诉你三件事：
 
-| 改动 | 为什么 |
+| 看什么 | 什么意思 |
 | --- | --- |
-| 窄屏侧栏改抽屉（顶栏 ☰） | 原来窗口一窄，侧栏被压成一条横向滚动条，占两行还很难点 |
-| 窄屏顶栏瘦身 | 标题、副标题、连接状态、四个按钮挤在一起会换行错位 |
-| 总览「启动」按钮改成跳控制台 | 原来点它抛 `ReferenceError: startWorld is not defined`，所以「点了没反应」；现在跳过去让你自己选「已有世界」还是「新建世界」 |
-| 总览标题/世界行跟着轮询更新 | 开服那 20 秒 REST 是后通的，以前只在首屏渲染一次，会永远停在「正在读取世界状态」 |
-| 进程卡加人话提示 | 进程在跑但 7777/7878 都没在听 = 它停在「选世界」菜单等你敲数字，直接写清楚怎么办 |
-| 「停止服务器」加到总览 | 一键停：先 REST 发 exit 等它自己退，7 秒还不退就强杀（它常退回菜单占着端口） |
-| 连不上服务器时文案中文化 | 以前暴露 `请求失败：fetch failed`，现在是「连不上 http://127.0.0.1:7878 —— 服务器没启动，或者 REST 没开……去控制台把服务器拉起来」 |
-| 页面报错兜底 | 任何未捕获异常会弹 toast，不再静默白屏，方便截图反馈 |
+| 端口在听 / 没听 | 游戏端口（默认 7777）有没有服务端在监听。没听＝服务器还没启动 |
+| 防火墙已放行 / 没放行 | 系统防火墙有没有给这个端口开「允许进入」。没放行就点旁边的「放行这个端口」，会弹一次系统授权，点「是」即可；给不了权限时会给出可复制的 `netsh` 命令 |
+| 云服务器 | 探测到阿里云 / 腾讯云 / AWS，会提醒你还要去云控制台的安全组放行同样的端口——**安全组不放行，本机怎么改都没用** |
 
-验收记录：启动 → 10 秒内 7777/7878 都在听、总览显示世界名 Terraria 与真实在线/时间；停止 → 7.6 秒内进程归零、端口释放；12 个页面逐个打开无脚本错误。
+面板端口（默认 8791）也在这栏里：手机或另一台电脑要打开面板，同样得放行。
 
-## 本次完善（v1.2 · 全面检查后）
-
-| 改动 | 为什么 |
-| --- | --- |
-| 自建输入弹窗 `promptDialog()`，替掉全部 7 处 `window.prompt` | 面板多在内置浏览器/CEF 里打开，`window.prompt` 常被直接屏蔽成 `null`，于是「新建组/改密码/改组/全服广播/从备份还原」点了像没反应。现在走面板自己的弹窗，样式统一、支持多行、留空即取消 |
-| 「新建世界」表单窄屏改单列 | 你截图里的现场：三个下拉和世界名、种子挤一行被右边缘裁掉。`@media (max-width:700px)` 下 `.search-row` 改 `grid-template-columns:1fr`，每个控件整行 |
-| 权限组页改 `.split-260` 分栏 | 原来内联 `260px 1fr` 写死，窄屏强行挤成两列。现在 860px 以下自动堆成一列 |
-| 世界页四张指标卡窄屏 2×2 | 原来 980px 以下压成竖排四行，一屏全被四张空卡占满 |
-| 设置页自检项按钮占满剩余列 | 860px 下按钮被压成 20px 宽 |
-| 面板默认只监听 `127.0.0.1` | 原来 `server.listen(port)` 不写 host 就是 `0.0.0.0`，同网段任何人都能开面板。设置页那句「默认只监听 127.0.0.1」现在是真的 |
-| 审计日志 2MB 自动轮转 | `audit.log` 只增不减，长期跑会撑大目录 |
-| `.log-box` 颜色改 class | 原来内联 `#9fb4c2`，白底下对比度只有 2.15:1，等于看不见 |
-| 控制台输出区空态文案 | 原来写「点上面的『启动服务器』」，按钮实际叫「启动选中世界」 |
-
-验收记录（v41）：501×865 内置浏览器视口下 12 个页面逐个扫 `scrollWidth-clientWidth`，全部 0 横向溢出；新建组/广播弹窗在白天、夜间两套主题下都验证过（输入框自动聚焦、Esc 关闭）；控制台错误只剩服务器没起时的 502，无脚本异常。
-
-## 局域网联机（v1.2.1）
-
-总览页新增「局域网联机」卡：后端 `/api/net/lan` 扫一遍网卡，挑出**真正能连的那一个**，不需要用户自己看 ipconfig。
-
-| 点 | 做法 |
-| --- | --- |
-| 为什么不能直接取第一个 IP | 装了 VMware / Clash / Tailscale 的机器会多出 192.168.223.1、100.x.x.x 这类地址，朋友填进去必然超时。`lib/netlan.js` 按「真实网卡 > 内网 > 192.168 段」打分排序，虚拟网卡 / VPN 全部降权并打上标签 |
-| 排序算法 | `!virtual +8`、内网 `+4`、192.168 段 `+2`、10 段 `+1`、VPN `-3`；从候选里取第一个「非虚拟 + 内网」，没有才退而取第一 |
-| 界面 | 大字显示 `IP:端口` + 「复制地址」+「重新探测」；带三步联机说明、防火墙提醒；其余网卡折叠在 `还有 N 张网卡` 里，每条标明「虚拟网卡 · 别用」 |
-| 复制 | 先 `execCommand('copy')`（不弹权限窗），失败再 `navigator.clipboard`，都失败就让用户手选——点地址本身会自动全选，Ctrl+C 即可 |
-| 状态 | `7777` 在听 → 绿标「现在就能连」；服务器没开 → 黄标「先把服务器启动起来」 |
-| 面板 vs 游戏 | 面板和游戏端口是两回事：朋友只需要游戏端口（7777）。面板自己要不要开给局域网，是「设置 → 面板安全」里单独管的 |
-| 顺带 | 总览「启动服务器」跳控制台时的 toast 会带上局域网地址，开完服不用再回来翻 |
-
-验收：`/api/net/lan` 能挑出真实的 WLAN 内网地址，VMware VMnet8 与 Tailscale 会被降权；总览页 814px、501px 两种宽度下无横向溢出，卡内地址完整显示。
+家庭宽带后面还有一层：路由器上的端口映射。这栏只能提醒，改不了路由器。
 
 ---
 
-## 打包成 exe 发布
+## 更多文档
 
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
-```
-
-产物在 `dist\`：
-
-| 文件 | 说明 |
+| 文档 | 内容 |
 | --- | --- |
-| `ServerConsole-Setup.exe` | 自解压安装包，双击解压并启动 |
-| `ServerConsole-Portable.zip` | 绿色版，解压后双击 `start.bat` |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | 每个版本改了什么、为什么改、验收记录 |
+| [`docs/BUILD.md`](docs/BUILD.md) | 打包安装包 / 绿色版 / Linux 包，桌面壳原理，发布流程 |
+| [`docs/README-LINUX.md`](docs/README-LINUX.md) | Linux 与云服务器部署的详细说明 |
 
-打包只带面板本体和一份 Node 运行时，产物几十 MB，装的人不用自己配环境。
+## 目录结构（仓库）
 
-**不会被打进去的**：`config.json`（面板密码、API Key、REST token）、`data/`（玩家缓存、审计日志、备份）。装的人首次运行会自动生成一份干净的 `config.json`，再去面板「设置」里填自己的路径和 key。
-
-### 换机器后路径怎么办
-
-`config.json` 里的路径既认绝对路径，也认相对路径（按面板根目录算）。分发给别人时建议写成相对形式：
-
-```json
-"tshock": { "dir": "../TShock" }
+```
+tshock-plaza/
+├─ server.js              # 入口：HTTP 服务、REST 代理、会话、审计
+├─ package.json
+├─ config.example.json    # 示例配置，复制成 config.json 再用
+├─ start.bat              # Windows 双击启动（桌面窗口优先，退回浏览器）
+├─ lib/                   # 后端模块：rest / files / zip / store / library / access / online / netlan …
+├─ public/                # 前端：index.html / style.css / app.js / tour.js / data/（命令、权限、物品表）
+├─ docs/                  # 文档：CHANGELOG、BUILD、README-LINUX
+├─ scripts/               # build.ps1、build-linux.sh、deploy-linux.sh、start-linux.sh、start-demo.bat
+├─ config/                # Linux 示例配置、Caddyfile 示例
+├─ launcher/              # 桌面壳源码（C#，build.ps1 用系统 csc 编译）
+├─ bin/                   # winpty 伪终端等随包组件
+├─ runtime/               # 随包的 Node 与 .NET（不进仓库）
+├─ data/                  # 运行数据：配置缓存、审计、备份、名单（不进仓库）
+└─ dist/                  # 打包输出（不进仓库）
 ```
 
-把 TShock 服务端解压到面板目录的隔壁就能直接跑。原版服同理。
-
-### 上 GitHub
-
-`.gitignore` 已排除 `runtime/`、`data/`、`config.json`、`dist/`、`*.zip`、`*.exe`，进仓库的只有源码，几百 KB。
-
-```bash
-git init
-git add .
-git commit -m "init: Terraria server console"
-git branch -M main
-git remote add origin https://github.com/<你的账号>/tshock-server-console.git
-git push -u origin main
-```
-
-运行时体积大，别进仓库，放 Release 附件：
-
-```bash
-gh release create v1.0.0 dist/ServerConsole-Setup.exe dist/ServerConsole-portable.zip
-```
-
-### 不想把 TShock 服务端一起分发
-
-TShock 和泰拉瑞亚服务端是第三方作品，各有各的发布渠道，跟着面板一起分发容易出授权问题。现在 `build.ps1` 只打面板本体，服务端由使用者自己下载、在旁边解压，面板启动后自动探测或手动填路径即可。
-
----
-
-## 桌面窗口（不是浏览器）
-
-双击图标出来的是原生 Windows 窗口，不是浏览器标签页。
-
-- `bin/launcher/ServerConsole.exe`：C# 写的桌面壳，跑在系统自带的 .NET Framework 4.8 上，内嵌 WebView2 显示界面
-- 壳负责三件事：用自带的 node 把面板拉起来（隐藏窗口，不弹命令行）、等端口就绪、把界面放进窗口
-- 关窗口时会问：连服务器一起关，还是只关窗口让服务器在后台继续跑
-- 单实例：重复双击不会开第二份面板，直接复用已在跑的那份
-- WebView2 不可用（很老的 Win10）会自动退回系统浏览器，至少进得去
-
-壳源码在 `launcher/Program.cs`，`build.ps1` 会用系统自带的 `csc.exe` 自动编译，改完直接重新打包。
-
-## 发布包
-
-| 平台 | 拿到什么 | 怎么用 |
-| --- | --- | --- |
-| Windows | `ServerConsole-Setup.exe` / `ServerConsole-Portable.zip` | 双击安装，或解压后双击 `start.bat` |
-| Linux | `ServerConsole-Linux-x.y.z.tar.gz` | 解压后 `./start-linux.sh` |
-| 源码 | 仓库本身 | `node server.js`，零依赖 |
-
-Windows 包装好即用（自带 Node、.NET、winpty、桌面壳）；Linux 包只带面板，
-Node 和 dotnet 用系统自带的——服务器上本来就有，没必要塞进去。
-
-AI 助手是可选的：面板不绑任何服务商，在「设置 → AI」里填自己的 `baseURL + 模型名 + Key` 才启用，
-不填那些入口不出现，也不会有任何网络请求。
-
-## 随包内置的运行库
-
-干净 Windows 上什么都不用装：
-
-| 组件 | 位置 | 干什么用 |
-| --- | --- | --- |
-| Node | `runtime/node.exe` | 面板本体 |
-| .NET 9 | `runtime/dotnet/` | TShock 的兜底运行时 |
-| winpty | `bin/winpty/` | 伪终端，服务端才会读 stdin |
-| 桌面壳 | `bin/launcher/` | 原生窗口 + WebView2 |
-
-关于 .NET 有个容易搞错的地方：**TShock 要的是 .NET 9，不是 8**。好在 TShock 官方 win-x64 发布包自带 `dotnet-runtime-9.0.0-win-x64`，面板会优先用它；`runtime/dotnet` 只作为服务端不带运行时的兜底。实测把 `DOTNET_ROOT` 指到 8.0.x 会直接报 `You must install or update .NET`。
+运行时目录（`runtime/`、`data/`、`dist/`）和 `config.json` 都不进 Git；仓库里只有源码和文档。

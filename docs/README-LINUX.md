@@ -17,8 +17,8 @@ Windows 和 Linux 用的是同一份代码，差异只在进程控制层：面�
 把整包传上服务器（例如 `/root/ServerConsole-Linux-1.1.0`），然后：
 
 ```bash
-sudo bash deploy-linux.sh                    # 只装面板 + TShock
-sudo bash deploy-linux.sh panel.example.com  # 顺便用 Caddy 自动申请 HTTPS 证书并反代
+sudo bash scripts/deploy-linux.sh                    # 只装面板 + TShock
+sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便用 Caddy 自动申请 HTTPS 证书并反代
 ```
 
 脚本会依次完成：
@@ -39,10 +39,10 @@ sudo bash deploy-linux.sh panel.example.com  # 顺便用 Caddy 自动申请 HTTP
 ```bash
 tar -xzf ServerConsole-Linux-1.1.0.tar.gz
 cd ServerConsole-Linux-1.1.0
-./start-linux.sh
+./start.sh
 ```
 
-`start-linux.sh` 会自动找 `node`（PATH 里没有就去 `/opt/nodejs/*`、`~/.nvm` 里翻），
+`scripts/start-linux.sh` 会自动找 `node`（PATH 里没有就去 `/opt/nodejs/*`、`~/.nvm` 里翻），
 第一次运行从 `config.example.json` 生成 `config.json`。
 
 ## 云服务器注意
@@ -72,7 +72,7 @@ node /opt/tshock-panel/server.js --port 8791 > /tmp/panel.log 2>&1 &
 - `lib/dialog.js` — 选路径在 Linux 下走 `zenity` / `kdialog`
 - `lib/diag.js` — 体检里的服务端文件名按平台选
 - `server.js` — 默认服务端文件名、防火墙接口按平台分支
-- `config.linux.example.json` — Linux 默认配置模板
-- `deploy-linux.sh` — 一键部署脚本
-- `start-linux.sh` — 直接跑面板
-- `Caddyfile.example` — 反代配置示例
+- `config/config.linux.example.json` — Linux 默认配置模板
+- `scripts/deploy-linux.sh` — 一键部署脚本
+- `scripts/start-linux.sh` — 直接跑面板（包根 `./start.sh` 是它的薄壳）
+- `config/Caddyfile.example` — 反代配置示例

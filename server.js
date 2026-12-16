@@ -35,6 +35,7 @@ const { AI } = require('./lib/ai');
 const { Agent } = require('./lib/agent');
 const dialog = require('./lib/dialog');
 const netlan = require('./lib/netlan');
+const online = require('./lib/online');
 const access = require('./lib/access');
 const endpoints = require('./lib/aiendpoints');
 const probeAll = require('./lib/aiprobe');
@@ -4193,6 +4194,54 @@ route('GET', '/api/net/lan', async (req, res) => {
     panelUrls,
     tshockBind: String((config.tshock && config.tshock.host) || '127.0.0.1')
   });
+});
+
+/* ---- 联机体检：端口在听没听 / 防火墙放没放 / 是不是云服务器 ---- */
+
+/** 当前要体检哪几个端口：面板 + 当前这台实例的游戏端口（TShock 还有 REST） */
+function netTargets(id) {
+  const panelPort = Number(config.panelPort || 8791);
+  const list = config.servers || [];
+  const s = list.find((x) => x.id === (id || config.activeServer)) || list.find((x) => x.type === 'tshock') || null;
+  const out = [{ kind: 'panel', port: panelPort, label: '面板' }];
+  if (s) {
+    const gamePort = s.type === 'vanilla' ? Number(s.port || 7778) : Number(s.serverPort || 7777);
+    out.push({ kind: 'game', port: gamePort, label: s.name || s.id });
+    if (s.type !== 'vanilla') {
+      const rest = Number(s.restPort || 7878);
+      if (rest && rest !== gamePort) out.push({ kind: 'rest', port: rest, label: 'REST' });
+    }
+  }
+  return out;
+}
+
+route('GET', '/api/net/check', async (req, res, url) => {
+  const q = (url && url.searchParams) || new URLSearchParams();
+  const id = q.get('id') || '';
+  const withIp = q.get('ip') !== '0';
+  try {
+    const data = await online.check(netTargets(id), { withIp });
+    // 顺手把内网地址也带上：界面上「填给朋友」要用
+    const lan = netlan.collect({
+      gamePort: (data.ports.find((p) => p.kind === 'game') || {}).port || Number(config.tshock.serverPort || 7777),
+      panelPort: Number(config.panelPort || 8791)
+    });
+    sendJson(res, 200, { ok: true, data: { ...data, lan } });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: '体检失败：' + err.message });
+  }
+});
+
+route('POST', '/api/net/open', async (req, res) => {
+  const body = await readBody(req);
+  const ports = Array.isArray(body.ports) && body.ports.length ? body.ports : netTargets(body.id).map((t) => t.port);
+  try {
+    const r = await online.openPorts(ports);
+    audit(req, 'net.firewall', { ports, ok: r.ok, pending: r.pending }, r.ok ? 'ok' : 'warn');
+    sendJson(res, 200, { ok: true, data: r, note: r.note });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: '放行失败：' + err.message });
+  }
 });
 
 /* ---- 面板监听范围：只本机 / 整个局域网（改完要重启面板） ---- */

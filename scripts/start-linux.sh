@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # 泰拉瑞亚服务器控制台 · Linux 启动脚本
 #
-#   ./start-linux.sh              正常启动（读同目录 config.json）
-#   ./start-linux.sh --demo       演示模式，不连真服务器
-#   PORT=8791 ./start-linux.sh    换端口（等价于改 config.json 的 panelPort）
+#   ./scripts/start-linux.sh      正常启动（包根 ./start.sh 是它的薄壳）（读同目录 config.json）
+#   ./scripts/start-linux.sh --demo       演示模式，不连真服务器
+#   PORT=8791 ./scripts/start-linux.sh  换端口（等价于改 config.json 的 panelPort）
 #
 # 面板本身零依赖，只要有 Node 18+ 就能跑；开 TShock 服还需要系统的 dotnet。
 
 set -euo pipefail
-cd "$(dirname "$0")"
+# 脚本在 scripts/ 里，退到上一层才是工程根（server.js 在那儿）
+cd "$(dirname "$0")/.."
 
 # ---- 找 Node ----------------------------------------------------------------
 NODE_BIN="${NODE_BIN:-}"
@@ -33,7 +34,7 @@ if [ -z "$NODE_BIN" ]; then
   NodeSource      : curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt install -y nodejs
   免安装          : 从 https://nodejs.org 下 Linux x64 压缩包，解压后把 bin/node 加进 PATH
 
-装完再跑一次 ./start-linux.sh
+装完再跑一次 ./scripts/start-linux.sh
 EOF
   exit 1
 fi

@@ -2,8 +2,8 @@
 # 泰拉瑞亚服务器控制台 · Linux 版一键部署（Ubuntu 22.04 / 24.04，云服务器通用）
 #
 # 用法：
-#   sudo bash deploy-linux.sh                    # 只装面板 + TShock，面板监听 127.0.0.1:8791
-#   sudo bash deploy-linux.sh panel.example.com  # 同时装 Caddy，自动申请 Let's Encrypt 证书并反代 HTTPS
+#   sudo bash scripts/deploy-linux.sh                    # 只装面板 + TShock，面板监听 127.0.0.1:8791
+#   sudo bash scripts/deploy-linux.sh panel.example.com  # 同时装 Caddy，自动申请 Let's Encrypt 证书并反代 HTTPS
 #
 # 做的事情：Node 22 → .NET 9 运行时 → TShock 6.2.1 Linux 服务端 → 面板 + systemd →（可选）Caddy
 set -euo pipefail
@@ -11,7 +11,8 @@ set -euo pipefail
 DOMAIN="${1:-}"
 PANEL_DIR="/opt/tshock-panel"
 TSHOCK_DIR="/opt/tshock"
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 脚本在 scripts/ 里，工程根是上一级
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NODE_VER="v22.23.2"
 TSHOCK_URL="https://github.com/Pryaxis/TShock/releases/download/v6.2.1/TShock-6.2.1-for-Terraria-1.4.5.8-linux-x64-Release.zip"
 
@@ -60,7 +61,16 @@ SAVED_CONFIG=""
 if [ -f "$PANEL_DIR/config.json" ]; then SAVED_CONFIG="$(mktemp)"; cp -a "$PANEL_DIR/config.json" "$SAVED_CONFIG"; fi
 rm -rf "$PANEL_DIR" && mkdir -p "$PANEL_DIR"
 cd "$SRC_DIR"
-cp -a server.js lib public docs package.json config.linux.example.json deploy-linux.sh README-LINUX.md start-linux.sh Caddyfile.example "$PANEL_DIR"/
+mkdir -p "$PANEL_DIR"/config "$PANEL_DIR"/scripts
+cp -a server.js lib public docs package.json config.example.json "$PANEL_DIR"/
+# 示例配置和 Linux 启动/打包脚本按新目录结构归位（config/、scripts/、docs/）
+cp -a config/config.linux.example.json "$PANEL_DIR"/config/ 2>/dev/null || true
+cp -a scripts/start-linux.sh scripts/build-linux.sh scripts/deploy-linux.sh "$PANEL_DIR"/scripts/ 2>/dev/null || true
+cp -a config/Caddyfile.example "$PANEL_DIR"/config/ 2>/dev/null || true
+cp -a docs/README-LINUX.md "$PANEL_DIR"/docs/ 2>/dev/null || true
+# 老路径兼容：面板目录里直接放一份启动脚本，systemd / 手敲都按这个路径来
+cp -a scripts/start-linux.sh "$PANEL_DIR"/start-linux.sh 2>/dev/null || true
+chmod +x "$PANEL_DIR"/scripts/*.sh "$PANEL_DIR"/start-linux.sh 2>/dev/null || true
 if [ -n "$SAVED_CONFIG" ]; then
   cp -a "$SAVED_CONFIG" "$PANEL_DIR/config.json"
 else
@@ -68,7 +78,7 @@ else
   python3 - "$PANEL_DIR" "$PW" "$TSHOCK_DIR" <<'PY'
 import json,sys
 d,pw,t=sys.argv[1],sys.argv[2],sys.argv[3]
-c=json.load(open(d+'/config.linux.example.json',encoding='utf-8'))
+c=json.load(open(d+'/config/config.linux.example.json',encoding='utf-8'))
 c['panelPassword']=pw
 c['tshock']['dir']=t
 c['paths']['worlds']=t+'/Worlds'

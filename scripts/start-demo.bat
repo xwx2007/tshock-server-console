@@ -1,7 +1,8 @@
 @echo off
 chcp 65001 >nul
 title Server Console - Demo Mode
-cd /d "%~dp0"
+rem 脚本在 scripts\ 里，退到上一层才是工程根
+cd /d "%~dp0.."
 
 rem Prefer the bundled runtime so Node.js does not need to be installed.
 set "NODE_EXE="

@@ -1,0 +1,229 @@
+'use strict';
+
+/**
+ * 新手引导 —— 一步一步指给你看，说人话。
+ * 只做三件事：把目标元素高亮出来、旁边弹一句话、告诉你怎么关。
+ * 规则：可跳过、可重看（右上角「新手引导」），看过一次就不再自动弹。
+ */
+(function () {
+  const KEY = 'plazaTourDone';
+
+  const STEPS = [
+    {
+      sel: '#nav',
+      title: '左边这一列 = 全部功能',
+      text: '总览、世界、玩家、文件备份、服务器库……点哪个进哪个。点错了也不要紧，不会弄坏服务器。'
+    },
+    {
+      sel: '.nav-item[data-route="console"]',
+      title: '「总控制台」平时用得最多',
+      text: '启动 / 停止服务器、看输出、敲命令、管进服的人，都在这一页。'
+    },
+    {
+      sel: '.srv-chips',
+      title: '一张卡片 = 一台服务器',
+      text: '点一下卡片，下面所有东西（进程、世界、命令、名单）都会跟着切成这一台。绿灯亮着就是它在跑。'
+    },
+    {
+      sel: '#srvAdd',
+      title: '想再开一台，点这里',
+      text: '三步：选类型（TShock / 原版）→ 选版本（从服务器库挑，或者现场下载）→ 起名字和端口。端口冲突会自动避开。'
+    },
+    {
+      sel: '#netBar',
+      title: '「能不能联机」——朋友连不上先看这里',
+      text: '它告诉你：端口在不在听、系统防火墙放没放、是不是云服务器（云的那台还得去控制台开安全组）。没放行的点「放行这个端口」，会弹一次系统授权，点「是」就行。'
+    },
+    {
+      sel: '#procCard',
+      title: '启动 / 停止 / 新建世界',
+      text: '选好世界点「启动选中世界」，服务端要回答的那串菜单面板替你答。想自己敲就点「开黑窗口」。'
+    },
+    {
+      sel: '#srvOut',
+      title: '服务器输出：它说的话都在这',
+      text: '谁进来了、谁被踢了、存档成功没有，全在这滚动。下面那行输入框可以直接给服务器敲命令，比如 save。'
+    },
+    {
+      sel: '#tAccCard',
+      title: '进服密码与准入',
+      text: '设密码、拉白名单 / 黑名单、自动踢人。点一下标题就展开，平时收起来不占地。这份名单只对当前这台生效。'
+    },
+    {
+      sel: '.nav-item[data-route="library"]',
+      title: '服务器库：一套服务端文件登记一次',
+      text: '同一个版本可以给好几台实例共用（世界各写各的）。扫描、手填路径、按版本号一键下载，三条路都能入库。'
+    },
+    {
+      sel: '#tourBtn',
+      title: '忘了就点这里再看一遍',
+      text: '右上角这个「新手引导」随时能重开。现在开始用吧——先去「总控制台」把你的服务器点起来。'
+    }
+  ];
+
+  let steps = [];
+  let idx = 0;
+  let mask = null;
+  let hole = null;
+  let tip = null;
+
+  function build() {
+    if (mask) return;
+    mask = document.createElement('div');
+    mask.className = 'tour-mask';
+    hole = document.createElement('div');
+    hole.className = 'tour-hole';
+    tip = document.createElement('div');
+    tip.className = 'tour-tip';
+    tip.innerHTML = `
+      <div class="tour-tip-head"><b id="tourTitle"></b><span id="tourStep" class="tour-step"></span></div>
+      <div class="tour-tip-text" id="tourText"></div>
+      <div class="tour-tip-actions">
+        <button class="btn small ghost" type="button" id="tourSkip">跳过</button>
+        <span class="tour-spacer"></span>
+        <button class="btn small ghost" type="button" id="tourPrev">上一步</button>
+        <button class="btn small primary" type="button" id="tourNext">下一步</button>
+      </div>`;
+    document.body.appendChild(mask);
+    document.body.appendChild(hole);
+    document.body.appendChild(tip);
+
+    mask.addEventListener('click', (e) => e.stopPropagation());
+    tip.querySelector('#tourSkip').addEventListener('click', close);
+    tip.querySelector('#tourPrev').addEventListener('click', () => go(idx - 1));
+    tip.querySelector('#tourNext').addEventListener('click', () => {
+      if (idx >= steps.length - 1) close();
+      else go(idx + 1);
+    });
+  }
+
+  function visible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }
+
+  function place(el) {
+    const pad = 6;
+    const r = el.getBoundingClientRect();
+    const top = Math.max(0, r.top - pad);
+    const left = Math.max(0, r.left - pad);
+    hole.style.top = top + 'px';
+    hole.style.left = left + 'px';
+    hole.style.width = Math.min(window.innerWidth - left, r.width + pad * 2) + 'px';
+    hole.style.height = Math.min(window.innerHeight - top, r.height + pad * 2) + 'px';
+
+    const tw = Math.min(360, window.innerWidth - 24);
+    tip.style.width = tw + 'px';
+    const below = r.bottom + 12;
+    const above = r.top - 12 - tip.offsetHeight;
+    const useBelow = below + tip.offsetHeight < window.innerHeight - 12 || above < 12;
+    tip.style.top = (useBelow ? below : Math.max(12, above)) + 'px';
+    const centerX = r.left + r.width / 2;
+    const left2 = Math.max(12, Math.min(window.innerWidth - tw - 12, centerX - tw / 2));
+    tip.style.left = left2 + 'px';
+    tip.classList.toggle('is-below', useBelow);
+  }
+
+  function go(i, dir) {
+    const step = dir === -1 ? -1 : 1;
+    if (i < 0) i = 0;
+    if (i > steps.length - 1) i = steps.length - 1;
+    idx = i;
+    const st = steps[idx];
+    const el = document.querySelector(st.sel);
+    if (!el) {
+      // 这一步要讲的东西这页没有（比如当前是原版服、没有 TShock 准入卡），直接跳过去
+      const next = i + step;
+      if (next < 0 || next > steps.length - 1) return close();
+      return go(next, dir);
+    }
+    const r = el.getBoundingClientRect();
+    if (r.top < 40 || r.bottom > window.innerHeight - 40) {
+      try {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      } catch {
+        el.scrollIntoView();
+      }
+    }
+    tip.querySelector('#tourTitle').textContent = st.title;
+    tip.querySelector('#tourText').textContent = st.text;
+    tip.querySelector('#tourStep').textContent = idx + 1 + ' / ' + steps.length;
+    tip.querySelector('#tourPrev').style.visibility = idx === 0 ? 'hidden' : 'visible';
+    tip.querySelector('#tourNext').textContent = idx === steps.length - 1 ? '开始用' : '下一步';
+    // 等滚动/重排落地再定位
+    setTimeout(() => place(el), 60);
+  }
+
+  function onResize() {
+    const st = steps[idx];
+    const el = st && document.querySelector(st.sel);
+    if (el) place(el);
+  }
+
+  function close() {
+    localStorage.setItem(KEY, '1');
+    if (mask) mask.remove();
+    if (hole) hole.remove();
+    if (tip) tip.remove();
+    mask = hole = tip = null;
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('scroll', onResize, true);
+    document.removeEventListener('keydown', onKey);
+  }
+
+  function onKey(e) {
+    if (e.key === 'Escape') close();
+    else if (e.key === 'ArrowRight') go(idx + 1, 1);
+    else if (e.key === 'ArrowLeft') go(idx - 1, -1);
+  }
+
+  function start(opts) {
+    if (mask) return;
+    // 引导讲的是总控制台，先把页面切过去；切完等它渲染好再开始
+    const hash = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'plaza';
+    if (hash !== 'console') {
+      location.hash = '#/console';
+      waitThenRun();
+      return;
+    }
+    run();
+  }
+
+  function waitThenRun(tries) {
+    const n = tries == null ? 0 : tries;
+    if (document.querySelector('#srvChips')) return run();
+    if (n > 25) return run(); // 5 秒还没出来就带着现有的东西讲
+    setTimeout(() => waitThenRun(n + 1), 200);
+  }
+
+  function run() {
+    build();
+    steps = STEPS.filter((s) => document.querySelector(s.sel));
+    if (!steps.length) {
+      close();
+      return;
+    }
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onResize, true);
+    document.addEventListener('keydown', onKey);
+    go(0, 1);
+    // 页面懒加载的元素（体检条）晚一点到位，重算两次
+    setTimeout(() => go(idx, 1), 800);
+  }
+
+  window.PlazaTour = {
+    start,
+    close,
+    /** 没看过就自动弹一次；命令行 / 设置里想强制也可以传 true */
+    maybeStart(force) {
+      if (!force && localStorage.getItem(KEY)) return;
+      setTimeout(() => start(), 900);
+    },
+    seen() {
+      return !!localStorage.getItem(KEY);
+    }
+  };
+})();

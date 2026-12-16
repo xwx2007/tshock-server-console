@@ -1824,3 +1824,72 @@ ul.chk li.warn { color: var(--warn, #f5c451); }
 .scan-row { display: flex; align-items: center; gap: 12px; justify-content: space-between; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
 .scan-main { display: grid; gap: 2px; min-width: 0; }
 .scan-main .mini { word-break: break-all; }
+
+/* ---------------- 联机体检条 ---------------- */
+.netbar {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-2, rgba(255, 255, 255, .02));
+  padding: 10px 12px;
+}
+.netbar-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.netbar-head b { font-size: 13px; }
+.netbar-sum { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.netbar-sum.ok { border-color: var(--ok); color: var(--ok); }
+.netbar-sum.warn { border-color: var(--warn); color: var(--warn); }
+.netbar-head .btn { margin-left: auto; }
+.netbar-body { margin-top: 8px; display: grid; gap: 6px; }
+.net-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
+}
+.net-what { font-size: 13px; min-width: 210px; }
+.net-port { font-size: 12px; color: var(--muted); min-width: 46px; }
+.net-row .btn { margin-left: auto; }
+.net-addr { font-size: 13px; padding: 6px 2px; }
+.net-addr .mini { margin-left: 6px; }
+.net-todo { font-size: 12.5px; line-height: 1.55; padding: 6px 8px; border-radius: 8px; border-left: 3px solid var(--line); background: rgba(255, 255, 255, .02); }
+.net-todo.ok { border-left-color: var(--ok); }
+.net-todo.warn { border-left-color: var(--warn); }
+.net-todo.info { border-left-color: var(--info, #5b9bd5); }
+.net-badge {
+  display: inline-block; width: 16px; text-align: center; font-weight: 700; margin-right: 6px;
+}
+.net-cmd { margin-top: 4px; border-top: 1px dashed var(--line); padding-top: 8px; }
+.net-cmd summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
+.net-cmd-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.net-cmd-row code {
+  flex: 1; min-width: 0; font-size: 11.5px; line-height: 1.5; word-break: break-all;
+  background: rgba(0, 0, 0, .25); padding: 6px 8px; border-radius: 6px;
+}
+
+/* ---------------- 新手引导 ---------------- */
+.tour-mask {
+  position: fixed; inset: 0; z-index: 9000;
+  background: rgba(8, 10, 13, .35);
+}
+.tour-hole {
+  position: fixed; z-index: 9001; pointer-events: none;
+  border: 2px solid var(--accent);
+  border-radius: 10px;
+  box-shadow: 0 0 0 9999px rgba(8, 10, 13, .55), 0 0 18px rgba(233, 161, 59, .35);
+  transition: all .18s ease;
+}
+.tour-tip {
+  position: fixed; z-index: 9002; box-sizing: border-box;
+  background: var(--panel, #22272f);
+  color: var(--text, #e8e6e1);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .45);
+  font-size: 13.5px; line-height: 1.6;
+}
+.tour-tip-head { display: flex; align-items: baseline; gap: 8px; }
+.tour-tip-head b { font-size: 14.5px; }
+.tour-step { margin-left: auto; font-size: 11.5px; color: var(--muted); }
+.tour-tip-text { margin-top: 8px; color: var(--text, inherit); opacity: .92; }
+.tour-tip-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.tour-spacer { flex: 1; }
+body.theme-light .tour-tip { background: #fff; color: #1a2028; box-shadow: 0 18px 48px rgba(0, 0, 0, .18); }

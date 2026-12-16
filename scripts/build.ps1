@@ -1,4 +1,4 @@
-﻿<#
+<#
   服务器控制台 —— 一键打包脚本
   ------------------------------------------------------------------
   只出一种包（dsh 引擎已经拿掉，不再分轻量版/完整版）：
@@ -9,8 +9,8 @@
     ServerConsole-Portable.zip   绿色版，解压即用
 
   用法：
-    powershell -ExecutionPolicy Bypass -File build.ps1
-    powershell -ExecutionPolicy Bypass -File build.ps1 -Level 7 -NoPortable
+    powershell -ExecutionPolicy Bypass -File scripts/build.ps1
+    powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Level 7 -NoPortable
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +22,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
+# 脚本住在 scripts\ 里，工程根是它的上一级
+$root = Split-Path -Parent $PSScriptRoot
+# 7z 按相对路径取文件，必须站在根目录
+Set-Location $root
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 
@@ -54,7 +57,7 @@ if (-not (Test-Path $sfx)) { Fail "找不到 $sfx（7-Zip 完整版才有）" }
 
 # ---------- 2. 校验随包组件 ----------
 # 故意不含：config.json（含密钥）、data/（玩家数据与日志）、.claude/、dist/
-$items = @('server.js', 'lib', 'public', 'runtime', 'bin', 'start.bat', 'README.md', 'config.example.json', 'package.json', 'LICENSE',
+$items = @('server.js', 'lib', 'public', 'runtime', 'bin', 'start.bat', 'README.md', 'docs', 'scripts', 'config', 'config.example.json', 'package.json', 'LICENSE',
   'ServerConsole.exe', 'launcher', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll')
 
 # 终端：没有 winpty，干净电脑上服务端不读 stdin，建世界和发命令全废
