@@ -24,8 +24,8 @@ const NAV = [
   { id: 'plaza', title: '开服台', sub: '服务器状态与快捷操作', ico: 'home' },
   { group: '服务器' },
   { id: 'world', title: '世界', sub: '时间 / 事件 / 存档', ico: 'world' },
-  { id: 'console', title: '控制台', sub: '执行服务器命令', ico: 'console' },
-  { id: 'vanilla', title: '原版服务器', sub: '官方服务端 · 手机可直连', ico: 'world' },
+  { id: 'console', title: '总控制台', sub: '多服切换 · 命令 / 进程 / 世界', ico: 'console' },
+  { id: 'library', title: '服务器库', sub: '多版本服务端文件 · 扫描 / 导入 / 下载', ico: 'files' },
   { group: '玩家' },
   { id: 'players', title: '在线玩家', sub: '在线状态与操作', ico: 'players' },
   { id: 'accounts', title: '账号', sub: '注册账号与密码', ico: 'account' },
@@ -312,19 +312,23 @@ function renderNav() {
   $$('.nav-item').forEach((a) => a.classList.toggle('active', a.dataset.route === S.route));
   const meta = nav.find((n) => n.id === S.route) || nav[0];
   $('#pageTitle').textContent = meta.title;
-  // P3-1/P3-3：任何一页都要能立刻回答「我现在管的是哪台」
+  // P3-1/P3-3：任何一页都要能立刻回答「我现在管的是哪台」，点一下跳总控制台
   const scope = $('#scopePill');
   if (scope) {
-    const t = (S.info && S.info.tshock) || {};
-    const v = (S.info && S.info.vanilla) || {};
-    const isVanilla = S.route === 'vanilla';
-    scope.textContent = isVanilla
-      ? `原版 · ${v.port || 7778}`
-      : `TShock · ${t.serverPort || 7777}`;
-    scope.classList.toggle('gold', isVanilla);
+    const list = (S.info && S.info.servers) || [];
+    const act = list.find((s) => s.id === (S.info && S.info.activeServer)) || list[0] || null;
+    if (act) {
+      scope.textContent = `${act.name || act.id} · ${act.type === 'vanilla' ? '原版' : 'TShock'} ${act.port || ''}`;
+      scope.classList.toggle('gold', act.type === 'vanilla');
+    } else {
+      const t = (S.info && S.info.tshock) || {};
+      scope.textContent = `TShock · ${t.serverPort || 7777}`;
+      scope.classList.remove('gold');
+    }
     scope.style.cursor = 'pointer';
+    scope.title = '点一下去总控制台挑服务器';
     scope.onclick = () => {
-      location.hash = isVanilla ? '#/plaza' : '#/vanilla';
+      location.hash = '#/console';
     };
   }
   $('#pageSub').textContent = meta.sub;
@@ -483,8 +487,10 @@ async function render(silent) {
       case 'bans': return renderBans(view);
       case 'files': return renderFiles(view);
       case 'console': return renderConsole(view);
+      case 'library': return renderLibrary(view);
       case 'chat': return renderChat(view);
-      case 'vanilla': return renderVanilla(view);
+      // 老书签 #/vanilla ：原版服务器已经并进「总控制台」，照样能打开
+      case 'vanilla': return renderConsole(view);
       case 'commands': return renderCommands(view);
       case 'settings': return renderSettings(view);
       default: return renderPlaza(view);
@@ -3279,27 +3285,496 @@ function procHint(d) {
   return '';
 }
 
+/* ------------------------- 总控制台（多服务器） ------------------------- */
+
+/**
+ * 一台服务器一张卡，点谁就把下面整块换成谁的：
+ * TShock 型接 TShock 控制台（进程 / 世界 / /命令），原版型接原版控制台（状态 / 世界 / 准入 / 无斜杠命令）。
+ * 选中的那台记在后端 config.activeServer 里，刷新、换设备都还是它。
+ */
 async function renderConsole(view) {
+  let list = [];
+  let activeId = (S.info && S.info.activeServer) || '';
+  if (S.info && S.info.servers && S.info.servers.length) list = S.info.servers.slice();
+  try {
+    const r = await api('/api/servers');
+    if (r.ok && r.data && (r.data.servers || []).length) {
+      list = r.data.servers;
+      activeId = r.data.active || activeId;
+    }
+  } catch {
+    /* 拿不到就用 info 里的 */
+  }
+  const active = list.find((s) => s.id === activeId) || list[0] || null;
+
+  const chipOf = (s) => `
+    <button class="srv-chip${s.id === (active && active.id) ? ' is-active' : ''}" data-srv-id="${esc(s.id)}" type="button">
+      <span class="srv-dot${s.running ? ' on' : ''}"></span>
+      <span class="srv-name">${esc(s.name || s.id)}</span>
+      <span class="srv-meta">${s.type === 'vanilla' ? '原版' : 'TShock'} · ${esc(String(s.port || ''))}${s.running ? ' · 运行中' : ''}</span>
+    </button>`;
+
+  view.innerHTML = `
+  <div class="card" id="srvPicker">
+    <h3><span class="dot"></span>服务器 <span class="sub">点一台，下面的进程 / 世界 / 命令 / 准入就全是它的</span></h3>
+    <div class="srv-chips" id="srvChips">
+      ${list.map(chipOf).join('') || '<span class="mini muted">还没有服务器</span>'}
+    </div>
+    <div class="btn-row" style="margin-top:12px">
+      <button class="btn small primary" id="srvAdd" type="button">+ 新建实例</button>
+      ${list.length > 1 ? '<button class="btn small ghost" id="srvDel" type="button">删掉当前这台</button>' : ''}
+      <button class="btn small ghost" id="srvReload" type="button">刷新状态</button>
+      <button class="btn small ghost" id="srvLibLink" type="button">服务器库 →</button>
+    </div>
+    <div class="wiz hide" id="srvWizard">
+      <div class="wiz-head">
+        <span class="wiz-step" data-step="1">1 选类型</span>
+        <span class="wiz-step" data-step="2">2 选版本</span>
+        <span class="wiz-step" data-step="3">3 起实例</span>
+        <span class="wiz-kind" id="wizKindLabel">TShock</span>
+      </div>
+      <div class="wiz-pane" data-pane="1">
+        <div class="btn-row">
+          <button class="btn primary" type="button" data-wtype="tshock">TShock 服务端</button>
+          <button class="btn primary" type="button" data-wtype="vanilla">原版服务端</button>
+        </div>
+        <div class="note">TShock 带权限 / 插件 / REST；原版是官方服务端。选完好进第 2 步挑版本。</div>
+      </div>
+      <div class="wiz-pane hide" data-pane="2">
+        <div class="search-row">
+          <select id="wizLib"><option value="">从服务器库里挑…</option></select>
+          <input id="wizDir" placeholder="或手填服务端目录（含 TShock.Server / TerrariaServer 那层）" autocomplete="off" />
+        </div>
+        <div class="btn-row">
+          <button class="btn small ghost" id="wizCheck" type="button">体检这个目录</button>
+          <button class="btn small ghost" id="wizTo3" type="button">下一步</button>
+        </div>
+        <div class="mini" id="wizCheckOut"></div>
+      </div>
+      <div class="wiz-pane hide" data-pane="3">
+        <div class="search-row">
+          <input id="wizName" placeholder="实例名字，例如 二服" autocomplete="off" />
+          <input id="wizPort" placeholder="游戏端口（留空自动分配）" autocomplete="off" />
+        </div>
+        <div class="search-row">
+          <input id="wizWorlds" placeholder="世界目录（留空 = 服务端目录下 Worlds）" autocomplete="off" />
+          <input id="wizHost" placeholder="host（留空 127.0.0.1）" autocomplete="off" />
+        </div>
+        <div class="mini muted" id="wizSummary"></div>
+        <div class="btn-row">
+          <button class="btn primary" id="wizCreate" type="button">创建实例</button>
+          <button class="btn ghost small" id="wizCancel" type="button">取消</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="consoleBody"></div>`;
+
+  const reloadInfo = async () => {
+    try {
+      S.info = await api('/api/info');
+    } catch {
+      /* 拉不到就保持旧的 */
+    }
+  };
+
+  /* 3 步新建实例向导：选类型 → 选版本（从库里挑 / 手填目录）→ 起实例 */
+  const wiz = { step: 1, kind: 'tshock', libId: '', dir: '' };
+  const showPane = (n) => {
+    wiz.step = n;
+    view.querySelectorAll('.wiz-pane').forEach((p) => p.classList.toggle('hide', Number(p.dataset.pane) !== n));
+    view.querySelectorAll('.wiz-step').forEach((s) => s.classList.toggle('is-on', Number(s.dataset.step) <= n));
+    const lbl = $('#wizKindLabel');
+    if (lbl) lbl.textContent = wiz.kind === 'vanilla' ? '原版' : 'TShock';
+  };
+  let libItems = [];
+  const fillLib = async () => {
+    try {
+      const r = await api('/api/library');
+      libItems = (r.ok && r.data && r.data.items) || [];
+    } catch {
+      libItems = [];
+    }
+    const sel = $('#wizLib');
+    if (!sel) return;
+    const mine = libItems.filter((x) => x.kind === wiz.kind && x.exists !== false);
+    sel.innerHTML = mine.length
+      ? '<option value="">从服务器库里挑…</option>' +
+        mine
+          .map(
+            (x) =>
+              `<option value="${esc(x.id)}">${esc(x.kind === 'vanilla' ? '原版' : 'TShock')} ${esc(x.version || '未知版本')} · ${esc(x.dir)}${x.refCount ? `（${x.refCount} 个实例在用）` : ''}</option>`
+          )
+          .join('')
+      : '<option value="">库里还没有这类服务端 —— 先去「服务器库」导入或下载</option>';
+    sel.value = '';
+  };
+  const wizDirValue = () => {
+    if (wiz.libId) {
+      const hit = libItems.find((x) => x.id === wiz.libId);
+      if (hit) return hit.dir;
+    }
+    return (($('#wizDir') || {}).value || '').trim();
+  };
+  const wizCheckOut = async () => {
+    const dir = wizDirValue();
+    const box = $('#wizCheckOut');
+    if (!dir) {
+      if (box) box.innerHTML = '<span class="mini err">还没选版本 / 填目录</span>';
+      return false;
+    }
+    if (box) box.innerHTML = '<span class="mini muted">体检中…</span>';
+    const r = await api('/api/library/check', { body: { dir, kind: wiz.kind } });
+    if (!r.ok) {
+      if (box) box.innerHTML = `<span class="mini err">${esc(r.error || '体检失败')}</span>`;
+      return false;
+    }
+    const info = r.data || {};
+    if (box) {
+      box.innerHTML = `<ul class="chk">${(info.checks || [])
+        .map((c) => `<li class="${c.ok ? 'ok' : c.fatal ? 'err' : 'warn'}">${c.ok ? '✓' : '✕'} ${esc(c.msg)}</li>`)
+        .join('')}</ul><div class="mini muted">识别为 ${esc(info.kind === 'vanilla' ? '原版' : 'TShock')} · 版本 ${esc(info.version || '未知')}</div>`;
+    }
+    return !!info.ok;
+  };
+
+  view.addEventListener('change', (e) => {
+    if (e.target.id === 'wizLib') wiz.libId = (e.target.value || '').trim();
+  });
+
+  view.addEventListener('click', async (e) => {
+    const chip = e.target.closest('[data-srv-id]');
+    if (chip) {
+      const id = chip.dataset.srvId;
+      if (active && id === active.id) return;
+      const r = await api('/api/servers/active', { body: { id } });
+      if (!r.ok) return toast('切不过去', r.error, 'err');
+      await reloadInfo();
+      render();
+      return;
+    }
+    if (e.target.id === 'srvAdd') {
+      const box = $('#srvWizard');
+      if (!box) return;
+      const opening = box.classList.contains('hide');
+      box.classList.toggle('hide');
+      if (opening) {
+        wiz.kind = 'tshock';
+        wiz.libId = '';
+        wiz.dir = '';
+        showPane(1);
+        await fillLib();
+      }
+      return;
+    }
+    if (e.target.id === 'srvLibLink') {
+      location.hash = '#/library';
+      return;
+    }
+    const wtype = e.target.closest('[data-wtype]');
+    if (wtype) {
+      wiz.kind = wtype.dataset.wtype === 'vanilla' ? 'vanilla' : 'tshock';
+      wiz.libId = '';
+      wiz.dir = '';
+      showPane(2);
+      await fillLib();
+      return;
+    }
+    if (e.target.id === 'wizCheck') {
+      await wizCheckOut();
+      return;
+    }
+    if (e.target.id === 'wizTo3') {
+      const pass = await wizCheckOut();
+      if (!pass) return toast('先过体检', '这个目录还不能起实例，按上面的红项修一下', 'err');
+      wiz.libId = (($('#wizLib') || {}).value || '').trim();
+      const sum = $('#wizSummary');
+      if (sum) {
+        sum.textContent = `目录 ${wizDirValue()} · ${wiz.kind === 'vanilla' ? '原版' : 'TShock'} · 端口留空就自动分配`;
+      }
+      showPane(3);
+      return;
+    }
+    if (e.target.id === 'wizCancel') {
+      const b = $('#srvWizard');
+      if (b) b.classList.add('hide');
+      return;
+    }
+    if (e.target.id === 'wizCreate') {
+      const payload = {
+        type: wiz.kind,
+        kind: wiz.kind,
+        libraryId: wiz.libId || (($('#wizLib') || {}).value || '').trim(),
+        dir: wizDirValue(),
+        name: (($('#wizName') || {}).value || '').trim(),
+        worldsDir: (($('#wizWorlds') || {}).value || '').trim(),
+        host: (($('#wizHost') || {}).value || '').trim()
+      };
+      const p = Number((($('#wizPort') || {}).value || '').trim());
+      if (p) {
+        if (wiz.kind === 'vanilla') payload.port = p;
+        else payload.serverPort = p;
+      }
+      const r = await api('/api/servers/add', { body: payload });
+      if (!r.ok) return toast('建不出来', r.error, 'err');
+      toast('实例建好了', `${r.data.id} · 端口 ${r.data.port}`);
+      await api('/api/servers/active', { body: { id: r.data.id } });
+      await reloadInfo();
+      render();
+      return;
+    }
+    if (e.target.id === 'srvReload') {
+      await reloadInfo();
+      render();
+      return;
+    }
+    if (e.target.id === 'srvDel') {
+      if (!active) return;
+      const ok = await confirmDialog({
+        title: '删掉这台？',
+        body: `<p>会从面板清单里移除 <b>${esc(active.name)}</b>（${esc(active.dir || '')}）。</p><p class="mini muted">只是不再管它，服务器目录和世界文件一个都不会动。</p>`,
+        okText: '删掉'
+      });
+      if (!ok) return;
+      const r = await api('/api/servers/remove', { body: { id: active.id } });
+      if (!r.ok) return toast('删不掉', r.error, 'err');
+      await reloadInfo();
+      render();
+    }
+  });
+
+  // 监听器先挂好，再渲染下半截：TShock 控制台要等 REST，慢的时候按钮不能跟着一起失灵
+  const body = $('#consoleBody');
+  if (!active) {
+    body.innerHTML = '<div class="empty">还没有配置服务器，点上面「新建实例」加一台。</div>';
+  } else if (active.type === 'vanilla') {
+    await renderVanilla(body, { embedded: true });
+  } else {
+    await renderTshockConsole(body);
+  }
+}
+
+/** 服务器库：一套服务端文件一条记录，实例只引用、不复制 */
+async function renderLibrary(view) {
+  const grab = async () => {
+    try {
+      const r = await api('/api/library');
+      if (r.ok && r.data) return r.data;
+    } catch {
+      /* 下面给空壳 */
+    }
+    return { items: [], roots: [] };
+  };
+  const data = await grab();
+  const items = data.items || [];
+  const roots = data.roots && data.roots.length ? data.roots : ['/opt'];
+  const human = (n) => {
+    const b = Number(n || 0);
+    if (!b) return '—';
+    if (b > 1024 ** 3) return (b / 1024 ** 3).toFixed(2) + ' GB';
+    if (b > 1024 ** 2) return (b / 1024 ** 2).toFixed(0) + ' MB';
+    return (b / 1024).toFixed(0) + ' KB';
+  };
+  const fmtDate = (t) => {
+    const n = Number(t);
+    if (!n) return '—';
+    const d = new Date(n > 1e12 ? n : n * 1000);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const rowOf = (x) => `
+    <div class="lib-row" data-lib="${esc(x.id)}">
+      <div class="lib-head">
+        <span class="lib-tag ${x.kind === 'vanilla' ? 'v' : 't'}">${x.kind === 'vanilla' ? '原版' : 'TShock'}</span>
+        <b class="lib-ver">${esc(x.version || '未知版本')}</b>
+        ${x.running ? '<span class="lib-tag run">运行中</span>' : ''}
+        ${x.refCount ? `<span class="lib-tag ref">${x.refCount} 个实例在用</span>` : '<span class="lib-tag free">没实例引用</span>'}
+        ${x.exists === false ? '<span class="lib-tag bad">目录不见了</span>' : ''}
+      </div>
+      <div class="lib-path" title="${esc(x.dir)}">${esc(x.dir)}</div>
+      <div class="lib-sub mini muted">${human(x.sizeBytes)} · ${esc(x.detectedBy || 'import')} · ${fmtDate(x.createdAt)}${
+        x.refNames && x.refNames.length ? ' · ' + esc(x.refNames.join('、')) : ''
+      }</div>
+      <div class="btn-row">
+        <button class="btn small ghost" data-act="redetect" type="button">重新识别</button>
+        <button class="btn small ghost" data-act="reveal" type="button">打开目录</button>
+        <button class="btn small ghost danger" data-act="remove" type="button" ${x.refCount ? 'disabled title="还有实例在用，先删实例"' : ''}>移出库</button>
+      </div>
+    </div>`;
+
+  view.innerHTML = `
+  <div class="card">
+    <h3><span class="dot"></span>服务器库 <span class="sub">一套服务端文件 = 一条记录；实例只引用，不复制文件</span></h3>
+    <div class="lib-list" id="libList">
+      ${items.length ? items.map(rowOf).join('') : '<div class="empty">库里还是空的，用下面三种方式接进来一个。</div>'}
+    </div>
+    <div class="btn-row" style="margin-top:12px">
+      <button class="btn small ghost" id="libReload" type="button">刷新</button>
+      <span class="mini muted">共 ${items.length} 条</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3><span class="dot"></span>接一个文件夹进来 <span class="sub">扫描 / 手填 / 下载，三条路任选</span></h3>
+
+    <div class="lib-block">
+      <div class="wf-title">① 扫描根目录 <span class="sub">递归两层，找含 TerrariaServer / TShock.Server 的目录</span></div>
+      <div class="search-row">
+        <select id="libScanRoot">${roots.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}</select>
+        <input id="libScanRoot2" placeholder="或者自己填一个根目录" autocomplete="off" />
+        <select id="libScanDepth"><option value="2">两层</option><option value="3">三层</option><option value="1">一层</option></select>
+        <button class="btn primary" id="libScan" type="button">开始扫描</button>
+      </div>
+      <div id="libScanOut" class="lib-out"></div>
+    </div>
+
+    <div class="lib-block">
+      <div class="wf-title">② 直接填路径 <span class="sub">实时体检，过了才入库</span></div>
+      <div class="search-row">
+        <input id="libImportDir" placeholder="绝对路径，例如 /opt/terraria-1461" autocomplete="off" />
+        <select id="libImportKind"><option value="">自动判断</option><option value="tshock">TShock</option><option value="vanilla">原版</option></select>
+        <input id="libImportVer" placeholder="版本（留空自动识别）" autocomplete="off" />
+        <button class="btn primary" id="libImport" type="button">入库</button>
+      </div>
+      <div id="libImportOut" class="mini"></div>
+    </div>
+
+    <div class="lib-block">
+      <div class="wf-title">③ 一键下载 <span class="sub">按版本拉官方包并解压入库</span></div>
+      <div class="search-row">
+        <select id="libDlKind"><option value="tshock">TShock</option><option value="vanilla">原版</option></select>
+        <input id="libDlVer" placeholder="版本号，例如 1.4.6.1 / 6.2.1" autocomplete="off" />
+        <input id="libDlRoot" placeholder="装到哪个根目录（留空 ${esc(roots[0])}）" autocomplete="off" />
+        <button class="btn primary" id="libDl" type="button">下载并入库</button>
+      </div>
+      <div class="note">原版走 terraria.org 官方包；TShock 走 GitHub releases。官方 1.4.6.2 只发了 Windows，Linux 最高到 1.4.6.1 —— 没 Linux 包会直接告诉你，不会假装在下载。</div>
+      <div id="libDlOut" class="mini"></div>
+    </div>
+  </div>`;
+
+  const out = (id, html) => {
+    const el = $('#' + id);
+    if (el) el.innerHTML = html;
+  };
+
+  view.addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-act]');
+    if (act) {
+      const box = act.closest('[data-lib]');
+      const id = box ? box.dataset.lib : '';
+      const kind = act.dataset.act;
+      if (kind === 'reveal') {
+        const r = await api('/api/library/reveal', { body: { id } });
+        if (!r.ok) return toast('打不开', r.error, 'err');
+        toast('已打开', r.data.dir);
+        return;
+      }
+      if (kind === 'redetect') {
+        const r = await api('/api/library/redetect', { body: { id } });
+        if (!r.ok) return toast('识别失败', r.error, 'err');
+        toast('重新识别完成', `版本 ${r.data.version || '未知'}`);
+        render();
+        return;
+      }
+      if (kind === 'remove') {
+        const ok = await confirmDialog({
+          title: '移出服务器库？',
+          body: '<p>只是不再登记这条记录，<b>文件夹和里面的世界文件一个都不删</b>。实例还在用的会被拒绝。</p>',
+          okText: '移出库'
+        });
+        if (!ok) return;
+        const r = await api('/api/library/remove', { body: { id } });
+        if (!r.ok) return toast('移不掉', r.error, 'err');
+        toast('已移出库', '文件夹还在，需要时可以再导入');
+        render();
+        return;
+      }
+    }
+
+    if (e.target.id === 'libReload') {
+      render();
+      return;
+    }
+
+    if (e.target.id === 'libScan') {
+      const root = ((($('#libScanRoot2') || {}).value || '').trim() || (($('#libScanRoot') || {}).value || '').trim());
+      const depth = Number((($('#libScanDepth') || {}).value || '2'));
+      out('libScanOut', '<span class="mini muted">扫描中，目录多的话要等一会儿…</span>');
+      const r = await api('/api/library/scan', { body: { root, depth } });
+      if (!r.ok) return out('libScanOut', `<span class="mini err">${esc(r.error)}</span>`);
+      const list = r.data.items || [];
+      if (!list.length) {
+        return out('libScanOut', `<span class="mini muted">${esc(r.data.root)} 下面没找到服务端目录</span>`);
+      }
+      out(
+        'libScanOut',
+        `<div class="mini muted">在 ${esc(r.data.root)} 找到 ${list.length} 个</div>` +
+          list
+            .map(
+              (f) => `<div class="scan-row">
+          <div class="scan-main">
+            <b>${esc(f.kind === 'vanilla' ? '原版' : 'TShock')} ${esc(f.version || '未知版本')}</b>
+            <span class="mini muted">${esc(f.dir)}</span>
+          </div>
+          ${
+            f.inLibrary
+              ? '<span class="lib-tag ref">已在库</span>'
+              : `<button class="btn small primary" data-scan-add="${esc(f.dir)}" data-scan-kind="${esc(f.kind)}" type="button">入库</button>`
+          }
+        </div>`
+            )
+            .join('')
+      );
+      return;
+    }
+
+    const scanAdd = e.target.closest('[data-scan-add]');
+    if (scanAdd) {
+      const r = await api('/api/library/import', { body: { dir: scanAdd.dataset.scanAdd, kind: scanAdd.dataset.scanKind, detectedBy: 'scan' } });
+      if (!r.ok) return toast('入库失败', r.error, 'err');
+      toast('已入库', r.data.item ? `${r.data.item.kind === 'vanilla' ? '原版' : 'TShock'} ${r.data.item.version || '未知'}` : '');
+      render();
+      return;
+    }
+
+    if (e.target.id === 'libImport') {
+      const body = {
+        dir: (($('#libImportDir') || {}).value || '').trim(),
+        kind: (($('#libImportKind') || {}).value || '').trim(),
+        version: (($('#libImportVer') || {}).value || '').trim(),
+        detectedBy: 'import'
+      };
+      if (!body.dir) return toast('要填路径', '例如 /opt/terraria-1461', 'err');
+      out('libImportOut', '<span class="mini muted">体检中…</span>');
+      const r = await api('/api/library/import', { body });
+      if (!r.ok) return out('libImportOut', `<span class="mini err">${esc(r.error)}</span>`);
+      toast(r.data.existed ? '已经在库里了' : '已入库', `${r.data.item.kind === 'vanilla' ? '原版' : 'TShock'} ${r.data.item.version || '未知'}`);
+      render();
+      return;
+    }
+
+    if (e.target.id === 'libDl') {
+      const body = {
+        kind: (($('#libDlKind') || {}).value || 'tshock'),
+        version: (($('#libDlVer') || {}).value || '').trim(),
+        root: (($('#libDlRoot') || {}).value || '').trim()
+      };
+      if (!body.version) return toast('要填版本', '例如 1.4.6.1', 'err');
+      out('libDlOut', '<span class="mini muted">下载中，别关页面…</span>');
+      const r = await api('/api/library/download', { body });
+      if (!r.ok) return out('libDlOut', `<span class="mini err">${esc(r.error)}</span>`);
+      toast('下载完成', r.data.item.dir);
+      render();
+    }
+  });
+}
+
+async function renderTshockConsole(view) {
   const QC = [
     ['日常', ['/save', '/playing', '/time day', '/time night', '/time noon']],
     ['刷事件', ['/bloodmoon', '/eclipse', '/invade goblins', '/invade pirates', '/rain']],
     ['维护', ['/butcher', '/settle', '/clear', '/version', '/help']]
   ];
-  const QV = [
-    ['日常', ['save', 'playing', 'version', 'seed']],
-    ['时间', ['dawn', 'noon', 'dusk', 'midnight']],
-    ['管理', ['say 服务器已开启', 'settle', 'kick 玩家名', 'password 我的密码']]
-  ];
   view.innerHTML = `
-  <div class="card">
-    <h3><span class="dot"></span>命令发给哪个服 <span class="sub">同一个命令台，两个服都能管</span></h3>
-    <div class="tabs" id="targetTabs">
-      <button class="tab active" data-target="tshock">TShock 1.4.5.8 · 7777</button>
-      <button class="tab" data-target="vanilla">原版 1.4.6.2 · 7778</button>
-    </div>
-    <div class="note" id="targetNote">现在发给 <b>TShock</b>：命令带斜杠，例如 <code>/save</code>、<code>/time night</code>。切到原版服后命令不带斜杠，例如 <code>save</code>、<code>noon</code>。</div>
-  </div>
-
   <div class="card" id="procCard">
     <h3><span class="dot"></span>服务器进程 <span class="sub">本机 TShock.Server.exe</span></h3>
     <div class="kv-grid" id="procInfo"><div class="info">读取中…</div></div>
@@ -3379,14 +3854,6 @@ async function renderConsole(view) {
         ([k, list]) =>
           `<div class="qc-row"><span class="qc-k">${esc(k)}</span>${list
             .map((c) => `<button class="btn small ghost" data-cmd="${esc(c)}">${esc(c)}</button>`)
-            .join('')}</div>`
-      ).join('')}
-    </div>
-    <div class="qc-wrap" id="qcVa" hidden>
-      ${QV.map(
-        ([k, list]) =>
-          `<div class="qc-row"><span class="qc-k">${esc(k)}</span>${list
-            .map((c) => `<button class="btn small ghost" data-vcmd="${esc(c)}">${esc(c)}</button>`)
             .join('')}</div>`
       ).join('')}
     </div>
@@ -3607,38 +4074,8 @@ async function renderConsole(view) {
     out.scrollTop = out.scrollHeight;
   };
 
-  let target = 'tshock';
-  let vseq = null;
-
-  const pullVanilla = async () => {
-    if (vseq === null) {
-      const r0 = await api('/api/vanilla/log?since=999999');
-      vseq = r0.ok && r0.data ? r0.data.seq : 0;
-      return;
-    }
-    const r = await api(`/api/vanilla/log?since=${vseq}`);
-    if (!r.ok || !r.data) return;
-    (r.data.lines || []).forEach((l) => {
-      if (l.s === 'panel' && /^> /.test(l.m)) return; // 这一行是面板自己记的「> cmd」，已经在上面 push 过了
-      push(l.m, l.s === 'err' ? 'err' : '');
-    });
-    vseq = r.data.seq;
-  };
-
   const run = async (cmd) => {
     if (!cmd) return;
-    if (target === 'vanilla') {
-      const line = String(cmd).replace(/^\//, '').trim();
-      if (!line) return;
-      push(`> ${line}`, 'cmd');
-      const r = await api('/api/vanilla/cmd', { body: { line } });
-      if (!r.ok) {
-        push(`✗ ${r.error}`, 'err');
-        return;
-      }
-      [500, 1400].forEach((ms) => setTimeout(pullVanilla, ms));
-      return;
-    }
     push(`> ${cmd}`, 'cmd');
     const r = await api('/api/cmd', { body: { cmd } });
     if (r.ok) {
@@ -3651,32 +4088,6 @@ async function renderConsole(view) {
   };
 
   view.addEventListener('click', async (e) => {
-    const tb = e.target.closest('[data-target]');
-    if (tb) {
-      target = tb.dataset.target;
-      document.querySelectorAll('#targetTabs .tab').forEach((b) => {
-        b.classList.toggle('active', b.dataset.target === target);
-      });
-      const qcTs = $('#qcTs');
-      const qcVa = $('#qcVa');
-      if (qcTs) qcTs.hidden = target !== 'tshock';
-      if (qcVa) qcVa.hidden = target !== 'vanilla';
-      const note = $('#targetNote');
-      if (note) {
-        note.innerHTML =
-          target === 'vanilla'
-            ? '现在发给 <b>原版 1.4.6.2</b>（7778）：命令不带斜杠，例如 <code>save</code>、<code>noon</code>、<code>say 你好</code>。'
-            : '现在发给 <b>TShock</b>（7777）：命令带斜杠，例如 <code>/save</code>、<code>/time night</code>。';
-      }
-      const inp0 = $('#cmdInput');
-      if (inp0) inp0.placeholder = target === 'vanilla' ? '原版命令，不带斜杠：save / say 你好 / noon' : '/playing　或　/save';
-      return;
-    }
-    const vchip = e.target.closest('[data-vcmd]');
-    if (vchip) {
-      await run(vchip.dataset.vcmd);
-      return;
-    }
     if (e.target.id === 'procLaunch') {
       const w = ($('#srvWorld') || {}).value || '';
       if (!w) {
@@ -3820,25 +4231,29 @@ async function renderConsole(view) {
     }
   });
   out.scrollTop = out.scrollHeight;
-  setTimeout(pullVanilla, 300);
+  setTimeout(loadLog, 300);
 }
 
 /* ------------------------------ 命令手册 ------------------------------ */
 
 /* ---- 原版服（Terraria 1.4.6+ 官方跨平台） ---- */
 
-async function renderVanilla(view) {
+async function renderVanilla(view, opts = {}) {
   const QC = [
     ['常用', ['save', 'playing', 'version', 'seed']],
     ['时间', ['dawn', 'noon', 'dusk', 'midnight']],
     ['管理', ['say 服务器已开启', 'settle', 'kick 玩家名', 'password 我的密码']]
   ];
   view.innerHTML = `
-  <div class="scope-bar">
+  ${
+    opts.embedded
+      ? ''
+      : `<div class="scope-bar">
     <span class="tag gold">你正在管：原版服务器 · ${esc(String((S.info && S.info.vanilla && S.info.vanilla.port) || 7778))}</span>
     <span class="mini muted">这一页只管原版服。TShock 的玩家、插件、权限在别的页，两边同时开也不冲突。</span>
     <button class="btn small ghost" id="toTshock">去看 TShock 服务器</button>
-  </div>
+  </div>`
+  }
   <div class="card">
     <h3><span class="dot"></span>原版服务器 <span class="sub">官方跨平台 · 手机和 PC 同版本就能直连</span></h3>
     <div class="kv-grid" id="vInfo"><div class="info">读取中…</div></div>
@@ -3874,29 +4289,34 @@ async function renderVanilla(view) {
     <div id="vwList" style="margin-top:10px"><div class="mini muted">读取世界列表…</div></div>
   </div>
 
-  <div class="card">
-    <h3><span class="dot"></span>进服密码与准入 <span class="sub">等价 TShock 的密码 / 白名单 / 黑名单 / 踢人</span></h3>
-    <div class="kv-grid" id="vAccInfo"><div class="info">读取中…</div></div>
-    <div class="search-row" style="margin-top:12px">
-      <input id="vPwd" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
-      <button class="btn primary" id="vPwdSave">保存密码</button>
+  <details class="card fold" id="accCard">
+    <summary>
+      <span class="dot"></span><b>进服密码与准入</b>
+      <span class="fold-sum" id="vAccSum">读取中…</span>
+    </summary>
+    <div class="fold-body">
+      <div class="kv-grid" id="vAccInfo"><div class="info">读取中…</div></div>
+      <div class="search-row" style="margin-top:12px">
+        <input id="vPwd" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
+        <button class="btn primary" id="vPwdSave">保存密码</button>
+      </div>
+      <div class="tabs" id="vModes" style="margin-top:10px">
+        <button class="tab" data-vmode="open">开放</button>
+        <button class="tab" data-vmode="whitelist">白名单</button>
+        <button class="tab" data-vmode="blacklist">黑名单</button>
+      </div>
+      <div style="margin-top:8px">
+        <textarea id="vList" rows="3" placeholder="一行一个名字，例如：&#10;小明&#10;Steve"></textarea>
+      </div>
+      <div class="btn-row" style="margin-top:8px">
+        <button class="btn primary" id="vListSave">保存名单</button>
+        <button class="btn ghost" id="vAutoKick">自动踢：开</button>
+      </div>
+      <div class="note">白名单＝只有名单里的人能进，其他人一进来就被踢；黑名单＝名单里的人一进来就被踢。名字按游戏内昵称比，不区分大小写。自动踢靠日志里的「某某 已加入」，服务器没打这行日志就抓不到。</div>
+      <div id="vOnline" style="margin-top:6px"></div>
+      <div id="vDeniedList"></div>
     </div>
-    <div class="tabs" id="vModes" style="margin-top:10px">
-      <button class="tab" data-vmode="open">开放</button>
-      <button class="tab" data-vmode="whitelist">白名单</button>
-      <button class="tab" data-vmode="blacklist">黑名单</button>
-    </div>
-    <div style="margin-top:8px">
-      <textarea id="vList" rows="4" placeholder="一行一个名字，例如：&#10;小明&#10;Steve"></textarea>
-    </div>
-    <div class="btn-row" style="margin-top:8px">
-      <button class="btn primary" id="vListSave">保存名单</button>
-      <button class="btn ghost" id="vAutoKick">自动踢：开</button>
-    </div>
-    <div class="note">白名单＝只有名单里的人能进，其他人一进来就被踢；黑名单＝名单里的人一进来就被踢。名字按游戏内昵称比，不区分大小写。自动踢靠日志里的「某某 已加入」，服务器没打这行日志就抓不到。</div>
-    <div id="vOnline" style="margin-top:6px"></div>
-    <div id="vDeniedList"></div>
-  </div>
+  </details>
 
   <div class="card">
     <h3><span class="dot"></span>服务器输出 <span class="sub">stdout / stderr 实时</span></h3>
@@ -4010,6 +4430,12 @@ async function renderVanilla(view) {
     accMode = a.mode || 'open';
     accAutoKick = a.autoKick !== false;
     const box = $('#vAccInfo');
+    const sum = $('#vAccSum');
+    if (sum) {
+      const modeShort = { open: '开放', whitelist: '白名单', blacklist: '黑名单' }[accMode] || accMode;
+      const n = (a.list || []).length;
+      sum.textContent = `${modeShort} · ${a.password ? '有密码' : '无密码'} · ${n ? n + ' 人名单' : '名单空'} · 自动踢${accAutoKick ? '开' : '关'}`;
+    }
     if (box) {
       const modeText = { open: '开放（谁都能进）', whitelist: '白名单', blacklist: '黑名单' }[accMode] || accMode;
       const pwd = a.password

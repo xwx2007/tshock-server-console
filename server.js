@@ -41,13 +41,14 @@ const probeAll = require('./lib/aiprobe');
 const diag = require('./lib/diag');
 const updater = require('./lib/update');
 const { createManager } = require('./lib/panelplugins');
+const library = require('./lib/library');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.1.0';
+const VERSION = '1.2.2';
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
@@ -189,17 +190,117 @@ function loadConfig() {
   cfg.paths.plugins = resolvePath(cfg.paths.plugins);
   cfg.paths.backups = resolvePath(cfg.paths.backups);
   store.ensureDir(cfg.paths.backups);
-  if (fresh) fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+  // 多服务器：servers[] 是权威清单，tshock/vanilla 两段只是「当前选中那条」的投影，
+  // 这样原来那 100 多处 config.tshock / config.vanilla 的引用一行都不用改。
+  const migrated = migrateServers(cfg);
+  applyActiveServer(cfg);
+  if (fresh || migrated) fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
   return cfg;
 }
 
+/** 老配置没有 servers 时，把它现有的 tshock / vanilla 两段各转成一条；返回是否真的迁移过 */
+function migrateServers(cfg) {
+  let changed = false;
+  if (!Array.isArray(cfg.servers) || !cfg.servers.length) {
+    changed = true;
+    cfg.servers = [
+      {
+        id: 'tshock-1',
+        name: 'TShock 主服',
+        type: 'tshock',
+        host: cfg.tshock.host || '127.0.0.1',
+        serverPort: Number(cfg.tshock.serverPort || 7777),
+        restPort: Number(cfg.tshock.restPort || 7878),
+        token: cfg.tshock.token || '',
+        dir: cfg.tshock.dir || '',
+      },
+      {
+        id: 'vanilla-1',
+        name: '原版服',
+        type: 'vanilla',
+        host: '127.0.0.1',
+        port: Number(cfg.vanilla.port || 7778),
+        dir: cfg.vanilla.dir || '',
+        exe: cfg.vanilla.exe || '',
+        configFile: cfg.vanilla.configFile || 'serverconfig.txt',
+      },
+    ];
+    cfg.activeServer = 'tshock-1';
+  }
+  if (!cfg.servers.some((s) => s.id === cfg.activeServer)) {
+    cfg.activeServer = cfg.servers[0].id;
+    changed = true;
+  }
+  return changed;
+}
+
+function activeServerOf(cfg) {
+  const list = cfg.servers || [];
+  return list.find((s) => s.id === cfg.activeServer) || list[0] || null;
+}
+
+/** 把「当前选中那条」投影进 tshock / vanilla 两段 */
+function applyActiveServer(cfg) {
+  const s = activeServerOf(cfg);
+  if (!s) return;
+  const resolvePath = (p) => (!p ? p : path.isAbsolute(p) ? p : path.resolve(ROOT, p));
+  s.dir = resolvePath(s.dir);
+  if (s.type === 'vanilla') {
+    if (s.dir) cfg.vanilla.dir = s.dir;
+    cfg.vanilla.port = Number(s.port || cfg.vanilla.port || 7778);
+    if (s.exe) cfg.vanilla.exe = s.exe;
+    if (s.configFile) cfg.vanilla.configFile = s.configFile;
+  } else {
+    cfg.tshock.host = s.host || '127.0.0.1';
+    cfg.tshock.serverPort = Number(s.serverPort || 7777);
+    cfg.tshock.restPort = Number(s.restPort || 7878);
+    cfg.tshock.token = s.token || '';
+    if (s.dir) {
+      cfg.tshock.dir = s.dir;
+      cfg.paths.worlds = path.join(s.dir, 'Worlds');
+      cfg.paths.plugins = path.join(s.dir, 'ServerPlugins');
+    }
+  }
+}
+
 let config = loadConfig();
+library.init(DATA_DIR);
+/* 首次启动：把已经配好的 TShock / 原版目录自动登记进服务器库（按目录幂等，不会重复登记） */
+(async () => {
+  for (const s of config.servers || []) {
+    if (!s.dir || !fs.existsSync(s.dir)) continue;
+    try {
+      await library.add({ dir: s.dir, kind: s.type === 'vanilla' ? 'vanilla' : 'tshock', detectedBy: 'scan' });
+    } catch (err) {
+      logLine('[库] 自动登记 ' + s.dir + ' 失败：' + err.message);
+    }
+  }
+})();
 let panelPlugins = null; // 面板原生插件（worker 线程），initPanelPlugins() 里创建
 let client = new TShockClient(config.tshock);
 
 function saveConfig() {
+  // 反向同步：任何地方改了 tshock / vanilla 两段，都落回「当前选中那台」的条目上
+  syncActiveServer(config);
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
   client = new TShockClient(config.tshock);
+}
+
+function syncActiveServer(cfg) {
+  const s = activeServerOf(cfg);
+  if (!s) return;
+  if (s.type === 'vanilla') {
+    s.dir = cfg.vanilla.dir;
+    s.port = cfg.vanilla.port;
+    s.exe = cfg.vanilla.exe;
+    s.configFile = cfg.vanilla.configFile;
+  } else {
+    s.host = cfg.tshock.host;
+    s.serverPort = cfg.tshock.serverPort;
+    s.restPort = cfg.tshock.restPort;
+    s.token = cfg.tshock.token;
+    s.dir = cfg.tshock.dir;
+  }
 }
 
 function initPanelPlugins() {
@@ -529,9 +630,487 @@ route('GET', '/api/info', async (req, res) => {
     panelPort: config.panelPort,
     panelHost: config.panelHost,
     lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
-    pollMs: config.pollMs
+    pollMs: config.pollMs,
+    activeServer: config.activeServer || '',
+    servers: (config.servers || []).map((s) => ({
+      id: s.id,
+      name: s.name,
+      type: s.type,
+      dir: s.dir || '',
+      port: s.type === 'vanilla' ? Number(s.port || 7778) : Number(s.serverPort || 7777),
+      restPort: s.type === 'vanilla' ? 0 : Number(s.restPort || 7878),
+      host: s.host || '127.0.0.1',
+      active: s.id === config.activeServer,
+    }))
   });
 }, { auth: false });
+
+/* ---- 多服务器：清单 / 切换 / 增删 ---- */
+/** 端口探测：本机看监听表，远程真连一次 */
+async function probeServerPort(host, port) {
+  const h = String(host || '127.0.0.1');
+  const p = Number(port || 0);
+  if (!p) return false;
+  if (h === '127.0.0.1' || h === 'localhost') {
+    try {
+      return await proc.portOpen(h, p);
+    } catch {
+      return false;
+    }
+  }
+  const net = require('net');
+  return new Promise((resolve) => {
+    const s = net.connect({ host: h, port: p }, () => {
+      s.destroy();
+      resolve(true);
+    });
+    s.setTimeout(1500, () => {
+      s.destroy();
+      resolve(false);
+    });
+    s.on('error', () => resolve(false));
+  });
+}
+
+route('GET', '/api/servers', async (req, res) => {
+  const list = config.servers || [];
+  const out = await Promise.all(
+    list.map(async (s) => {
+      const port = s.type === 'vanilla' ? Number(s.port || 7778) : Number(s.serverPort || 7777);
+      const open = await probeServerPort(s.host, port);
+      const lib = s.libraryId ? library.get(s.libraryId) : null;
+      return {
+        id: s.id,
+        name: s.name,
+        type: s.type,
+        dir: s.dir || '',
+        host: s.host || '127.0.0.1',
+        port,
+        restPort: s.type === 'vanilla' ? 0 : Number(s.restPort || 7878),
+        running: !!open,
+        active: s.id === config.activeServer,
+        libraryId: s.libraryId || '',
+        version: lib ? lib.version : '',
+        sharedDir: !!(s.dir && (config.servers || []).filter((o) => o.dir && path.resolve(o.dir) === path.resolve(s.dir)).length > 1),
+        worldsDir: s.worldsDir || '',
+      };
+    })
+  );
+  sendJson(res, 200, { ok: true, data: { servers: out, active: config.activeServer || '' } });
+});
+
+/** 切到某一台：投影 → 重建 REST 客户端 → 落盘 */
+route('POST', '/api/servers/active', async (req, res) => {
+  const body = await readBody(req);
+  const id = String(body.id || '');
+  const s = (config.servers || []).find((x) => x.id === id);
+  if (!s) return sendJson(res, 404, { ok: false, error: '没有这台服务器' });
+  config.activeServer = id;
+  applyActiveServer(config);
+  saveConfig();
+  audit(req, 'servers.active', { id, type: s.type }, 'ok');
+  sendJson(res, 200, { ok: true, data: { active: id, type: s.type } });
+});
+
+/** 端口自动避让：从 7777（TShock）/ 7778（原版）往上找第一个没被别的实例占的 */
+function pickPort(type, taken) {
+  const start = type === 'vanilla' ? 7778 : 7777;
+  for (let p = start; p < start + 40; p++) {
+    if (!taken.has(p)) return p;
+  }
+  return start;
+}
+
+/** 新增一台实例（同一个面板底下可以挂 N 台 TShock / 原版；能从服务器库引用一套服务端文件） */
+route('POST', '/api/servers/add', async (req, res) => {
+  const body = await readBody(req);
+  const libId = String(body.libraryId || '').trim();
+  const lib = libId ? library.get(libId) : null;
+  if (libId && !lib) return sendJson(res, 404, { ok: false, error: '服务器库里没有这条记录' });
+  const type = lib ? lib.kind : body.type === 'vanilla' ? 'vanilla' : 'tshock';
+  const dir = lib ? lib.dir : path.resolve(String(body.dir || '').trim());
+  if (!dir) return sendJson(res, 400, { ok: false, error: '要选服务器库条目，或者填服务端目录' });
+  if (!fs.existsSync(dir)) return sendJson(res, 400, { ok: false, error: `目录不存在：${dir}` });
+
+  // 入库体检（不通过不许建实例）
+  const info = await library.inspect(dir, { kind: type, busyDirs: await busyDirs() });
+  if (!info.ok) {
+    return sendJson(res, 400, {
+      ok: false,
+      error: '这套服务端文件体检没过：' + info.checks.filter((c) => c.fatal && !c.ok).map((c) => c.msg).join('；'),
+      data: info,
+    });
+  }
+
+  const taken = new Set((config.servers || []).map((s) => s.id));
+  let n = (config.servers || []).length + 1;
+  let id = `${type}-${n}`;
+  while (taken.has(id)) id = `${type}-${++n}`;
+
+  const usedPorts = new Set(
+    (config.servers || []).map((s) => Number(s.type === 'vanilla' ? s.port || 7778 : s.serverPort || 7777))
+  );
+  const port = Number(body.port || body.serverPort || 0) || pickPort(type, usedPorts);
+  if (usedPorts.has(port)) {
+    return sendJson(res, 409, {
+      ok: false,
+      error: `端口 ${port} 已经被另一个实例占着，换一个（面板自动挑的是 ${pickPort(type, usedPorts)}）`,
+      code: 'PORT_TAKEN',
+    });
+  }
+
+  // 每个实例的世界/配置目录独立；留空 = 就用服务端目录里的 Worlds（老行为）
+  const worldsDir = String(body.worldsDir || '').trim();
+  const item =
+    type === 'vanilla'
+      ? {
+          id,
+          name: String(body.name || '').trim() || lib?.name || `原版服 ${n}`,
+          type: 'vanilla',
+          host: '127.0.0.1',
+          port,
+          dir,
+          libraryId: lib ? lib.id : '',
+          worldsDir,
+          exe: String(body.exe || '').trim() || info.exeName || '',
+          configFile: String(body.configFile || '').trim() || 'serverconfig.txt',
+        }
+      : {
+          id,
+          name: String(body.name || '').trim() || lib?.name || `TShock ${n}`,
+          type: 'tshock',
+          host: String(body.host || '').trim() || '127.0.0.1',
+          serverPort: port,
+          restPort: Number(body.restPort || 0) || port + 100,
+          token: String(body.token || '').trim() || (lib ? config.tshock.token || '' : ''),
+          dir,
+          libraryId: lib ? lib.id : '',
+          worldsDir,
+        };
+  config.servers.push(item);
+  saveConfig();
+  audit(req, 'servers.add', { id, type, dir, port, lib: lib ? lib.id : '' }, 'ok');
+  sendJson(res, 200, { ok: true, data: { id, type, port, item } });
+});
+
+route('POST', '/api/servers/remove', async (req, res) => {
+  const body = await readBody(req);
+  const id = String(body.id || '');
+  const list = config.servers || [];
+  if (list.length <= 1) return sendJson(res, 409, { ok: false, error: '至少要留一台，不能全删' });
+  const i = list.findIndex((x) => x.id === id);
+  if (i < 0) return sendJson(res, 404, { ok: false, error: '没有这台服务器' });
+  list.splice(i, 1);
+  if (config.activeServer === id) config.activeServer = list[0].id;
+  applyActiveServer(config);
+  saveConfig();
+  audit(req, 'servers.remove', { id }, 'ok');
+  sendJson(res, 200, { ok: true, data: { active: config.activeServer } });
+});
+
+/* ---- 服务器库（一套服务端文件 = 一条记录，实例只引用不复制） ---- */
+
+/** 有多少个实例正引用这条库记录（按目录比，老实例没写 libraryId 也能算上） */
+function libRefs(item) {
+  const abs = path.resolve(item.dir);
+  return (config.servers || []).filter((s) => s.libraryId === item.id || (s.dir && path.resolve(s.dir) === abs));
+}
+
+/** 正在跑的目录集合，用于「这个文件夹已被运行中实例占用」的判断 */
+async function busyDirs() {
+  const set = new Set();
+  for (const s of config.servers || []) {
+    if (!s.dir) continue;
+    const port = s.type === 'vanilla' ? Number(s.port || 7778) : Number(s.serverPort || 7777);
+    if (await probeServerPort('127.0.0.1', port)) set.add(path.resolve(s.dir));
+  }
+  return set;
+}
+
+route('GET', '/api/library', async (req, res) => {
+  const items = library.list();
+  const busy = await busyDirs();
+  const out = items.map((it) => {
+    const refs = libRefs(it);
+    return {
+      ...it,
+      refCount: refs.length,
+      refNames: refs.map((r) => r.name || r.id),
+      running: busy.has(path.resolve(it.dir)),
+      exists: fs.existsSync(it.dir),
+    };
+  });
+  sendJson(res, 200, { ok: true, data: { items: out, roots: defaultScanRoots() } });
+});
+
+function defaultScanRoots() {
+  const roots = [];
+  const push = (p) => {
+    if (p && !roots.includes(p) && fs.existsSync(p)) roots.push(p);
+  };
+  // 先把现有实例所在的盘/目录排前面，通常是用户真正会去扫的地方
+  for (const s of config.servers || []) {
+    if (!s.dir) continue;
+    const abs = path.resolve(s.dir);
+    if (IS_WIN) push(path.parse(abs).root);
+    else push('/' + abs.split(path.sep).filter(Boolean)[0]);
+  }
+  if (IS_WIN) for (const d of ['D:\\', 'E:\\', 'C:\\']) push(d);
+  else for (const d of ['/opt', '/srv', '/home']) push(d);
+  return roots.length ? roots : [IS_WIN ? 'C:\\' : '/'];
+}
+
+route('POST', '/api/library/scan', async (req, res) => {
+  const body = await readBody(req);
+  const root = String(body.root || '').trim() || defaultScanRoots()[0];
+  const depth = Math.min(4, Math.max(1, Number(body.depth || 2)));
+  if (!fs.existsSync(root)) return sendJson(res, 400, { ok: false, error: `根目录不存在：${root}` });
+  try {
+    const found = await library.scan(root, depth);
+    const known = new Set(library.list().map((x) => path.resolve(x.dir)));
+    sendJson(res, 200, {
+      ok: true,
+      data: {
+        root,
+        depth,
+        items: found.map((f) => ({ ...f, inLibrary: known.has(path.resolve(f.dir)) })),
+      },
+    });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/library/check', async (req, res) => {
+  const body = await readBody(req);
+  try {
+    const info = await library.inspect(String(body.dir || ''), {
+      kind: body.kind === 'vanilla' ? 'vanilla' : body.kind === 'tshock' ? 'tshock' : '',
+      busyDirs: await busyDirs(),
+    });
+    sendJson(res, 200, { ok: true, data: info });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/library/import', async (req, res) => {
+  const body = await readBody(req);
+  const dir = String(body.dir || '').trim();
+  if (!dir) return sendJson(res, 400, { ok: false, error: '要填文件夹路径' });
+  try {
+    const info = await library.inspect(dir, {
+      kind: body.kind === 'vanilla' ? 'vanilla' : body.kind === 'tshock' ? 'tshock' : '',
+      busyDirs: await busyDirs(),
+    });
+    if (!info.ok) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: '体检没过，先修好再来：' + info.checks.filter((c) => c.fatal && !c.ok).map((c) => c.msg).join('；'),
+        data: info,
+      });
+    }
+    const { item, existed } = await library.add({
+      dir: info.dir,
+      kind: info.kind || body.kind,
+      version: String(body.version || '').trim() || info.version,
+      detectedBy: body.detectedBy || 'import',
+      exe: info.exe,
+    });
+    audit(req, 'library.import', { id: item.id, dir: item.dir }, 'ok');
+    sendJson(res, 200, { ok: true, data: { item, existed, info } });
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: err.message });
+  }
+});
+
+route('POST', '/api/library/redetect', async (req, res) => {
+  const body = await readBody(req);
+  const it = await library.redetect(String(body.id || ''));
+  if (!it) return sendJson(res, 404, { ok: false, error: '没有这条库记录' });
+  sendJson(res, 200, { ok: true, data: it });
+});
+
+route('POST', '/api/library/remove', async (req, res) => {
+  const body = await readBody(req);
+  const id = String(body.id || '');
+  const it = library.get(id);
+  if (!it) return sendJson(res, 404, { ok: false, error: '没有这条库记录' });
+  const refs = libRefs(it);
+  if (refs.length) {
+    return sendJson(res, 409, {
+      ok: false,
+      error: `还有 ${refs.length} 个实例在用这个文件夹（${refs.map((r) => r.name || r.id).join('、')}），先把实例删掉再来`,
+      code: 'IN_USE',
+    });
+  }
+  library.remove(id, 0);
+  audit(req, 'library.remove', { id, dir: it.dir }, 'ok');
+  sendJson(res, 200, { ok: true, data: { id } });
+});
+
+route('POST', '/api/library/reveal', async (req, res) => {
+  const body = await readBody(req);
+  const it = library.get(String(body.id || ''));
+  const dir = it ? it.dir : String(body.dir || '');
+  if (!dir || !fs.existsSync(dir)) return sendJson(res, 404, { ok: false, error: '目录不存在' });
+  try {
+    if (IS_WIN) execFile('explorer.exe', [dir.replace(/\//g, '\\')]);
+    else if (fs.existsSync('/usr/bin/xdg-open')) execFile('xdg-open', [dir]);
+    else return sendJson(res, 200, { ok: true, data: { dir, note: '这台机器没有图形界面，路径已复制' } });
+    sendJson(res, 200, { ok: true, data: { dir } });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err.message });
+  }
+});
+
+/** 简单 https 下载（跟随跳转），返回临时文件路径 */
+function httpDownload(url, dest) {
+  const https = require('https');
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const go = (u, hops) => {
+      if (hops > 6) return reject(new Error('跳转太多次'));
+      const mod = u.startsWith('https:') ? https : http;
+      const req = mod.get(u, { timeout: 60000 }, (r) => {
+        if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {
+          r.resume();
+          return go(new URL(r.headers.location, u).toString(), hops + 1);
+        }
+        if (r.statusCode !== 200) {
+          r.resume();
+          return reject(new Error(`下载失败 HTTP ${r.statusCode}`));
+        }
+        const ws = fs.createWriteStream(dest);
+        r.pipe(ws);
+        ws.on('finish', () => resolve(dest));
+        ws.on('error', reject);
+      });
+      req.on('error', reject);
+      req.on('timeout', () => req.destroy(new Error('下载超时')));
+    };
+    go(url, 0);
+  });
+}
+
+route('POST', '/api/library/download', async (req, res) => {
+  const body = await readBody(req);
+  const kind = body.kind === 'vanilla' ? 'vanilla' : 'tshock';
+  const version = String(body.version || '').trim();
+  const root = String(body.root || '').trim() || (IS_WIN ? 'D:\\' : '/opt');
+  if (!version) return sendJson(res, 400, { ok: false, error: '要给版本号，例如 1.4.6.1' });
+
+  if (kind === 'vanilla') {
+    const sup = library.vanillaLinuxSupported(version);
+    if (process.platform !== 'win32' && !sup.ok) {
+      return sendJson(res, 400, { ok: false, error: sup.reason, code: 'NO_LINUX_BUILD' });
+    }
+    const digits = version.replace(/\./g, '');
+    const url = `https://terraria.org/api/download/pc-dedicated-server/terraria-server-${digits}.zip`;
+    const dest = path.join(root, `terraria-${version.replace(/\./g, '')}`);
+    if (fs.existsSync(dest)) return sendJson(res, 409, { ok: false, error: `目标目录已存在：${dest}` });
+    const tmp = path.join(DATA_DIR, `dl-terraria-${digits}.zip`);
+    try {
+      logLine(`[库] 下载原版 ${version} → ${url}`);
+      await httpDownload(url, tmp);
+      await library.extract(tmp, dest);
+      library.flattenToServerDir(dest);
+      for (const bin of ['TerrariaServer.bin.x86_64', 'TerrariaServer']) {
+        const p = path.join(dest, bin);
+        if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+      }
+      fs.rmSync(tmp, { force: true });
+      const chk = await library.inspect(dest, { kind: 'vanilla' });
+      if (!chk.ok) {
+        throw new Error('解压出来不对：' + chk.checks.filter((c) => c.fatal && !c.ok).map((c) => c.msg).join('；'));
+      }
+      const { item } = await library.add({ dir: dest, kind: 'vanilla', version, detectedBy: 'download' });
+      audit(req, 'library.download', { kind, version, dir: dest }, 'ok');
+      sendJson(res, 200, { ok: true, data: { item } });
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      // 半成品别留在磁盘上，下次还能重下
+      try {
+        if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
+      } catch {
+        /* 删不掉就留着，反正不会再登记 */
+      }
+      sendJson(res, 502, { ok: false, error: '下载/解压失败：' + err.message });
+    }
+    return;
+  }
+
+  // TShock：从 GitHub releases 找对应版本的 linux-x64 包
+  try {
+    const rels = await new Promise((resolve, reject) => {
+      httpsGetJson('https://api.github.com/repos/Pryaxis/TShock/releases?per_page=30', resolve, reject);
+    });
+    const want = version.replace(/^v/, '');
+    let hit = null;
+    let asset = null;
+    for (const rel of rels) {
+      for (const a of rel.assets || []) {
+        if (!/linux/i.test(a.name)) continue;
+        if (!/\.(tar\.gz|tgz|zip)$/i.test(a.name)) continue;
+        if (rel.tag_name.replace(/^v/, '').startsWith(want) || a.name.includes(want)) {
+          hit = rel;
+          asset = a;
+          break;
+        }
+      }
+      if (hit) break;
+    }
+    if (!hit) {
+      return sendJson(res, 404, {
+        ok: false,
+        error: `TShock 的 releases 里没找到 ${version} 的 Linux 包（可能只发了 Windows，或者版本号对不上）`,
+        code: 'NOT_FOUND',
+      });
+    }
+    const dest = path.join(root, `tshock-${want}`);
+    if (fs.existsSync(dest)) return sendJson(res, 409, { ok: false, error: `目标目录已存在：${dest}` });
+    const tmp = path.join(DATA_DIR, `dl-tshock-${want}${path.extname(asset.name)}`);
+    await httpDownload(asset.browser_download_url, tmp);
+    await library.extract(tmp, dest);
+    library.flattenToServerDir(dest);
+    for (const bin of ['TShock.Server', 'TShock.Server.exe']) {
+      const p = path.join(dest, bin);
+      if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+    }
+    fs.rmSync(tmp, { force: true });
+    const chk = await library.inspect(dest, { kind: 'tshock' });
+    if (!chk.ok) {
+      throw new Error('解压出来不对：' + chk.checks.filter((c) => c.fatal && !c.ok).map((c) => c.msg).join('；'));
+    }
+    const { item } = await library.add({ dir: dest, kind: 'tshock', version: want, detectedBy: 'download' });
+    audit(req, 'library.download', { kind, version: want, dir: dest }, 'ok');
+    sendJson(res, 200, { ok: true, data: { item, release: hit.tag_name, asset: asset.name } });
+  } catch (err) {
+    sendJson(res, 502, { ok: false, error: 'TShock 下载失败：' + err.message });
+  }
+});
+
+function httpsGetJson(url, resolve, reject) {
+  require('https')
+    .get(url, { headers: { 'User-Agent': 'tshock-server-console' }, timeout: 30000 }, (r) => {
+      if (r.statusCode !== 200) {
+        r.resume();
+        return reject(new Error(`GitHub API HTTP ${r.statusCode}`));
+      }
+      let buf = '';
+      r.setEncoding('utf8');
+      r.on('data', (d) => (buf += d));
+      r.on('end', () => {
+        try {
+          resolve(JSON.parse(buf));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    })
+    .on('error', reject);
+}
+
 
 /* ---- 面板会话 ---- */
 route('POST', '/api/logout', async (req, res) => {
@@ -756,10 +1335,12 @@ route('POST', '/api/server/proc/launch', async (req, res) => {
   }
   try {
     const name = String(body.name || '').trim();
+    const act = activeServerOf(config);
     const r = proc.launch(dir, {
       port: Number(config.tshock.serverPort || 7777),
       maxPlayers: Number(body.maxPlayers || 8),
       worldPath: config.paths.worlds || path.join(dir, 'Worlds'),
+      savedir: act && act.worldsDir ? act.worldsDir : '',
       createWorld: creating,
       size: Number(body.size || 2),
       diff: Number(body.diff || 1),

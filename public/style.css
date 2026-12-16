@@ -1764,3 +1764,63 @@ body.theme-light .dl-tray .dl-bar { background: rgba(15, 23, 42, .1); }
 .lan-panel-k { font-weight: 600; font-size: 13px; }
 .lan-panel-v { font-size: 14px; color: #f7d98b; }
 .lan-panel .mini { flex-basis: 100%; }
+
+/* ---- 总控制台：服务器选择条 ---- */
+.srv-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.srv-chip {
+  display: flex; align-items: center; gap: 8px; padding: 9px 13px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: rgba(255, 255, 255, .02); color: inherit; font: inherit;
+  cursor: pointer; text-align: left; transition: border-color .15s, background .15s;
+}
+.srv-chip:hover { border-color: var(--accent-dim); }
+.srv-chip.is-active { border-color: var(--accent); background: rgba(233, 161, 59, .12); }
+.srv-dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; flex: 0 0 auto; }
+.srv-dot.on { background: var(--ok, #3ddc84); box-shadow: 0 0 6px rgba(61, 220, 132, .6); }
+.srv-name { font-weight: 600; }
+.srv-meta { font-size: 12px; color: var(--muted); }
+
+/* ---- 可折叠卡片（黑白名单这类占位大的区块） ---- */
+.card.fold { padding: 0; overflow: hidden; }
+.card.fold > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center;
+  gap: 8px; padding: 14px 16px; font-size: 15px; user-select: none;
+}
+.card.fold > summary::-webkit-details-marker { display: none; }
+.card.fold > summary::after { content: "展开"; margin-left: auto; font-size: 12px; color: var(--muted); }
+.card.fold[open] > summary::after { content: "收起"; }
+.card.fold > summary:hover { background: rgba(255, 255, 255, .02); }
+.card.fold .fold-sum { font-size: 12px; color: var(--muted); margin-left: 4px; }
+.card.fold .fold-body { padding: 2px 16px 16px; }
+
+/* ---- 多实例：3 步新建向导 ---- */
+.wiz { margin-top: 14px; border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.wiz-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.wiz-step { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.wiz-step.is-on { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
+.wiz-kind { margin-left: auto; font-size: 12px; color: var(--muted); }
+.wiz-pane .btn-row { margin-top: 10px; }
+ul.chk { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 3px; font-size: 12px; }
+ul.chk li.ok { color: var(--ok, #3ddc84); }
+ul.chk li.err { color: var(--danger, #ff6b6b); }
+ul.chk li.warn { color: var(--warn, #f5c451); }
+
+/* ---- 服务器库 ---- */
+.lib-list { display: grid; gap: 10px; }
+.lib-row { border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+.lib-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lib-ver { font-size: 14px; }
+.lib-tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.lib-tag.t { border-color: var(--accent); color: var(--accent); }
+.lib-tag.v { border-color: #6ba8ff; color: #6ba8ff; }
+.lib-tag.run { border-color: var(--ok, #3ddc84); color: var(--ok, #3ddc84); }
+.lib-tag.free { opacity: .65; }
+.lib-tag.bad { border-color: var(--danger, #ff6b6b); color: var(--danger, #ff6b6b); }
+.lib-path { font-size: 12px; margin-top: 6px; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text, inherit); opacity: .85; }
+.lib-sub { margin-top: 4px; }
+.lib-block { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--line); }
+.lib-block:first-of-type { border-top: 0; padding-top: 0; margin-top: 6px; }
+.lib-out { margin-top: 10px; display: grid; gap: 6px; }
+.scan-row { display: flex; align-items: center; gap: 12px; justify-content: space-between; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+.scan-main { display: grid; gap: 2px; min-width: 0; }
+.scan-main .mini { word-break: break-all; }
