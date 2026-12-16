@@ -10,6 +10,23 @@
 
 ---
 
+## 下载（不想自己打包就看这里）
+
+所有现成包都在 [**Releases**](https://github.com/xwx2007/tshock-server-console/releases/latest) 里，点进去在页面**底部的 `Assets` 折叠区**展开就能下：
+
+| 你的系统 | 下载哪个 | 怎么用 |
+| --- | --- | --- |
+| Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（46 MB） | 双击安装，装完自动开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
+| Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（66 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
+| Linux / 云服务器 | [`ServerConsole-Linux-1.1.0.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.1.0.tar.gz)（0.2 MB） | 解压后 `./start-linux.sh`；云服务器上直接 `sudo bash deploy-linux.sh` 一把装好 |
+
+> 包内**不含**泰拉瑞亚 / TShock 服务端本体（那是官方的东西，体积也大）。Windows 安装版装完会让你选服务端目录；
+> Linux 上 `deploy-linux.sh` 会自动从 TShock 官方 release 下载并配好。
+
+想从源码跑（开发/改代码）：`git clone` 之后 `node server.js`，或者 Windows 双击 `start.bat`。打包脚本是 `build.ps1`（Windows）/ `build-linux.sh`（Linux）。
+
+---
+
 ## 1. 怎么启动
 
 ### Windows
@@ -43,8 +60,9 @@ sudo bash deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反代
 
 Linux 上的差别：
 
-- TShock 服务端用 `dotnet TShock.Server.dll` 起，不是 exe；
+- TShock 服务端用官方给的 `TShock.Server`（framework-dependent 可执行文件，要系统有 .NET 9 运行时）；只有 `TShock.Server.dll` 时面板会自动套 `dotnet` 跑；
 - 原版服默认找 `TerrariaServer.bin.x86_64`；
+- 进程用 `pgrep` / `kill` 管，不是 `tasklist` / `taskkill`；
 - 「弹终端窗口」这条在 Linux 上不出（桌面差异太大），直接用面板里的控制台；
 - 「放行防火墙」按钮改成提示，Linux 自己用 `sudo ufw allow 8791/tcp`，云服务器还要开安全组；
 - 选文件夹按钮走 `zenity` / `kdialog`，都没有就手粘路径。
