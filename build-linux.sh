@@ -19,13 +19,14 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/$SRC"
 # 注意：bin/winpty 是 Windows 专用的伪终端组件，Linux 包不带
-for item in server.js package.json README.md LICENSE config.example.json start-linux.sh build-linux.sh lib public docs; do
+for item in server.js package.json README.md README-LINUX.md LICENSE config.example.json config.linux.example.json \
+            start-linux.sh build-linux.sh deploy-linux.sh Caddyfile.example lib public docs; do
   [ -e "$item" ] && cp -r "$item" "$STAGE/$SRC/"
 done
 # 本地数据、配置、旧打包产物一律不进包
 rm -rf "$STAGE/$SRC"/data "$STAGE/$SRC"/config.json "$STAGE/$SRC"/dist
 
-chmod +x "$STAGE/$SRC/start-linux.sh" "$STAGE/$SRC/build-linux.sh"
+chmod +x "$STAGE/$SRC"/*.sh
 
 ( cd "$STAGE" && tar -czf "$OLDPWD/$OUT" "$SRC" )
 SIZE="$(du -h "$OUT" | cut -f1)"

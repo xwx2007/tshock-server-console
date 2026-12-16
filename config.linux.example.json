@@ -1,0 +1,48 @@
+{
+  "panelPort": 8791,
+  "panelHost": "127.0.0.1",
+  "panelPassword": "改成你自己的强密码",
+  "pollMs": 5000,
+  "tshock": {
+    "mode": "auto",
+    "host": "127.0.0.1",
+    "restPort": 7878,
+    "serverPort": 7777,
+    "token": "",
+    "dir": "/opt/tshock",
+    "user": "",
+    "secret": ""
+  },
+  "paths": {
+    "worlds": "/opt/tshock/Worlds",
+    "players": "",
+    "plugins": "/opt/tshock/ServerPlugins",
+    "backups": ""
+  },
+  "autoBackup": {
+    "enabled": true,
+    "everyHours": 6,
+    "keep": 12
+  },
+  "ai": {
+    "enabled": false,
+    "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "apiKey": "",
+    "model": "",
+    "timeoutMs": 60000,
+    "temperature": 0.3,
+    "permission": "confirm",
+    "maxSteps": 8,
+    "autoBest": true,
+    "autoBestEveryMin": 180,
+    "autoBestAt": 0,
+    "toolScope": "server"
+  },
+  "vanilla": {
+    "enabled": false,
+    "dir": "/opt/terraria-vanilla",
+    "exe": "TerrariaServer.bin.x86_64",
+    "configFile": "serverconfig.txt",
+    "port": 7778
+  }
+}

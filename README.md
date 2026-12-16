@@ -32,6 +32,15 @@ cd ServerConsole-Linux-*
 第一次运行会自动从 `config.example.json` 生成一份 `config.json`。只需要 Node 18+，
 开 TShock 服才需要系统的 `dotnet`（`sudo apt install -y dotnet-runtime-9.0`）。
 
+想在云服务器上一把装好（Node + .NET + TShock + systemd + 可选 Caddy HTTPS），直接跑：
+
+```bash
+sudo bash deploy-linux.sh                    # 只装面板 + TShock
+sudo bash deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反代
+```
+
+细节见 [`README-LINUX.md`](README-LINUX.md)。
+
 Linux 上的差别：
 
 - TShock 服务端用 `dotnet TShock.Server.dll` 起，不是 exe；
