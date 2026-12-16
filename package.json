@@ -1,6 +1,6 @@
 {
   "name": "tshock-server-console",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Terraria server console: TShock + vanilla dual-server management, web panel, and a built-in AI assistant running its own DeepSeek Harness (dsh) runtime, extensible with dsh plugins.",
   "main": "server.js",
