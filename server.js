@@ -130,7 +130,10 @@ function loadConfig() {
   }
   const fresh = !cfg;
   cfg = cfg || {};
-  cfg.panelPort = Number(cfg.panelPort || CLI.port || 8787);
+  // 命令行 --port 优先级最高：演示脚本靠它跟正式面板（8791）错开端口，
+  // 以前这里写成「config 优先」，于是 --port 8793 被 config.json 的 8791 盖掉，
+  // 演示模式实际起在 8792，脚本打开的 8793 是空的。
+  cfg.panelPort = Number(CLI.port || cfg.panelPort || 8787);
   // 默认放开到局域网：这个面板是给「自己手机、自己另一台电脑、远程桌面」开的，
   // 只绑 127.0.0.1 的话人在外面就完全进不来。密码默认是随机的强密码，
   // 真要收紧成只本机，设置页「面板安全」里一键切回 127.0.0.1。
