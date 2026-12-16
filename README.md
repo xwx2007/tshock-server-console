@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（46 MB） | 双击安装，装完自动开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
 | Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（66 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
-| Linux / 云服务器 | [`ServerConsole-Linux-1.1.0.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.1.0.tar.gz)（0.2 MB） | 解压后 `./start-linux.sh`；云服务器上直接 `sudo bash deploy-linux.sh` 一把装好 |
+| Linux / 云服务器 | [`ServerConsole-Linux-1.2.2.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.2.2.tar.gz)（0.25 MB） | 解压后 `./start-linux.sh`；云服务器上直接 `sudo bash deploy-linux.sh` 一把装好 |
 
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体（那是官方的东西，体积也大）。Windows 安装版装完会让你选服务端目录；
 > Linux 上 `deploy-linux.sh` 会自动从 TShock 官方 release 下载并配好。
