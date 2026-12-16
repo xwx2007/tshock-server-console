@@ -244,6 +244,12 @@
   }
 
   function run() {
+    // 侧栏收成图标条时先展开，不然第 1 步是「指着一条 68px 的窄边讲全部功能」
+    const appEl = document.querySelector('#app');
+    const cbtn = document.querySelector('#navCollapse');
+    if (appEl && appEl.classList.contains('nav-collapsed') && cbtn && getComputedStyle(cbtn).display !== 'none') {
+      cbtn.click();
+    }
     build();
     steps = STEPS.filter((s) => document.querySelector(s.sel));
     // 绝不让用户「看着屏幕外框」：侧栏收起时，第一步改讲左上角的 ☰

@@ -167,6 +167,7 @@ body.theme-light .nav-collapse:hover { background: rgba(0, 0, 0, .05); }
 .app.nav-collapsed .brand { justify-content: center; padding: 4px 0 8px; }
 .app.nav-collapsed .brand-text { display: none; }
 .app.nav-collapsed .nav-collapse { top: 64px; right: 50%; transform: translateX(50%); }
+.app.nav-collapsed .nav { margin-top: 30px; }
 .app.nav-collapsed .nav-collapse .ic-open { display: none; }
 .app.nav-collapsed .nav-collapse .ic-collapsed { display: block; }
 .app.nav-collapsed .nav-group,
