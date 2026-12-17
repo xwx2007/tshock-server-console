@@ -2205,12 +2205,21 @@ function setVanillaPort(port) {
 
 route('GET', '/api/vanilla/status', async (req, res) => {
   const port = Number(config.vanilla.port || 7778);
-  const st = vanilla.status({ port });
+  let st = vanilla.status({ port });
   let portOpen = false;
   try {
     portOpen = await netlan.portOpen(port, '127.0.0.1');
   } catch {
     portOpen = false;
+  }
+  // 端口在听但面板不认识这个进程 → 是重启前/手动拉起的，认领它，别让界面显示「未运行」
+  if (!st.running && portOpen && process.platform !== 'win32') {
+    const got = await vanilla.adoptIfRunning(config.vanilla.exe).catch(() => false);
+    if (got) st = vanilla.status({ port });
+  }
+  // 接管来的进程读不到日志，人数只能数 TCP 连接
+  if (st.adopted) {
+    st.connCount = await vanilla.countConns(port).catch(() => 0);
   }
   const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791) });
   sendJson(res, 200, {

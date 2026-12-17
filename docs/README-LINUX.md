@@ -9,6 +9,7 @@ Windows 和 Linux 用的是同一份代码，差异只在进程控制层：面�
 - 启动 TShock 时补 UTF-8 locale（`LANG=C` 会让 .NET 控制台吐英文或乱码），菜单自动应答中英文都认
 - 自动识别 .NET 运行时（`/usr/share/dotnet`、`~/.dotnet`、`dotnet --list-runtimes`）
 - Linux 没有能弹的命令行窗口，用面板的「启动服务器」按钮，输出实时打到控制台
+- 原版服在 Linux 上走「FIFO 管 stdin + 日志文件 + 独立会话」，面板重启/升级不会带走服务端；状态写到 `data/vanilla-state.json`，面板回来后按 PID 自动认领继续显示运行中。
 - 选文件夹走 `zenity` / `kdialog`，都没有就返回「手粘路径」
 - 防火墙按钮在 Linux 上只给提示（`sudo ufw allow 8791/tcp`），云服务器还要开安全组
 
