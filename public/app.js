@@ -472,6 +472,41 @@ function updatePlazaLive(st) {
   }
 }
 
+/* 「命令发给谁」提示条：所有会往服务器发指令的地方都挂一条，避免多实例时点错服 */
+function activeServerInfo() {
+  const list = (S.info && S.info.servers) || [];
+  const act = list.find((s) => s.id === ((S.info && S.info.activeServer) || '')) || list[0] || null;
+  const t = (S.info && S.info.tshock) || {};
+  if (act) {
+    return {
+      id: act.id || '',
+      name: act.name || act.id || 'TShock',
+      type: act.type === 'vanilla' ? 'vanilla' : 'tshock',
+      port: act.port || (act.type === 'vanilla' ? 7778 : t.serverPort || 7777),
+      running: !!act.running
+    };
+  }
+  return { id: '', name: 'TShock', type: 'tshock', port: t.serverPort || 7777, running: false };
+}
+
+function cmdTargetBar(label) {
+  const a = activeServerInfo();
+  const kind = a.type === 'vanilla' ? '原版' : 'TShock';
+  return `<div class="cmd-target">
+    <span class="ct-k">${esc(label || '命令发往')}</span>
+    <span class="ct-srv"><span class="ct-dot${a.running ? ' on' : ''}"></span><b>${esc(a.name)}</b><span class="ct-kind">${kind}</span><span class="ct-port mono">端口 ${esc(String(a.port))}</span></span>
+    <button class="btn small ghost ct-switch" type="button" data-goto-console title="去总控制台点另一台服务器">换服务器</button>
+  </div>`;
+}
+
+document.addEventListener('click', (e) => {
+  const sw = e.target.closest && e.target.closest('[data-goto-console]');
+  if (sw) {
+    e.preventDefault();
+    location.hash = '#/console';
+  }
+});
+
 async function render(silent) {
   renderNav();
   // 每次渲染换一个新的 view 节点，顺手把上一页绑定的事件监听全部丢掉，
@@ -829,6 +864,7 @@ async function renderPlaza(view) {
 
     <div class="card">
       <h3><span class="dot"></span>常用操作 <span class="sub">点一下直接执行</span></h3>
+      ${cmdTargetBar('下面这些命令发给')}
       <div class="quick">
         <button class="qa" data-act="save"><span class="ico">${icon('floppy')}</span><b>保存世界</b><span>写盘</span></button>
         <button class="qa" data-act="butcher"><span class="ico">${icon('broom')}</span><b>清理 NPC</b><span>全图清怪</span></button>
@@ -1358,9 +1394,10 @@ async function doSaveWorld() {
 }
 
 async function doButcher() {
+  const _t = activeServerInfo();
   const ok = await confirmDialog({
     title: '清理全图 NPC',
-    body: '会把地图上所有 NPC（含已入住的友好 NPC）清掉，他们会在合适的地方重新刷新。确认执行？',
+    body: `会把地图上所有 NPC（含已入住的友好 NPC）清掉，他们会在合适的地方重新刷新。确认执行？<br><span class="mini muted">执行对象：${esc(_t.name)} · 端口 ${esc(String(_t.port))}</span>`,
     okText: '清理'
   });
   if (!ok) return;
@@ -1369,19 +1406,21 @@ async function doButcher() {
 }
 
 async function doBroadcast() {
-  const msg = await promptDialog({ title: '全服广播', label: '要发给所有在线玩家的话', placeholder: '例：今晚 8 点打世纪之花，想来的回 1', multiline: true, okText: '发送' });
+  const _t = activeServerInfo();
+  const msg = await promptDialog({ title: `全服广播 → ${_t.name}`, label: `要发给所有在线玩家的话（发往：${_t.name} · 端口 ${_t.port}）`, placeholder: '例：今晚 8 点打世纪之花，想来的回 1', multiline: true, okText: '发送' });
   if (!msg) return;
   const r = await api('/api/broadcast', { body: { msg } });
   r.ok ? toast('已广播', msg) : toast('失败', r.error, 'err');
 }
 
 async function doCmd(cmd, label) {
+  const _t = activeServerInfo();
   const r = await api('/api/cmd', { body: { cmd } });
   if (r.ok) {
     const out = (r.data && (r.data.response || r.data.raw)) || '已执行';
-    toast(label || cmd, String(out).slice(0, 160));
+    toast(`${label || cmd} · ${_t.name}`, String(out).slice(0, 160));
   } else {
-    toast('执行失败', r.error, 'err');
+    toast(`执行失败 · ${_t.name}`, r.error, 'err');
   }
 }
 
@@ -2285,6 +2324,7 @@ async function renderWorld(view) {
   const worldFiles = files.ok ? files.files : [];
 
   view.innerHTML = `
+  ${cmdTargetBar('下面这些命令发给')}
   <div class="grid g4" style="margin-bottom:16px">
     <div class="card"><div class="stat"><span class="k">世界名</span><span class="v" style="font-size:16px">${esc(world.name || '-')}</span></div></div>
     <div class="card"><div class="stat"><span class="k">尺寸</span><span class="v" style="font-size:16px">${esc(fmtWorldSize(world.size))}</span></div></div>
@@ -2468,6 +2508,7 @@ async function renderPlayers(view) {
   <div class="grid g2">
     <div class="card">
       <h3><span class="dot"></span>快捷操作</h3>
+      ${cmdTargetBar('这些操作发给')}
       <div class="btn-row">
         <button class="btn" data-all="muteall">全服禁言</button>
         <button class="btn" data-all="playing">列出在线</button>
@@ -4019,6 +4060,7 @@ async function renderTshockConsole(view) {
 
   <div class="card">
     <h3><span class="dot"></span>服务器输出 <span class="sub">stdout / stderr 实时</span></h3>
+    ${cmdTargetBar('这个输入框发给')}
     <div class="console-out" id="srvOut"><div class="info">服务器还没被面板启动。回到上面选好世界点「启动选中世界」，日志会一行行滚到这里；已经开着的旧进程，点「刷新状态」也能接上。</div></div>
     <div class="search-row" style="margin-top:10px">
       <input id="srvInput" class="mono" placeholder="直接给服务器敲一行，例如 save / exit / say 维护一下" autocomplete="off" />
@@ -4032,6 +4074,7 @@ async function renderTshockConsole(view) {
 
   <div class="card">
     <h3><span class="dot"></span>服务器控制台 <span class="sub">/v3/server/rawcmd</span></h3>
+    ${cmdTargetBar('下面这些命令发给')}
     <div class="console-out" id="out">${S.consoleLog.map((l) => `<div class="${l.cls}">${esc(l.text)}</div>`).join('') || '<div class="info">在这里执行服务器命令，等同在 TShock 控制台里敲。输入 /help 看全部命令。</div>'}</div>
     <div class="search-row" style="margin-top:12px">
       <input id="cmdInput" class="mono" placeholder="/playing　或　/save" autocomplete="off" />
@@ -4603,6 +4646,7 @@ async function renderVanilla(view, opts = {}) {
 
   <div class="card">
     <h3><span class="dot"></span>服务器输出 <span class="sub">stdout / stderr 实时</span></h3>
+    ${cmdTargetBar('这个输入框发给')}
     <div class="console-out" id="vOut"><div class="info">读日志中…</div></div>
     <div class="search-row" style="margin-top:10px">
       <input id="vInput" class="mono" placeholder="原版命令，不带斜杠：save / say 你好 / time noon" autocomplete="off" />
@@ -4987,6 +5031,7 @@ async function renderCommands(view) {
 
   view.innerHTML = `
   <div class="card">
+    ${cmdTargetBar('点“执行”会把命令发给')}
     <div class="search-row">
       <input id="cmdSearch" placeholder="搜命令或说明，例如 give / 时间 / 封禁" value="${esc(S.cmdQuery)}" />
     </div>

@@ -13,6 +13,13 @@
   --text: #e8e6e1;
   --muted: #9aa3ae;
 
+  /* 兼容别名：早期样式里用过这几个名字，统一指到上面的主变量，
+     这样日间主题改主变量时它们跟着变，不会留下「深底深字」的死角。 */
+  --bg-1: var(--panel-2);
+  --bg2: var(--bg-2);
+  --text-2: var(--muted);
+  --mono: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+
   /* 强调色 = 火把橙。它只做强调，不代表“成功/运行中”；
      状态语义走下面四个具名变量，别再拿 --accent 当绿灯用。 */
   --accent: #e9a13b;
@@ -690,6 +697,12 @@ body.theme-light {
   --shadow: none;
   --sh-card: none;
   --sh-pop: 0 12px 32px -8px rgba(0, 0, 0, .18);
+
+  /* 别名必须在这里再声明一遍：变量是在「声明它的元素」上求值的，
+     只在 :root 写 var(--panel-2) 会按夜间值算死，浅色下又变回深底深字。 */
+  --bg-1: #f4f7fa;
+  --bg2: #e4eaf1;
+  --text-2: #465a6b;
 
   background: var(--bg);
   color: var(--text);
@@ -1949,3 +1962,53 @@ body.theme-light .tour-skip:hover { color: #1a2028; }
 .tour-tip-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .tour-spacer { flex: 1; }
 body.theme-light .tour-tip { background: #fff; color: #1a2028; box-shadow: 0 18px 48px rgba(0, 0, 0, .18); }
+
+/* ---------- 语言切换 ---------- */
+.lang-wrap { position: relative; display: inline-block; }
+.lang-globe { margin-right: 4px; opacity: .85; }
+.lang-caret { margin-left: 4px; font-size: 10px; opacity: .55; }
+.lang-menu {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 900;
+  min-width: 158px; max-height: 320px; overflow: auto;
+  padding: 6px; border-radius: 10px;
+  background: var(--bg-2); border: 1px solid var(--line);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .38);
+  display: flex; flex-direction: column; gap: 1px;
+}
+.lang-menu[hidden] { display: none !important; }
+.lang-item {
+  text-align: left; padding: 7px 10px; border-radius: 7px;
+  background: transparent; border: 0; color: var(--text);
+  font: inherit; font-size: 13px; line-height: 1.4; cursor: pointer; white-space: nowrap;
+}
+.lang-item:hover { background: rgba(127, 127, 127, .14); }
+.lang-item.active { background: rgba(240, 180, 60, .16); color: #f0b43c; font-weight: 600; }
+@media (max-width: 720px) {
+  .lang-globe { margin-right: 0; }
+  #langLabel, .lang-caret { display: none; }
+}
+/* 多语言下按钮/标题不换行（英文、俄文比中文长） */
+.brand-text { min-width: 0; }
+.brand-text b, .brand-text small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.topbar-right .pill { white-space: nowrap; }
+.topbar-right .btn { white-space: nowrap; }
+.view .card h3, .view .card h4 { overflow-wrap: anywhere; }
+/* 非中文界面：品牌名与副标题用更紧凑的字号，避免省略号或折行 */
+html:not([lang="zh-CN"]):not([lang="zh-TW"]) .brand-text b { font-size: 14px; letter-spacing: 0; }
+html:not([lang="zh-CN"]):not([lang="zh-TW"]) .brand-text small { font-size: 10px; }
+#pageSub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px; }
+/* 「命令发给谁」提示条（多实例防点错服） */
+.cmd-target {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+  margin: 2px 0 12px; padding: 7px 10px;
+  background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: var(--r-ctl); font-size: 13px; color: var(--text);
+}
+.cmd-target .ct-k { color: var(--muted); }
+.cmd-target .ct-srv { display: inline-flex; align-items: center; gap: 6px; }
+.cmd-target .ct-srv b { font-weight: 700; }
+.cmd-target .ct-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-2); display: inline-block; }
+.cmd-target .ct-dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.cmd-target .ct-kind { font-size: 12px; padding: 1px 6px; border: 1px solid var(--line-2); border-radius: 999px; color: var(--muted); }
+.cmd-target .ct-port { color: var(--accent); }
+.cmd-target .ct-switch { margin-left: auto; }
