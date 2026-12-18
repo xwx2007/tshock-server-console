@@ -12,8 +12,8 @@ const S = {
   invPlayer: null,
   groupSelected: null,
   consoleLog: [],
-  // 参观模式（整站只读）：服务端 config.visitMode 的镜像，只用来决定按钮长相
-  visit: false,
+  // 参观模式（没登录、只看不改）：点了登录页的「先参观看看」就是 true，只用来决定横幅/按钮长相
+  guest: false,
   // dsh 引擎已移除，面板只有一个形态（保留字段是给老设置兼容）
   edition: 'full'
 };
@@ -287,10 +287,10 @@ async function api(path, opts = {}) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
-  // 参观模式：写请求在这儿就掐掉，不发出去（服务端还有一道 403 兜着）
-  if (S.visit && init.method !== 'GET' && !['/api/login', '/api/logout', '/api/visit'].includes(path)) {
-    toast('参观模式', '现在只能看，不能改。要动手先点右上角「退出参观」。', 'warn');
-    return { ok: false, error: '参观模式：只能看，不能改', visitMode: true };
+  // 参观模式（没登录）：写请求在这儿就掐掉，不发出去（服务端还有一道 401 兜着）
+  if (S.guest && init.method !== 'GET' && path !== '/api/login') {
+    toast('参观模式', '现在只能看，不能改。点右上角「登录」输入面板密码后就能操作。', 'warn');
+    return { ok: false, error: '参观模式：只能看，不能改', guest: true, needLogin: true };
   }
   // GET 瞬时 502/503/504（面板重启时反代回 HTML）自动重试，写操作不重试
   const attempts = init.method === 'GET' ? 3 : 1;
@@ -305,6 +305,11 @@ async function api(path, opts = {}) {
       continue;
     }
     if (res.status === 401) {
+      const data = await res.json().catch(() => null);
+      // 参观中没登录：401 是正常的（这个接口要登录），安静返回，别弹「登录已过期」
+      if (S.guest) return data || { ok: false, needLogin: true, error: '这个功能要登录后才能用' };
+      // 登录接口自己返回的 401 是「密码不对」，把原话带给登录框
+      if (path === '/api/login') return { ok: false, error: (data && data.error) || '面板密码不正确' };
       showLogin();
       return { ok: false, error: '登录已过期，请重新输入面板密码', needLogin: true };
     }
@@ -318,86 +323,70 @@ async function api(path, opts = {}) {
 
 /* ------------------------------ 骨架 ------------------------------ */
 
+const LOGIN_HINT_1 = '第一次用？启动面板的窗口里会打印访问密码，复制过来即可。没有密码也可以先点「先参观看看」，各个页面都能看，只是不能改。';
+const LOGIN_HINT_2 = '输入面板密码登录（启动面板的窗口里会打印）。只是看看的话，点下面「继续参观」关掉这个框。';
+
 function showLogin() {
   $('#login').classList.remove('hide');
   $('#app').classList.add('hide');
+  const gb = $('#loginGuestBtn');
+  if (gb) gb.textContent = '先参观看看（不用密码）';
+  const h = $('#loginHint');
+  if (h) h.textContent = LOGIN_HINT_1;
   setTimeout(() => $('#loginPassword').focus(), 50);
 }
 
-/* ------------------------------ 参观模式（整站只读） ------------------------------
- * 真正的保险在服务端：开着参观模式时，除登录/退出/切换参观外的写接口一律 403。
+/* ------------------------------ 参观模式（没登录，先看看界面） ------------------------------
+ * 真正的保险在服务端：没登录时只放行只读接口，写接口一律 401 needLogin。
  * 前端这两下只是让界面看起来对、别让人白点半天：
  *   1) api() 里先拦一道，写请求根本发不出去，立刻给提示；
  *   2) 页面里「会改东西」的按钮（危险/主操作按钮、输入框）点了直接提示。
  * 导航、翻页、查看详情这类纯看的按钮照常能点，不然就"看不了各个界面"了。
  */
-function applyVisitMode(on) {
-  S.visit = !!on;
-  document.body.classList.toggle('visit-mode', S.visit);
+function applyGuest(on) {
+  S.guest = !!on;
+  document.body.classList.toggle('visit-mode', S.guest);
   const bar = $('#visitBar');
-  if (bar) bar.hidden = !S.visit;
-  const btn = $('#visitBtn');
-  if (btn) {
-    btn.classList.toggle('on', S.visit);
-    btn.title = S.visit
-      ? '正在参观：整站只能看，不能改。点一下退出（要输面板密码）'
-      : '参观模式：打开后整站只能看、不能改（演示给别人看时用，退出要输密码）';
-  }
-  const lbl = $('#visitBtnLabel');
-  if (lbl) lbl.textContent = S.visit ? '参观中' : '参观';
-  const box = $('#visitOn');
-  if (box) box.checked = S.visit;
+  if (bar) bar.hidden = !S.guest;
+  const loginBtn = $('#guestLoginBtn');
+  if (loginBtn) loginBtn.hidden = !S.guest;
+  // 参观中没登录，「退出面板」没意义（退的本来就是没登录的状态），藏起来换成右上角「登录」
+  const logout = $('#logoutBtn');
+  if (logout) logout.hidden = S.guest;
 }
 
-async function enterVisitMode() {
-  const r = await api('/api/visit', { body: { enabled: true } });
-  if (!r || !r.ok) return toast('没切过去', (r && r.error) || '', 'err');
-  applyVisitMode(true);
-  toast('已进入参观模式', '整站只能看：改东西的按钮点了会提示，服务器一点没动。退出要输面板密码。');
+/* 参观中点了「登录」（顶栏 / 横幅 / 被拦的按钮）：把登录框盖上来，后面的页面先留着 */
+function openLoginOverlay() {
+  const gb = $('#loginGuestBtn');
+  if (gb) gb.textContent = '继续参观（先不登录）';
+  const h = $('#loginHint');
+  if (h) h.textContent = LOGIN_HINT_2;
+  $('#login').classList.remove('hide');
+  setTimeout(() => $('#loginPassword').focus(), 50);
 }
 
-async function exitVisitMode() {
-  if (!S.visit) return;
-  let pass = '';
-  if (!S.info || S.info.passwordEnabled !== false) {
-    pass = await promptDialog({
-      title: '退出参观模式',
-      label: '输入面板密码',
-      placeholder: '就是打开面板时输的那串密码',
-      okText: '退出参观',
-      password: true
-    });
-    if (pass === null) return; // 取消
-  }
-  const r = await api('/api/visit', { body: { enabled: false, password: pass } });
-  if (!r || !r.ok) {
-    toast('退不出去', (r && r.error) || '', 'err');
-    return;
-  }
-  applyVisitMode(false);
-  toast('已退出参观模式', '按钮恢复原样，可以改了');
-}
-
-function toggleVisitMode() {
-  return S.visit ? exitVisitMode() : enterVisitMode();
+function closeLoginOverlay() {
+  $('#login').classList.add('hide');
+  const gb = $('#loginGuestBtn');
+  if (gb) gb.textContent = '先参观看看（不用密码）';
+  const h = $('#loginHint');
+  if (h) h.textContent = LOGIN_HINT_1;
 }
 
 /* 参观模式下，页面里会改东西的控件先挡一下（纯看的按钮不挡） */
 document.addEventListener('click', (e) => {
-  if (!S.visit) return;
+  if (!S.guest) return;
   const t = e.target;
   if (!t || !t.closest) return;
   if (t.closest('#visitBar, #login, .topbar, .sidebar, #toasts')) return;
   if (t.closest('[data-visit-allow]')) return;
-  const hit = t.closest('.btn.danger, .btn.primary, input, select, textarea');
+  const hit = t.closest('.btn.danger, .btn.primary, input, select, textarea, a[href^="/api/"], [data-visit-deny]');
   if (!hit || !hit.closest('#view, #modal')) return;
   // 确认框的「取消」永远能用，别把人卡死在弹窗里
   if (hit.id === 'modalCancel') return;
-  // 只放行「输入密码」那一种确认框（退出参观用），别的确认框一律挡住
-  if (hit.id === 'modalOk' && $('#promptInput') && $('#promptInput').type === 'password') return;
   e.preventDefault();
   e.stopPropagation();
-  toast('参观模式', '现在只能看，不能改。要动手先点右上角「退出参观」（要输密码）。', 'warn');
+  toast('参观模式', '现在只能看，不能改。点右上角「登录」输入面板密码后就能操作。', 'warn');
 }, true);
 
 
@@ -405,8 +394,14 @@ async function boot() {
   const info = await api('/api/info');
   S.info = info;
   if (info.needsLogin) return showLogin();
+  await enterApp(false);
+}
+
+/* 进主界面。guest=true 表示没登录、只是参观：各页能看，改东西的按钮会被拦下并提示登录。 */
+async function enterApp(guest) {
   $('#login').classList.add('hide');
   $('#app').classList.remove('hide');
+  applyGuest(!!guest);
   // 先问清是轻量版还是完整版，轻量版没有 AI 引擎，就别把 AI 入口摆出来让人点了报错
   try {
     const ed = await api('/api/edition');
@@ -416,8 +411,6 @@ async function boot() {
   }
   // 轻量版把这些卡片直接收起来（CSS 里按 body.edition-lite 隐藏）
   document.body.classList.toggle('edition-lite', S.edition === 'lite');
-  // 参观模式跟着 /api/info 一起来：刷新、换设备都还在
-  applyVisitMode(!!info.visitMode);
   hydrateIcons();
   renderNav();
   // 侧栏底部那颗状态徽标：点一下直接去控制台，省得新手找不到启动按钮
@@ -436,11 +429,11 @@ async function boot() {
       if (window.PlazaTour) window.PlazaTour.start();
     });
   }
-  // 右上角「参观」：一键整站只读；退出要输面板密码
-  const visitBtn = $('#visitBtn');
-  if (visitBtn) visitBtn.addEventListener('click', () => toggleVisitMode());
-  const visitExit = $('#visitExit');
-  if (visitExit) visitExit.addEventListener('click', () => exitVisitMode());
+  // 右上角「登录」/ 横幅「登录」：参观中随时可以输入密码登录
+  const guestLogin = $('#guestLoginBtn');
+  if (guestLogin) guestLogin.addEventListener('click', () => openLoginOverlay());
+  const visitLogin = $('#visitLogin');
+  if (visitLogin) visitLogin.addEventListener('click', () => openLoginOverlay());
   await loadState();
   if (!location.hash) {
     let last = '';
@@ -459,6 +452,9 @@ async function boot() {
   maybeWizard();
   warnIfLanOpen();
   if (window.PlazaTour) window.PlazaTour.maybeStart();
+  if (guest) {
+    setTimeout(() => toast('参观模式', '现在没登录，各个页面都能先看看，但不能改。想动手点右上角「登录」。'), 700);
+  }
 }
 
 /**
@@ -5826,8 +5822,7 @@ async function renderSettings(view) {
         <button class="btn" id="savePass">修改密码</button>
       </div>
       <div class="note danger">面板默认对整个局域网开着（0.0.0.0），手机和另一台电脑能直接管这台服，所以密码要够强。只在自己这台机器用，就把下面「监听范围」改回「只有本机」。</div>
-      <label class="ab-on" style="margin:14px 0 0"><input type="checkbox" id="visitOn" data-visit-allow ${S.visit ? 'checked' : ''} /> 参观模式（整站只读）</label>
-      <div class="note">打开后所有页面都能点开看，但改不了任何东西：启动/停止、改配置、删存档、发命令一律被拒。把面板递给别人演示的时候用。退出要再输一次面板密码。</div>
+      <div class="note">没输密码的人也可以点登录页的「先参观看看」进来：各个页面都能看，但启动/停止、改配置、删存档、发命令一律被拒，登录后才恢复。</div>
       <label class="field" style="margin-top:12px"><span>监听范围 <span class="mini muted">（改完要重启面板；游戏服务器不受影响）</span></span>
         <select id="panelBind">
           <option value="lan" ${info.lanOpen ? 'selected' : ''}>整个局域网（手机 / 另一台电脑能远程开面板）</option>
@@ -6184,13 +6179,6 @@ async function renderSettings(view) {
   });
 
   view.addEventListener('change', async (e) => {
-    if (e.target.id === 'visitOn') {
-      const on = e.target.checked;
-      if (on) await enterVisitMode();
-      else await exitVisitMode();
-      e.target.checked = S.visit; // 取消密码 / 失败时把勾选状态改回去
-      return;
-    }
     if (e.target.id === 'pwdOn') {
       const on = e.target.checked;
       if (!on) {
@@ -6407,6 +6395,8 @@ function warnIfLanOpen() {
 const WIZ = { step: 1, type: 'tshock', tsDir: '', vDir: '', dirs: [], scanning: false, err: '' };
 
 async function maybeWizard() {
+  // 参观模式（没登录）不弹首启向导：向导最后要保存配置，没登录也保存不了，徒增困惑
+  if (S.guest) return;
   let st;
   try {
     st = await api('/api/onboard/status');
@@ -6592,7 +6582,7 @@ async function renderDiagnose(view) {
     <div class="note">每项只说三件事：什么状态、为什么、怎么修。发给别人之前用「导出诊断包」，里面的密钥会自动打码。</div>
     <div class="row-actions" style="margin-top:10px">
       <button class="btn primary" id="diagRun">重新检查</button>
-      <button class="btn" id="diagExport">导出诊断包</button>
+      <button class="btn" id="diagExport" data-visit-deny>导出诊断包</button>
     </div>
   </div>
   <div id="diagList" class="card"><div class="mini muted"><span class="spinner"></span> 正在检查…</div></div>`;
@@ -6606,6 +6596,11 @@ async function renderDiagnose(view) {
       r = await api('/api/diag');
     } catch (e) {
       box.innerHTML = `<div class="note danger">检查失败：${esc(e.message)}</div>`;
+      return;
+    }
+    // 参观模式（没登录）：诊断信息里有环境细节，服务端不给看，这里把原因说清楚
+    if (!r || !r.ok) {
+      box.innerHTML = `<div class="note">${esc((r && r.error) || '检查需要登录后才能看。')}</div>`;
       return;
     }
     const d = (r && r.data) || {};
@@ -6939,7 +6934,20 @@ $('#loginForm').addEventListener('submit', async (e) => {
     return;
   }
   $('#loginPassword').value = '';
+  // 参观中登进来：整页重载一次最干净（轮询、定时器、按钮全按已登录状态重新来）
+  if (S.guest) return location.reload();
   boot();
+});
+
+/* 登录页「先参观看看（不用密码）」：不输密码先看看各个页面，只看不改；
+   参观中再点开登录框时，这颗按钮就变成「继续参观（先不登录）」，点它只是关掉登录框。 */
+$('#loginGuestBtn').addEventListener('click', async () => {
+  if ($('#app').classList.contains('hide')) {
+    $('#login').classList.add('hide');
+    await enterApp(true);
+  } else {
+    closeLoginOverlay();
+  }
 });
 
 $('#logoutBtn').addEventListener('click', async () => {

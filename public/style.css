@@ -2252,3 +2252,13 @@ body.visit-mode #view input,
 body.visit-mode #view select,
 body.visit-mode #view textarea { opacity: .7; cursor: not-allowed; }
 body.visit-mode #view .card { border-color: var(--line); }
+
+/* ---------------- 参观模式（没登录，先看看界面） ---------------- */
+/* .btn 是 inline-flex，会盖掉浏览器默认的 [hidden]，这里单独兜住 */
+#guestLoginBtn[hidden], #logoutBtn[hidden] { display: none !important; }
+#guestLoginBtn { color: var(--accent); border-color: var(--accent); }
+#guestLoginBtn:hover { background: rgba(233, 161, 59, .14); }
+.login-card .guest-entry { margin-top: 8px; }
+.login-card .guest-entry .btn-ic { width: 16px; height: 16px; }
+.visit-bar .vb-exit { color: #1b1f25; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+.visit-bar .vb-exit:hover { background: #f0b355; }
