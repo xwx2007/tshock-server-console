@@ -2,6 +2,27 @@
 
 README 只讲「现在能干什么」，这里放每次改了什么、为什么改。想快速上手看根目录 `README.md`。
 
+## v1.2.6
+
+- **固定服主账号（新）**：每个 TShock 实例、每张新世界都自动带同一个服主账号，不用再手动 `user add`。
+  - 只在 `data/owner-account.json` 里存 BCrypt 哈希（0600 权限，不落明文密码）；服主名由环境变量 `TSHOCK_OWNER_NAME` 或模板里的 `username` 决定，两者都没设就不自动建。
+  - 已经有多套服务端目录时，面板启动后会给每个实例各补一次；新增实例、开服前再补，用户名按不区分大小写保证唯一。
+  - 全新目录还没有 `tshock.sqlite` 时，先放入只含权限组 + 服主账号的精简库 `data/owner-template.sqlite`，TShock 首次启动自己补齐其余表。
+  - 依赖 Node 22 内置的 `node:sqlite`；老 Node 或换库失败只写日志，**绝不挡开服**。
+- **角色面板：装备跨世界通用**：新增 `GET /api/characters`，直接只读打开 `tshock.sqlite`，把 `Users` 和 `tsCharacter` 连起来一次返回账号、权限组、血量/魔法上限、背包、PVE/PVP 死亡数。
+  - 多个实例引用同一套服务端目录时，读的是同一个数据库，所以角色和装备本来就跨世界通用；之前只是面板里看不到。
+  - 原版服没有 SSC 人物存档，接口返回空列表并附说明，前端会提示「切到 TShock 服务器查看」。
+- **背包物品图标**：背包格子以前只有文字，现在带图标。新增 `GET /api/item-icon`：`terraria.wiki.gg` 直连会 403（防盗链），改由服务端带浏览器 UA + `Referer` 取图、落盘缓存到 `data/item-icons`，前端只请求同源地址。
+  - 物品名先过白名单正则（只允许字母数字和常见符号），挡路径穿越和拼 URL 注入；响应限 2 MB、跟随最多 4 次跳转，取不到就返回 404 由前端回落到文字。
+- **物品名称 8 种语言**：新增 `public/data/item-names-{de,es,fr,ko,pt,ru,zh-CN,zh-TW}.js`（英文名 → 本地名，数据取自 TEdit 本地化），背包、发放物品、文件列表按当前界面语言显示物品名，不再一律英文。
+- **服务器名 = 世界名**：`lib/proc.js` 在启动前把 TShock `config.json` 的 `ServerName` 改成所选世界名并打开 `UseServerName`，客户端服务器列表里显示的就是世界名，不再是一串默认标题。
+  - 服务器库卡片、世界卡片的显示名也优先用世界名（读 `ServerName` → 实例 `worldsDir` 里的 `.wld` 文件名 → 实例名），文件仍折叠在该实例下面展开。
+- **权限节点补齐**：`public/data/permissions.js` 换成从服务器 `GroupList` 实际输出生成的完整清单（+677 行），补上经济、家点、圈地、TPA、自动分队等插件节点和中文说明，权限面板勾选时能查到真实节点名，不用再猜。
+- **多语言按需加载**：`index.html` 不再一次挂 14 个翻译文件，只留 `i18n.js`；其余分包由它在需要时动态注入，脚本统一加 `defer`，首屏少解析约 1 MB JS，冷启动更快。
+- **公网地址可配**：`config.example.json` 新增 `publicHost`，填了之后联机卡片、开服台、体检条里的游戏地址一律显示 `publicHost:端口`（云服务器填公网 IP 或域名），不再显示用户根本连不上的内网 IP；取不到网卡时回落 `127.0.0.1:端口`。
+- **原版服状态补全**：`server.js` 新增 `vanillaPlayerStatus()`，从 `serverconfig.txt` 读 `maxplayers`，在线人数按连接数估算，状态接口输出和 TShock 服同构（服务名「原版服」、组名「原版」），总控制台和世界页不再因为拿不到 REST 而显示空白。
+- **新手引导默认落在总控制台**：`tour.js` 的兜底页从 `plaza` 改成 `console`，不再对着还没开服的空开服台讲解。
+
 ## v1.2.5
 
 - **界面多语言**：右上角多了一个 🌐 按钮，10 种界面语言可切：简体中文、繁體中文、English、Русский、Español、Français、Deutsch、Português、한국어、Tiếng Việt（按你要求没有日语）。选过就记住，下次打开还是这个语言。

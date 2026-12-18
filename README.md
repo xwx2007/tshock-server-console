@@ -6,7 +6,7 @@
 
 **开服、管世界、管玩家、装插件、备份存档、排查联机问题——打开浏览器，一个页面全搞定。**
 
-[![version](https://img.shields.io/badge/version-1.2.5-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
+[![version](https://img.shields.io/badge/version-1.2.6-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
 [![license](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 [![node](https://img.shields.io/badge/Node.js-%E2%89%A518-3c873a?style=flat-square)](https://nodejs.org/)
 [![platform](https://img.shields.io/badge/Windows%20%7C%20Linux-10b981?style=flat-square)](#下载)
@@ -41,7 +41,7 @@
 
 ## 界面预览
 
-> 以下截图来自 **v1.2.5 演示模式**（数据是示例数据，用来展示界面布局和功能入口）。
+> 以下截图来自 **v1.2.6 演示模式**（数据是示例数据，用来展示界面布局和功能入口）。
 
 <table>
 <tr>
@@ -175,9 +175,9 @@
 
 | 你的系统 | 下载哪个 | 怎么用 |
 | --- | --- | --- |
-| Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（约 46.5 MB） | 双击安装，装完自动打开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
-| Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 66.3 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
-| Linux / 云服务器 | [`ServerConsole-Linux-1.2.5.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.2.5.tar.gz)（0.68 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
+| Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（约 46.8 MB） | 双击安装，装完自动打开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
+| Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 68.8 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
+| Linux / 云服务器 | [`ServerConsole-Linux-1.2.6.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.2.6.tar.gz)（2.6 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
 
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体，也**不含** `config.json` 和 `data/`（首次运行自动生成）。
 > 想从源码跑：`git clone` 后执行 `node server.js`，Windows 也可以双击 `start.bat`。
