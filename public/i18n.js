@@ -32,7 +32,7 @@
     '/i18n-a.js?v=1','/i18n-b.js?v=1','/i18n-c.js?v=1','/i18n-d.js?v=1',
     '/i18n-e.js?v=1','/i18n-f.js?v=1','/i18n-g.js?v=1','/i18n-h.js?v=1',
     '/i18n-i.js?v=1','/i18n-j.js?v=2','/i18n-k.js?v=4','/i18n-l.js?v=2',
-    '/i18n-m.js?v=2','/i18n-n.js?v=3'
+    '/i18n-m.js?v=2','/i18n-n.js?v=3','/i18n-o.js?v=3','/i18n-p.js?v=1'
   ];
   var dictsLoaded = false;
   var dictsLoading = null;

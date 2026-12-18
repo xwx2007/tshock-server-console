@@ -685,6 +685,7 @@ route('GET', '/api/info', async (req, res) => {
     platform: process.platform,
     needsLogin: passwordOn() && !session,
     passwordEnabled: passwordOn(),
+    guestView: true,
     mode: currentMode(),
     tshock: {
       host: config.tshock.host,
@@ -1307,6 +1308,26 @@ route('GET', '/api/password/state', async (req, res) => {
     host: config.panelHost
   });
 });
+
+/* ---- 参观模式（没登录也能先看看界面） ----
+ * 打开面板还没输密码时，可以先点「先参观看看」进来把各个页面都翻一遍：
+ * 只读接口照常放行，任何会改东西的请求（启动/停止、改配置、删文件、发命令…）
+ * 在服务端这一层直接挡掉（401 needLogin），不是靠前端把按钮变灰装样子。
+ * 想动手就点右上角「登录」输入面板密码，登录后参观限制自动解除。
+ * 下面这几个只读接口会看到比较私密的东西（环境信息、审计记录、文件内容、目录浏览、本机网络、
+ * AI Key 配置），参观模式下也不放行，登录后才有。
+ */
+const GUEST_DENY = new Set([
+  '/api/diag',
+  '/api/diag/export',
+  '/api/audit',
+  '/api/files/download',
+  '/api/backups/download',
+  '/api/fs/list',
+  '/api/net/lan',
+  '/api/ai/endpoints',
+  '/api/update/config'
+]);
 
 /* ---- 连接管理 ---- */
 route('POST', '/api/connect', async (req, res) => {
@@ -5193,7 +5214,11 @@ function serveStatic(req, res, pathname) {
     const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': ext === '.html' ? 'no-store' : versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=86400' };
     if ((req.headers['accept-encoding']||'').includes('gzip') && data.length > 1024) {
-      const key=full+':'+data.length;
+      /* key 里带 mtime：只按「路径+字节数」缓存时，改文件但长度没变（比如 v=10 改 v=11
+         这种）会一直吐旧内容，改完以为没生效，排查半天。 */
+      let mt = 0;
+      try { mt = fs.statSync(full).mtimeMs; } catch { mt = 0; }
+      const key=full+':'+data.length+':'+mt;
       let gz=_staticCache.get(key);
       if(!gz){ gz=require('zlib').gzipSync(data,{level:6}); if(_staticCache.size>60)_staticCache.clear(); _staticCache.set(key,gz); }
       headers['Content-Encoding'] = 'gzip';
@@ -5224,7 +5249,23 @@ const server = http.createServer(async (req, res) => {
   const handler = routes.find((r) => r.method === req.method && r.pathname === pathname);
   if (!handler) return sendJson(res, 404, { ok: false, error: `接口不存在: ${pathname}` });
 
-  if (handler.auth && passwordOn() && !getSession(req)) return sendJson(res, 401, { ok: false, error: '未登录', needLogin: true });
+  /* 参观模式（没登录只读）：没输密码也能把各个页面先看看，但只能看，改不了。
+     只读接口（GET/HEAD）放行，敏感只读接口（GUEST_DENY）和所有写接口一律 401 needLogin，
+     让前端提示「先登录」；登录后拿到会话就照常走。 */
+  if (handler.auth && passwordOn() && !getSession(req)) {
+    const isRead = req.method === 'GET' || req.method === 'HEAD';
+    if (!(isRead && !GUEST_DENY.has(pathname))) {
+      audit(req, 'guest.block', { method: req.method, path: pathname }, 'needLogin');
+      return sendJson(res, 401, {
+        ok: false,
+        error: isRead
+          ? '这个页面要登录后才能看。点右上角「登录」输入面板密码。'
+          : '参观模式只能看，不能改。先点右上角「登录」输入面板密码。',
+        needLogin: true,
+        guest: true
+      });
+    }
+  }
 
   try {
     await handler.handler(req, res, url);
