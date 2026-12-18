@@ -17,9 +17,9 @@
 
 </div>
 
-![开服台预览](docs/screenshots/plaza.png)
+![总控制台预览](docs/screenshots/plaza.png)
 
-<p align="center"><sub>开服台：运行状态、联机地址、常用操作和在线趋势一眼看清（演示模式截图，实际使用时显示你的服务器数据）</sub></p>
+<p align="center"><sub>总控制台：运行状态、联机地址、常用操作和在线趋势一眼看清（演示模式截图；没密码也可点登录页「参观模式」先看界面，实际使用时显示你的服务器数据）</sub></p>
 
 ---
 
@@ -46,7 +46,7 @@
 
 ## 界面预览
 
-> 以下截图来自 **v1.2.6 演示模式**（数据是示例数据，用来展示界面布局和功能入口）。
+> 以下截图来自 **v1.2.6 演示模式**（数据是示例数据，用来展示界面布局和功能入口）。想先看界面，登录页点「参观模式」即可只读浏览各页，不用密码、看不到真实数据（见下方参观模式图）。
 
 <table>
 <tr>
@@ -97,7 +97,7 @@
 <sub>右上角一键切换日间/夜间模式，状态记住；顶部还支持 10 种界面语言即时切换。</sub>
 </td>
 </tr>
-</table>
+<tr><td width="50%" valign="top"><img src="docs/screenshots/visit.png" alt="参观模式"><b>参观模式</b><br><sub>登录页点「参观模式」即可只读浏览各页：不用密码、看不到真实数据，写操作会被拦截。</sub></td><td width="50%" valign="top"></td></tr></table>
 
 <p align="center">
 <img src="docs/screenshots/mobile.png" width="260" alt="手机端界面">
