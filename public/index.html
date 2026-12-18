@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>服务器控制台 · 泰拉瑞亚 TShock 管理面板</title>
-<link rel="stylesheet" href="/style.css?v=133" />
+<link rel="stylesheet" href="/style.css?v=134" />
 </head>
 <body class="theme-dark">
 
@@ -60,9 +60,15 @@
         <button class="btn ghost small" id="zoomOut" title="字小一点">A−</button>
         <button class="btn ghost small" id="zoomIn" title="字大一点">A＋</button>
         <button class="btn ghost small" id="refreshBtn" title="刷新当前页"><span class="btn-ic" data-ic="refresh"></span><span>刷新</span></button>
+        <button class="btn ghost small" id="visitBtn" title="参观模式：打开后整站只能看、不能改（演示给别人看时用，退出要输密码）"><span class="btn-ic" data-ic="eye"></span><span id="visitBtnLabel">参观</span></button>
         <button class="btn ghost small" id="tourBtn" title="一步步带你把界面看一遍，随时可以重开"><span class="btn-ic" data-ic="sparkle"></span><span>新手引导</span></button>
       </div>
     </header>
+    <div id="visitBar" class="visit-bar" hidden>
+      <span class="vb-ic"><span class="btn-ic" data-ic="eye"></span></span>
+      <span class="vb-text"><b>参观模式</b><span>整站只能看，不能改。按钮点了也只会提示，不会动服务器。</span></span>
+      <button class="btn small vb-exit" id="visitExit" type="button">退出参观</button>
+    </div>
     <section id="view" class="view"></section>
   </main>
 </div>
@@ -84,10 +90,10 @@
 <script defer src="/data/commands.js?v=69"></script>
 <script defer src="/data/permissions.js?v=71"></script>
 <script defer src="/data/items.js?v=69"></script>
-<script defer src="/icons.js?v=70"></script>
-<script defer src="/app.js?v=134"></script>
+<script defer src="/icons.js?v=71"></script>
+<script defer src="/app.js?v=135"></script>
 <script defer src="/tour.js?v=8"></script>
-<script defer src="/i18n.js?v=9"></script>
+<script defer src="/i18n.js?v=11"></script>
 </body>
 </html>
 

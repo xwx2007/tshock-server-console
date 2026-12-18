@@ -2217,3 +2217,38 @@ html[lang="vi"] .card.is-collapsed h3.c-toggle::after { content: "Mở rộng �
 #refreshBtn.refreshing .btn-ic { animation: spin .7s linear infinite; }
 #refreshBtn:disabled { opacity: .65; }
 .lib-backend{margin-top:8px}.lib-backend summary{cursor:pointer;color:var(--muted);font-size:13px}
+
+/* ---------------- 参观模式（整站只读） ---------------- */
+.visit-bar {
+  display: flex; align-items: center; gap: 10px;
+  margin: 0 26px; padding: 9px 12px;
+  border: 1px solid rgba(233, 161, 59, .45);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r-ctl);
+  background: rgba(233, 161, 59, .10);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+.visit-bar[hidden] { display: none; }
+.visit-bar .vb-ic { display: inline-grid; place-items: center; color: var(--accent); flex: none; }
+.visit-bar .vb-ic .ic { width: 18px; height: 18px; }
+.visit-bar .vb-text { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.visit-bar .vb-text b { color: var(--accent); font-weight: 600; letter-spacing: .5px; }
+.visit-bar .vb-text span { color: var(--muted); }
+.visit-bar .vb-exit { flex: none; }
+body.theme-light .visit-bar { background: rgba(233, 161, 59, .14); border-color: rgba(168, 116, 42, .5); }
+body.theme-light .visit-bar .vb-text span { color: #5b6670; }
+
+/* 顶栏那颗「参观」按钮：开着的时候是实心橙，一眼能看出现在只读 */
+#visitBtn.on { color: #1b1f25; background: var(--accent); border-color: var(--accent); }
+#visitBtn.on:hover { background: #f0b355; color: #1b1f25; }
+
+/* 只读时把「会改东西」的控件变灰、鼠标变成禁止符（点下去会弹提示） */
+body.visit-mode #view .btn.danger,
+body.visit-mode #view .btn.primary,
+body.visit-mode #modal .btn.danger,
+body.visit-mode #view .sw { opacity: .55; cursor: not-allowed; }
+body.visit-mode #view input,
+body.visit-mode #view select,
+body.visit-mode #view textarea { opacity: .7; cursor: not-allowed; }
+body.visit-mode #view .card { border-color: var(--line); }

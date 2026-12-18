@@ -174,6 +174,8 @@ function loadConfig() {
   cfg.update = Object.assign({ feed: '', accept: 'stable' }, cfg.update || {});
   // 首启向导走过一次就不再弹（用户在设置里能重新打开）
   cfg.onboarded = !!cfg.onboarded;
+  // 参观模式：整站只读。开关本身写在 config.json 里，重启面板也还在
+  cfg.visitMode = !!cfg.visitMode;
   // 原版服（1.4.6+ 官方跨平台）：TShock 跟不上版本时，手机/PC 同版本可以连这个
   cfg.vanilla = Object.assign(
     { enabled: true, dir: '', exe: VANILLA_EXE_NAME, configFile: 'serverconfig.txt', port: 7778 },
@@ -685,6 +687,7 @@ route('GET', '/api/info', async (req, res) => {
     platform: process.platform,
     needsLogin: passwordOn() && !session,
     passwordEnabled: passwordOn(),
+    visitMode: !!config.visitMode,
     mode: currentMode(),
     tshock: {
       host: config.tshock.host,
@@ -1306,6 +1309,44 @@ route('GET', '/api/password/state', async (req, res) => {
     lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
     host: config.panelHost
   });
+});
+
+/* ---- 参观模式（整站只读） ----
+ * 打开后所有页面都能照常点开看，但任何写操作（启动/停止、改配置、删文件、发命令…）
+ * 在服务端这一层就被挡掉，不是靠前端把按钮变灰装样子。
+ * 关掉要再输一次面板密码，免得把面板递给别人参观时，对方自己点两下就退出去了。
+ */
+function visitModeOn() {
+  return !!config.visitMode;
+}
+
+route('GET', '/api/visit', async (req, res) => {
+  sendJson(res, 200, {
+    ok: true,
+    visitMode: visitModeOn(),
+    passwordEnabled: passwordOn()
+  });
+}, { auth: false });
+
+route('POST', '/api/visit', async (req, res) => {
+  const body = await readBody(req);
+  const want = !!body.enabled;
+  if (!want && passwordOn()) {
+    const pass = body.password === undefined || body.password === null ? '' : String(body.password);
+    if (!passwordOk(pass)) {
+      audit(req, 'panel.visitMode', { enabled: false }, 'bad-password');
+      return sendJson(res, 403, {
+        ok: false,
+        error: '退出参观模式要输入面板密码',
+        visitMode: true,
+        needPassword: true
+      });
+    }
+  }
+  config.visitMode = want;
+  saveConfig();
+  audit(req, 'panel.visitMode', { enabled: want }, 'ok');
+  sendJson(res, 200, { ok: true, visitMode: want });
 });
 
 /* ---- 连接管理 ---- */
@@ -5193,7 +5234,11 @@ function serveStatic(req, res, pathname) {
     const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': ext === '.html' ? 'no-store' : versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=86400' };
     if ((req.headers['accept-encoding']||'').includes('gzip') && data.length > 1024) {
-      const key=full+':'+data.length;
+      /* key 里带 mtime：只按「路径+字节数」缓存时，改文件但长度没变（比如 v=10 改 v=11
+         这种）会一直吐旧内容，改完以为没生效，排查半天。 */
+      let mt = 0;
+      try { mt = fs.statSync(full).mtimeMs; } catch { mt = 0; }
+      const key=full+':'+data.length+':'+mt;
       let gz=_staticCache.get(key);
       if(!gz){ gz=require('zlib').gzipSync(data,{level:6}); if(_staticCache.size>60)_staticCache.clear(); _staticCache.set(key,gz); }
       headers['Content-Encoding'] = 'gzip';
@@ -5223,6 +5268,18 @@ const server = http.createServer(async (req, res) => {
 
   const handler = routes.find((r) => r.method === req.method && r.pathname === pathname);
   if (!handler) return sendJson(res, 404, { ok: false, error: `接口不存在: ${pathname}` });
+
+  /* 参观模式：只放行「读」，以及登录/退出/切换参观本身。
+     放在鉴权之前也行，但放在这里能留住 401 的语义——没登录还是先让登录。 */
+  const VISIT_WRITE_OK = { '/api/login': 1, '/api/logout': 1, '/api/visit': 1 };
+  if (visitModeOn() && req.method !== 'GET' && req.method !== 'HEAD' && !VISIT_WRITE_OK[pathname]) {
+    audit(req, 'visit.block', { method: req.method, path: pathname }, 'rejected');
+    return sendJson(res, 403, {
+      ok: false,
+      error: '参观模式开着：现在只能看，不能改。要动手先去设置里「退出参观模式」。',
+      visitMode: true
+    });
+  }
 
   if (handler.auth && passwordOn() && !getSession(req)) return sendJson(res, 401, { ok: false, error: '未登录', needLogin: true });
 

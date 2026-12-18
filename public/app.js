@@ -12,6 +12,8 @@ const S = {
   invPlayer: null,
   groupSelected: null,
   consoleLog: [],
+  // 参观模式（整站只读）：服务端 config.visitMode 的镜像，只用来决定按钮长相
+  visit: false,
   // dsh 引擎已移除，面板只有一个形态（保留字段是给老设置兼容）
   edition: 'full'
 };
@@ -150,11 +152,11 @@ function closeModal(result) {
  * 于是「新建组」「改密码」「广播」这些功能点了完全没反应。
  * 返回：用户输入的非空字符串，或 null（取消）。
  */
-function promptDialog({ title = '请输入', label = '', value = '', placeholder = '', okText = '确定', multiline = false } = {}) {
+function promptDialog({ title = '请输入', label = '', value = '', placeholder = '', okText = '确定', multiline = false, password = false } = {}) {
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = multiline
     ? `<label class="field"><span>${esc(label)}</span><textarea id="promptInput" rows="3" placeholder="${esc(placeholder)}">${esc(value)}</textarea></label>`
-    : `<label class="field"><span>${esc(label)}</span><input id="promptInput" value="${esc(value)}" placeholder="${esc(placeholder)}" /></label>`;
+    : `<label class="field"><span>${esc(label)}</span><input id="promptInput" type="${password ? 'password' : 'text'}" value="${esc(value)}" placeholder="${esc(placeholder)}" autocomplete="off" /></label>`;
   const ok = $('#modalOk');
   ok.textContent = okText;
   ok.className = 'btn primary';
@@ -285,6 +287,11 @@ async function api(path, opts = {}) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
+  // 参观模式：写请求在这儿就掐掉，不发出去（服务端还有一道 403 兜着）
+  if (S.visit && init.method !== 'GET' && !['/api/login', '/api/logout', '/api/visit'].includes(path)) {
+    toast('参观模式', '现在只能看，不能改。要动手先点右上角「退出参观」。', 'warn');
+    return { ok: false, error: '参观模式：只能看，不能改', visitMode: true };
+  }
   // GET 瞬时 502/503/504（面板重启时反代回 HTML）自动重试，写操作不重试
   const attempts = init.method === 'GET' ? 3 : 1;
   let lastErr = null;
@@ -317,6 +324,83 @@ function showLogin() {
   setTimeout(() => $('#loginPassword').focus(), 50);
 }
 
+/* ------------------------------ 参观模式（整站只读） ------------------------------
+ * 真正的保险在服务端：开着参观模式时，除登录/退出/切换参观外的写接口一律 403。
+ * 前端这两下只是让界面看起来对、别让人白点半天：
+ *   1) api() 里先拦一道，写请求根本发不出去，立刻给提示；
+ *   2) 页面里「会改东西」的按钮（危险/主操作按钮、输入框）点了直接提示。
+ * 导航、翻页、查看详情这类纯看的按钮照常能点，不然就"看不了各个界面"了。
+ */
+function applyVisitMode(on) {
+  S.visit = !!on;
+  document.body.classList.toggle('visit-mode', S.visit);
+  const bar = $('#visitBar');
+  if (bar) bar.hidden = !S.visit;
+  const btn = $('#visitBtn');
+  if (btn) {
+    btn.classList.toggle('on', S.visit);
+    btn.title = S.visit
+      ? '正在参观：整站只能看，不能改。点一下退出（要输面板密码）'
+      : '参观模式：打开后整站只能看、不能改（演示给别人看时用，退出要输密码）';
+  }
+  const lbl = $('#visitBtnLabel');
+  if (lbl) lbl.textContent = S.visit ? '参观中' : '参观';
+  const box = $('#visitOn');
+  if (box) box.checked = S.visit;
+}
+
+async function enterVisitMode() {
+  const r = await api('/api/visit', { body: { enabled: true } });
+  if (!r || !r.ok) return toast('没切过去', (r && r.error) || '', 'err');
+  applyVisitMode(true);
+  toast('已进入参观模式', '整站只能看：改东西的按钮点了会提示，服务器一点没动。退出要输面板密码。');
+}
+
+async function exitVisitMode() {
+  if (!S.visit) return;
+  let pass = '';
+  if (!S.info || S.info.passwordEnabled !== false) {
+    pass = await promptDialog({
+      title: '退出参观模式',
+      label: '输入面板密码',
+      placeholder: '就是打开面板时输的那串密码',
+      okText: '退出参观',
+      password: true
+    });
+    if (pass === null) return; // 取消
+  }
+  const r = await api('/api/visit', { body: { enabled: false, password: pass } });
+  if (!r || !r.ok) {
+    toast('退不出去', (r && r.error) || '', 'err');
+    return;
+  }
+  applyVisitMode(false);
+  toast('已退出参观模式', '按钮恢复原样，可以改了');
+}
+
+function toggleVisitMode() {
+  return S.visit ? exitVisitMode() : enterVisitMode();
+}
+
+/* 参观模式下，页面里会改东西的控件先挡一下（纯看的按钮不挡） */
+document.addEventListener('click', (e) => {
+  if (!S.visit) return;
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest('#visitBar, #login, .topbar, .sidebar, #toasts')) return;
+  if (t.closest('[data-visit-allow]')) return;
+  const hit = t.closest('.btn.danger, .btn.primary, input, select, textarea');
+  if (!hit || !hit.closest('#view, #modal')) return;
+  // 确认框的「取消」永远能用，别把人卡死在弹窗里
+  if (hit.id === 'modalCancel') return;
+  // 只放行「输入密码」那一种确认框（退出参观用），别的确认框一律挡住
+  if (hit.id === 'modalOk' && $('#promptInput') && $('#promptInput').type === 'password') return;
+  e.preventDefault();
+  e.stopPropagation();
+  toast('参观模式', '现在只能看，不能改。要动手先点右上角「退出参观」（要输密码）。', 'warn');
+}, true);
+
+
 async function boot() {
   const info = await api('/api/info');
   S.info = info;
@@ -332,6 +416,8 @@ async function boot() {
   }
   // 轻量版把这些卡片直接收起来（CSS 里按 body.edition-lite 隐藏）
   document.body.classList.toggle('edition-lite', S.edition === 'lite');
+  // 参观模式跟着 /api/info 一起来：刷新、换设备都还在
+  applyVisitMode(!!info.visitMode);
   hydrateIcons();
   renderNav();
   // 侧栏底部那颗状态徽标：点一下直接去控制台，省得新手找不到启动按钮
@@ -350,6 +436,11 @@ async function boot() {
       if (window.PlazaTour) window.PlazaTour.start();
     });
   }
+  // 右上角「参观」：一键整站只读；退出要输面板密码
+  const visitBtn = $('#visitBtn');
+  if (visitBtn) visitBtn.addEventListener('click', () => toggleVisitMode());
+  const visitExit = $('#visitExit');
+  if (visitExit) visitExit.addEventListener('click', () => exitVisitMode());
   await loadState();
   if (!location.hash) {
     let last = '';
@@ -5735,6 +5826,8 @@ async function renderSettings(view) {
         <button class="btn" id="savePass">修改密码</button>
       </div>
       <div class="note danger">面板默认对整个局域网开着（0.0.0.0），手机和另一台电脑能直接管这台服，所以密码要够强。只在自己这台机器用，就把下面「监听范围」改回「只有本机」。</div>
+      <label class="ab-on" style="margin:14px 0 0"><input type="checkbox" id="visitOn" data-visit-allow ${S.visit ? 'checked' : ''} /> 参观模式（整站只读）</label>
+      <div class="note">打开后所有页面都能点开看，但改不了任何东西：启动/停止、改配置、删存档、发命令一律被拒。把面板递给别人演示的时候用。退出要再输一次面板密码。</div>
       <label class="field" style="margin-top:12px"><span>监听范围 <span class="mini muted">（改完要重启面板；游戏服务器不受影响）</span></span>
         <select id="panelBind">
           <option value="lan" ${info.lanOpen ? 'selected' : ''}>整个局域网（手机 / 另一台电脑能远程开面板）</option>
@@ -6091,6 +6184,13 @@ async function renderSettings(view) {
   });
 
   view.addEventListener('change', async (e) => {
+    if (e.target.id === 'visitOn') {
+      const on = e.target.checked;
+      if (on) await enterVisitMode();
+      else await exitVisitMode();
+      e.target.checked = S.visit; // 取消密码 / 失败时把勾选状态改回去
+      return;
+    }
     if (e.target.id === 'pwdOn') {
       const on = e.target.checked;
       if (!on) {
