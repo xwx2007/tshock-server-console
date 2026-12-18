@@ -53,10 +53,10 @@ jobs:
           async function settle(page, title) {
             await page.waitForLoadState('networkidle').catch(() => {});
             if (title) await page.getByText(title, { exact: false }).first().waitFor({ timeout: 8000 }).catch(() => console.log('title not found:', title));
-            await page.evaluate(() => { document.querySelectorAll('.tour-mask,.tour-card,.tour-tip').forEach(e => e.remove()); });
-            await page.addStyleTag({ content: '*{animation:none!important;transition:none!important}' }).catch(() => {});
-            await page.evaluate(() => window.scrollTo(0, 0));
+            await page.addStyleTag({ content: '*{animation:none!important;transition:none!important}.wizard,.tour-mask,.tour-card,.tour-tip{display:none!important}' }).catch(() => {});
+            await page.evaluate(() => { document.querySelectorAll('.tour-mask,.tour-card,.tour-tip,.wizard').forEach(e => e.remove()); window.scrollTo(0, 0); });
             await page.waitForTimeout(1500);
+            await page.evaluate(() => { document.querySelectorAll('.tour-mask,.tour-card,.tour-tip,.wizard').forEach(e => e.remove()); window.scrollTo(0, 0); });
           }
           async function login(page) {
             await page.goto(BASE + '/', { waitUntil: 'domcontentloaded' });
@@ -104,9 +104,11 @@ jobs:
             await page.goto(BASE + '/#/console', { waitUntil: 'domcontentloaded' });
             await settle(page, '总控制台');
             const lightBtn = page.getByRole('button', { name: /白天/ }).first();
-            if (await lightBtn.isVisible().catch(() => false)) { await lightBtn.click({ force: true }); await page.waitForTimeout(1200); }
+            if (await lightBtn.isVisible().catch(() => false)) { await lightBtn.click(); await page.waitForTimeout(1200); }
             else console.log('light toggle not found');
-            await page.evaluate(() => { document.querySelectorAll('.tour-mask,.tour-card,.tour-tip').forEach(e => e.remove()); window.scrollTo(0, 0); });
+            await page.evaluate(() => { document.querySelectorAll('.tour-mask,.tour-card,.tour-tip,.wizard').forEach(e => e.remove()); window.scrollTo(0, 0); });
+            const lt = await page.evaluate(() => document.body.innerText);
+            console.log('LIGHT_TOGGLE_NOW_DARK_BTN:', lt.includes('黑夜'));
             await page.screenshot({ path: 'docs/screenshots/light.png' });
             console.log('light.png', fs.statSync('docs/screenshots/light.png').size);
             const mctx = await newCtx(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
