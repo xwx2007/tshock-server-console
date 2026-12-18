@@ -1825,6 +1825,9 @@ body.theme-light .dl-tray .dl-bar { background: rgba(15, 23, 42, .1); }
 }
 .srv-chip:hover { border-color: var(--accent-dim); }
 .srv-chip.is-active { border-color: var(--accent); background: rgba(233, 161, 59, .12); }
+.srv-chip-wrap { display: inline-flex; align-items: stretch; gap: 6px; max-width: 100%; }
+.srv-chip-wrap .srv-chip { flex: 1 1 auto; min-width: 0; }
+.srv-chip-wrap .srv-stop { flex: 0 0 auto; white-space: nowrap; }
 .srv-dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; flex: 0 0 auto; }
 .srv-dot.on { background: var(--ok, #3ddc84); box-shadow: 0 0 6px rgba(61, 220, 132, .6); }
 .srv-name { font-weight: 600; }
@@ -2110,7 +2113,8 @@ html:not([lang="zh-CN"]):not([lang="zh-TW"]) .brand-text small { font-size: 10px
   .btn { min-height: 38px; }
   .btn.small { min-height: 34px; }
   .srv-chips { flex-direction: column; gap: 6px; }
-  .srv-chip { width: 100%; }
+  .srv-chip-wrap { width: 100%; }
+  .srv-chip { width: auto; flex: 1 1 auto; }
   .btn-row { gap: 6px; }
 
   .toasts { left: 10px; right: 10px; bottom: 10px; }

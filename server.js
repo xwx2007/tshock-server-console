@@ -750,7 +750,6 @@ route('GET', '/api/servers', async (req, res) => {
   const out = await Promise.all(
     list.map(async (s) => {
       const port = s.type === 'vanilla' ? Number(s.port || 7778) : Number(s.serverPort || 7777);
-      const open = await probeServerPort(s.host, port);
       const lib = s.libraryId ? library.get(s.libraryId) : null;
       return {
         id: s.id,
@@ -760,7 +759,7 @@ route('GET', '/api/servers', async (req, res) => {
         host: s.host || '127.0.0.1',
         port,
         restPort: s.type === 'vanilla' ? 0 : Number(s.restPort || 7878),
-        running: !!open,
+        running: await serverRunningNow(s),
         active: s.id === config.activeServer,
         libraryId: s.libraryId || '',
         version: lib ? lib.version : '',
@@ -770,6 +769,98 @@ route('GET', '/api/servers', async (req, res) => {
     })
   );
   sendJson(res, 200, { ok: true, data: { servers: out, active: config.activeServer || '' } });
+});
+
+/** 关闭某一台实例（只动这一台）：TShock 先走这台自己的 REST /exit 存档退出，不行再只结束这一台的进程 */
+async function stopInstance(s, force) {
+  const name = s.name || s.id;
+  const port = serverPortOf(s);
+  if (s.type === 'vanilla') {
+    try {
+      const r = await vanilla.stop(!!force);
+      await autoFirewallPort(port, false).catch(() => {});
+      return { ok: true, data: { id: s.id, type: 'vanilla', via: (r && r.via) || '' }, note: `「${name}」已关闭` };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  const pidsOf = async () => (await instanceProcs(s)).map((p) => p.pid);
+  let pids = await pidsOf();
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+  if (!force) {
+    // 先试 graceful：用「这台实例自己的 restPort」发 /exit
+    let via = '';
+    try {
+      const token = s.token || config.tshock.token || '';
+      if (token) {
+        const rc = new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token });
+        const r = await rc.call('/v3/server/rawcmd', { cmd: '/exit' }).catch(() => ({ ok: false }));
+        if (r && r.ok) via = 'rest';
+      }
+    } catch { /* 继续走别的路 */ }
+    // 面板自己拉起的子进程（当前这台）：可以直接往控制台写 /exit
+    if (!via && s.id === config.activeServer && pids.length) {
+      try {
+        const st = await proc.status(s.dir || '');
+        if (st && st.managed && st.running && proc.sendInput('/exit')) via = 'stdin';
+      } catch { /* 没接管进程就走结束进程 */ }
+    }
+    if (via) {
+      for (let i = 0; i < 25; i++) {
+        await sleep(800);
+        pids = await pidsOf();
+        if (!pids.length) break;
+      }
+      if (!pids.length) {
+        await autoFirewallPort(port, false).catch(() => {});
+        return { ok: true, data: { id: s.id, via, forced: false }, note: `「${name}」已关闭，世界已存档` };
+      }
+    }
+  }
+
+  if (!pids.length) {
+    await autoFirewallPort(port, false).catch(() => {});
+    return { ok: true, data: { id: s.id, killed: [], via: 'none' }, note: `「${name}」本来就没在跑` };
+  }
+
+  await proc.killPids(pids);
+  for (let i = 0; i < 15; i++) {
+    await sleep(300);
+    if (!(await pidsOf()).length) break;
+  }
+  let left = await pidsOf();
+  if (left.length) {
+    await proc.killPids(left, true);
+    for (let i = 0; i < 10; i++) {
+      await sleep(300);
+      if (!(await pidsOf()).length) break;
+    }
+    left = await pidsOf();
+  }
+  await autoFirewallPort(port, false).catch(() => {});
+  if (left.length) {
+    return {
+      ok: false,
+      error: `「${name}」没停下来（可能被系统服务托管，退出后又被拉起来了）`,
+      data: { id: s.id, killed: pids, left },
+      note: `「${name}」没关掉`,
+    };
+  }
+  return { ok: true, data: { id: s.id, killed: pids, forced: true, via: 'kill' }, note: `「${name}」已关闭` };
+}
+
+/** 关闭某一台实例（总控制台每台服务器都有自己的「关闭」按钮） */
+route('POST', '/api/servers/stop', async (req, res) => {
+  const body = await readBody(req);
+  const id = String(body.id || config.activeServer || '');
+  const s = (config.servers || []).find((x) => x.id === id);
+  if (!s) return sendJson(res, 404, { ok: false, error: '面板里没有这台服务器' });
+  const r = await stopInstance(s, !!body.force);
+  audit(req, 'servers.stop', { id: s.id, type: s.type || 'tshock', force: !!body.force, ok: !!r.ok }, r.ok ? 'ok' : 'warn');
+  if (!r.ok) return sendJson(res, 500, r);
+  sendJson(res, 200, r);
 });
 
 /** 切到某一台：投影 → 重建 REST 客户端 → 落盘 */
@@ -1767,64 +1858,12 @@ route('POST', '/api/server/proc/window', async (req, res) => {
 
 route('POST', '/api/server/proc/stop', async (req, res) => {
   const body = await readBody(req);
-  const force = !!body.force;
-  if (!force) {
-    // 先试优雅关闭：优先 REST 发 /exit；没有 REST 令牌时，如果进程是面板拉起的，直接往控制台写 /exit
-    let gracefulVia = '';
-    if (config.tshock.token) {
-      const r = await callTs('/v3/server/rawcmd', { cmd: '/exit' }).catch(() => ({ ok: false }));
-      if (r && r.ok) gracefulVia = 'rest';
-    }
-    if (!gracefulVia) {
-      try {
-        const st = await proc.status(body.dir || config.tshock.dir || '');
-        if (st.managed && st.running && proc.sendInput('/exit')) gracefulVia = 'stdin';
-      } catch { /* 没接管进程就走强杀 */ }
-    }
-    if (gracefulVia) {
-      // 确认进程真的退了：正常 /exit 会先存档再退出，一秒内一般就没了；没退再强杀
-      let left = 0;
-      const waits = Array(25).fill(800);
-      for (const w of waits) {
-        await new Promise((done) => setTimeout(done, w));
-        left = (await proc.listProcs()).length;
-        if (!left) break;
-      }
-      if (!left) {
-        await closeActiveGamePort();
-        audit(req, 'server.proc.stop', { via: gracefulVia }, 'ok');
-        return sendJson(res, 200, {
-          ok: true,
-          data: { via: gracefulVia, forced: false },
-          note: '服务器已关闭，世界已存档，端口已自动关闭',
-        });
-      }
-      const kr = await proc.killAll();
-      for (let i = 0; i < 12; i++) {
-        await new Promise((done) => setTimeout(done, 300));
-        if (!(await proc.listProcs()).length) break;
-      }
-      await closeActiveGamePort();
-      audit(req, 'server.proc.stop', { via: gracefulVia + '+kill', left: left }, 'forced');
-      return sendJson(res, 200, {
-        ok: true,
-        data: Object.assign({ via: gracefulVia + '+kill', forced: true }, kr),
-        note: '它没自己退出（停在菜单里占着端口），已强制结束，端口已自动关闭',
-      });
-    }
-  }
-  const r = await proc.killAll();
-  for (let i = 0; i < 12; i++) {
-    await new Promise((done) => setTimeout(done, 300));
-    if (!(await proc.listProcs()).length) break;
-  }
-  await closeActiveGamePort();
-  audit(req, 'server.proc.stop', { via: 'kill', ...r }, r.killed.length ? 'ok' : 'none');
-  sendJson(res, 200, {
-    ok: true,
-    data: r,
-    note: (r.found.length ? `已强制结束 ${r.killed.length} 个进程，端口已自动关闭` : '本来就没在跑，没找到 TShock.Server.exe，端口已确认关闭'),
-  });
+  const s = activeServerOf(config);
+  if (!s) return sendJson(res, 404, { ok: false, error: '面板里没有服务器' });
+  const r = await stopInstance(s, !!body.force);
+  audit(req, 'server.proc.stop', { id: s.id, via: (r.data && r.data.via) || '', ok: !!r.ok }, r.ok ? 'ok' : 'warn');
+  if (!r.ok) return sendJson(res, 500, r);
+  sendJson(res, 200, { ok: true, data: r.data, note: r.note });
 });
 
 route('POST', '/api/world/save', async (req, res) => {
@@ -2122,12 +2161,39 @@ route('POST', '/api/files/delete', async (req, res) => {
 function serverPortOf(s) {
   return s && s.type === 'vanilla' ? Number(s.port || 7778) : Number((s && s.serverPort) || 7777);
 }
+function normCmd(x) {
+  return String(x || '').replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+}
+
+/** 找出属于某一台实例的 TShock 进程：看 -savedirectory / -port 认人，别看对外端口（云上是 Dimensions 代理在听） */
+async function instanceProcs(s) {
+  if (!s || s.type === 'vanilla') return [];
+  let all = [];
+  try { all = await proc.listProcsDetailed(); } catch { return []; }
+  if (!all.length) return [];
+  const sd = normCmd(instanceSaveDir(s)).replace(/\/+$/, '');
+  const port = Number(s.serverPort || 7777);
+  const portRe = new RegExp('(^|\\s)-port\\s+"?' + port + '"?($|\\s)');
+  const bySd = sd.length > 3 ? all.filter((p) => normCmd(p.cmdline).includes(sd)) : [];
+  const pool = bySd.length ? bySd : all;
+  const matched = pool.filter((p) => portRe.test(' ' + normCmd(p.cmdline)));
+  if (matched.length) return matched;
+  if (bySd.length) return bySd; // savedir 对上了但命令行里没写 -port
+  const servers = config.servers || [];
+  if (servers.length === 1) return all; // 只有一台的老配置，保守兜底
+  return [];
+}
+
 async function serverRunningNow(s) {
   if (!s) return false;
-  if (await probeServerPort(s.host || '127.0.0.1', serverPortOf(s))) return true;
-  if (s.type === 'vanilla') return false;
-  // 进程已拉起但还没开始监听端口时也算在跑（例如停在选世界菜单）
-  try { return (await proc.listProcs()).length > 0; } catch { return false; }
+  if (s.type === 'vanilla') {
+    if (await probeServerPort(s.host || '127.0.0.1', serverPortOf(s))) return true;
+    try { return !!(await vanilla.status({})).running; } catch { return false; }
+  }
+  // TShock：REST 端口在听，或者本机有匹配这台实例的 TShock.Server 进程，才算在跑。
+  // 不能看对外游戏端口：云上 7777/7779 由 Dimensions 代理监听，TShock 关了它还在。
+  if (await probeServerPort(s.host || '127.0.0.1', Number(s.restPort || 7878))) return true;
+  try { return (await instanceProcs(s)).length > 0; } catch { return false; }
 }
 
 route('GET', '/api/world/instances', async (req, res) => {
@@ -3344,31 +3410,16 @@ async function procStatusNow() {
   });
 }
 
-/** 优雅停服 → 查进程 → 强杀。抽出来给路由和 AI 共用。 */
+/** 停服（给 AI 用）：只停当前选中的那一台，不再把所有 TShock 进程一锅端 */
 async function stopServerProc(force) {
-  if (!force && config.tshock.token) {
-    const r = await callTs('/v3/server/rawcmd', { cmd: '/exit' }).catch(() => ({ ok: false }));
-    if (r && r.ok) {
-      let left = 0;
-      const waits = Array(25).fill(800);
-      for (const w of waits) {
-        await new Promise((done) => setTimeout(done, w));
-        left = (await proc.listProcs()).length;
-        if (!left) break;
-      }
-      if (!left) return { ok: true, via: 'rest', forced: false, note: '服务器已关闭，世界已存档' };
-      const kr = await proc.killAll();
-      return Object.assign({ ok: true, via: 'rest+kill', forced: true, note: '它没自己退出（停在菜单里占着端口），已强制结束' }, kr);
-    }
-  }
-  const r = await proc.killAll();
-  return Object.assign(
-    { ok: true, via: 'kill', note: r.found.length ? '已强制结束 ' + r.killed.length + ' 个进程' : '本来就没在跑，没找到 TShock.Server.exe' },
-    r
-  );
+  const s = activeServerOf(config);
+  if (!s) return { ok: false, error: '面板里没有服务器' };
+  const r = await stopInstance(s, !!force);
+  return Object.assign({ ok: r.ok, via: (r.data && r.data.via) || '' }, r.ok ? {} : { error: r.error });
 }
 
 /* ------------------------------------------------------------------ */
+
 /* AI 代理 · 工具注册表                                                */
 /* ------------------------------------------------------------------ */
 

@@ -3851,11 +3851,14 @@ async function renderConsole(view) {
   const active = list.find((s) => s.id === activeId) || list[0] || null;
 
   const chipOf = (s) => `
-    <button class="srv-chip${s.id === (active && active.id) ? ' is-active' : ''}" data-srv-id="${esc(s.id)}" type="button">
-      <span class="srv-dot${s.running ? ' on' : ''}"></span>
-      <span class="srv-name">${esc(s.name || s.id)}</span>
-      <span class="srv-meta">${s.type === 'vanilla' ? '原版' : 'TShock'} · ${esc(String(s.port || ''))}${s.running ? ' · 运行中' : ''}</span>
-    </button>`;
+    <div class="srv-chip-wrap">
+      <button class="srv-chip${s.id === (active && active.id) ? ' is-active' : ''}" data-srv-id="${esc(s.id)}" type="button">
+        <span class="srv-dot${s.running ? ' on' : ''}"></span>
+        <span class="srv-name">${esc(s.name || s.id)}</span>
+        <span class="srv-meta">${s.type === 'vanilla' ? '原版' : 'TShock'} · ${esc(String(s.port || ''))}${s.running ? ' · 运行中' : ''}</span>
+      </button>
+      <button class="btn small ghost srv-stop" data-srv-stop="${esc(s.id)}" type="button"${s.running ? '' : ' disabled'} title="${s.running ? '关闭「' + esc(s.name || s.id) + '」这台服务器（不影响其他服务器）' : '「' + esc(s.name || s.id) + '」现在没在跑'}">${s.running ? '关闭' : '已关闭'}</button>
+    </div>`;
 
   const _st = S.state || {};
   const _status = _st.status || {};
@@ -4166,6 +4169,28 @@ async function renderConsole(view) {
   };
 
   view.addEventListener('click', async (e) => {
+    const srvStop = e.target.closest('[data-srv-stop]');
+    if (srvStop) {
+      if (srvStop.disabled) return;
+      const sid = srvStop.dataset.srvStop;
+      const s = list.find((x) => x.id === sid);
+      if (!s) return;
+      const ok = await confirmDialog({
+        title: `关闭「${s.name || s.id}」？`,
+        body: `会把 <b>${esc(s.name || s.id)}</b>（${s.type === 'vanilla' ? '原版服' : 'TShock'} · 端口 ${esc(String(s.port || ''))}）关掉，正在玩的玩家会被断开。<br><span class="muted">只关这一台，不影响面板和别的服务器；关闭前会先让它存一次档。</span>`,
+        okText: '关闭这台服务器',
+        danger: true,
+      });
+      if (!ok) return;
+      srvStop.disabled = true;
+      const r = await api('/api/servers/stop', { body: { id: sid } });
+      srvStop.disabled = false;
+      if (!r.ok) return toast('关闭失败', r.error || r.note || '', 'err');
+      toast('已关闭', r.note || ('「' + (s.name || s.id) + '」已关闭'));
+      await reloadInfo();
+      render();
+      return;
+    }
     const chip = e.target.closest('[data-srv-id]');
     if (chip) {
       const id = chip.dataset.srvId;
