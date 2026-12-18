@@ -5765,6 +5765,36 @@ function paintPwd(info) {
       }`;
 }
 
+/* ----------------------------- 定时自动重启 ----------------------------- */
+
+async function loadAutoRestart() {
+  const body = $('#arBody');
+  if (!body) return;
+  const r = await api('/api/autorestart');
+  if (!body.isConnected) return;
+  if (!r.ok) {
+    body.innerHTML = '<div class="empty">读取失败</div>';
+    return;
+  }
+  const s = r.settings || {};
+  const sub = $('#arSub');
+  if (sub) sub.textContent = s.enabled ? '已开启' : '已关闭';
+  body.innerHTML = `
+  <div class="ab-row">
+    <label class="ab-on"><input type="checkbox" id="arOn" ${s.enabled ? 'checked' : ''} /> 开启自动重启</label>
+    <label class="ab-num">每隔 <input id="arEvery" type="number" min="1" max="168" value="${esc(s.everyHours || 6)}" /> 小时</label>
+    <label class="ab-on"><input type="checkbox" id="arIdle" ${s.idleOnly !== false ? 'checked' : ''} /> 只空服重启（有人在线就顺延）</label>
+    <button class="btn small primary" id="arSave">保存设置</button>
+    <button class="btn small" id="arNow">现在重启一次</button>
+  </div>
+  <div class="ab-stat">
+    <span>上次重启：<b>${r.lastRestart ? esc(fmtTime(r.lastRestart)) : '还没有'}</b>${r.lastRestartMode ? '（' + (r.lastRestartMode === 'manual' ? '手动' : '定时') + '）' : ''}</span>
+    <span>下次预计：<b>${s.enabled ? (r.nextAt ? esc(fmtTime(r.nextAt)) : '面板跑满 1 分钟后开始计时') : '已关闭'}</b></span>
+    <span>累计重启：<b>${esc(r.count || 0)}</b> 次</span>
+    ${r.lastSkip ? `<span>上次跳过：<b>${esc(r.lastSkip)}</b>${r.lastSkipAt ? '（' + esc(fmtTime(r.lastSkipAt)) + '）' : ''}</span>` : ''}
+  </div>`;
+}
+
 async function renderSettings(view) {
   const info = S.info || {};
   const ts = info.tshock || {};
@@ -5873,6 +5903,12 @@ async function renderSettings(view) {
     <div class="note">一套协议通吃：DeepSeek <code>https://api.deepseek.com/v1</code> + <code>deepseek-chat</code>；OpenAI <code>https://api.openai.com/v1</code> + <code>gpt-4o-mini</code>；通义 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code> + <code>qwen-plus</code>；本机 Ollama <code>http://127.0.0.1:11434/v1</code> + <code>qwen2.5:7b</code>（不要 Key）。</div>
     <div class="note danger">Key 只存在本机 <code>config.json</code> 里，不会往外发。面板要是开到公网，就别在这台机器上配 Key。</div>
 
+  </div>
+
+  <div class="card" style="margin-top:16px" id="arCard">
+    <h3><span class="dot"></span>定时自动重启 <span class="sub" id="arSub">读取中…</span></h3>
+    <div id="arBody"><div class="loading">读取中…</div></div>
+    <div class="note">连跑太久的 TShock 会慢慢变笨：CPU 顶满、新玩家握手超时进不来。到点自动存档退出再拉起来，等于给它续一口气。开着「只空服重启」就不会把人踢下线，有人在线就往后顺延。</div>
   </div>
 
   <div class="card" style="margin-top:16px">
@@ -6296,12 +6332,32 @@ async function renderSettings(view) {
       await saveAutoBest({ everyMin: Number(e.target.value) });
       return;
     }
+    if (e.target.id === 'arSave' || e.target.id === 'arNow') {
+      const runNow = e.target.id === 'arNow';
+      const on = $('#arOn');
+      const every = Number(($('#arEvery') || {}).value || 6);
+      const idle = $('#arIdle');
+      e.target.disabled = true;
+      const r = await api('/api/autorestart', {
+        body: { enabled: on ? on.checked : true, everyHours: every, idleOnly: idle ? idle.checked : true, runNow },
+      });
+      e.target.disabled = false;
+      if (!r.ok && !runNow) return toast('保存失败', r.error || '', 'err');
+      if (runNow) {
+        r.ok ? toast('已重启', r.note || '服务器重启完成') : toast('没重启', r.note || r.error || '跳过', 'err');
+      } else {
+        toast('已保存', on && on.checked ? `每 ${every} 小时检查一次` : '自动重启已关闭');
+      }
+      loadAutoRestart();
+      return;
+    }
   });
 
   loadDetect();
   loadAI();
   loadEps();
   loadAutoBest();
+  loadAutoRestart();
   paintPwd(S.info);
   S.epEdit = '';
   setTimeout(() => scanPoll(false), 700);

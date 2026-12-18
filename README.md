@@ -6,7 +6,7 @@
 
 **开服、管世界、管玩家、装插件、备份存档、排查联机问题——打开浏览器，一个页面全搞定。**
 
-[![version](https://img.shields.io/badge/version-1.2.6-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
+[![version](https://img.shields.io/badge/version-1.2.7-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
 [![license](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 [![node](https://img.shields.io/badge/Node.js-%E2%89%A518-3c873a?style=flat-square)](https://nodejs.org/)
 [![platform](https://img.shields.io/badge/Windows%20%7C%20Linux-10b981?style=flat-square)](#下载)
@@ -122,7 +122,9 @@
 - **启动菜单自动应答**：支持中文和 TShock 1.4.6.x 英文菜单（世界、大小、难度、邪恶、种子、人数上限、端口、UPnP、密码等），开服/新建世界不用手敲回车
 - **人数与密码在面板设置**：新建实例向导和 TShock 控制台设置栏可直接填「玩家上限」「进服密码」，开服时自动传给启动菜单
 - **开服自动放行端口**：开服成功后自动在面板本机系统防火墙放行游戏端口（Windows 防火墙 / Linux `ufw` / `firewalld`）
-- **关服自动收回端口**：正常停服、控制台输入 `exit` 或进程异常退出，都会自动删除对应的放行规则
+- **端口对账兜底（1.2.7）**：服务器是被 systemd / 计划任务拉起来的、面板没参与本次开服时，开服钩子不会触发，所以面板启动先对一次表、之后每 2 分钟核对：跑着的本机实例端口没放行就自动补上，规则带 `tshock-panel auto` 注释
+- **关服自动收回端口**：正常停服、控制台输入 `exit` 或进程异常退出，都会自动删除对应的放行规则——只删带自己注释的那几条（IPv4 + IPv6），你手动加的规则不动
+- **定时自动重启（1.2.7）**：设置页可开关、改间隔（默认每 6 小时）、勾「只空服重启」；到点走 REST `/exit` 优雅存档退出再拉起来，不用守着看 CPU 是不是又顶满了
 - **优雅停服**：优先通过 TShock REST 或控制台 stdin 发送 `/exit`，最多等约 20 秒让世界落盘存档，超时再兜底强杀
 - **服务器名跟着世界名走**：启动前自动把 TShock `config.json` 的 `ServerName` 同步成所选世界名并打开 `UseServerName`，客户端服务器列表里显示世界名，不再是一串默认标题
 
@@ -195,7 +197,7 @@
 | --- | --- | --- |
 | Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（约 46.8 MB） | 双击安装，装完自动打开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
 | Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 68.8 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
-| Linux / 云服务器 | [`ServerConsole-Linux-1.2.6.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Linux-1.2.6.tar.gz)（2.6 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
+| Linux / 云服务器 | [`ServerConsole-Linux-1.2.7.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/download/v1.2.7/ServerConsole-Linux-1.2.7.tar.gz)（3.4 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
 
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体，也**不含** `config.json` 和 `data/`（首次运行自动生成）。
 > 想从源码跑：`git clone` 后执行 `node server.js`，Windows 也可以双击 `start.bat`。

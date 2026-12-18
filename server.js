@@ -50,7 +50,7 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.2.6';
+const VERSION = '1.2.7';
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
@@ -150,6 +150,9 @@ function loadConfig() {
   cfg.tshock = Object.assign({ host: '127.0.0.1', restPort: 7878, serverPort: 7777, token: '', mode: 'auto', dir: '' }, cfg.tshock || {});
   cfg.paths = Object.assign({ worlds: '', players: '', plugins: '', backups: path.join(DATA_DIR, 'backups') }, cfg.paths || {});
   cfg.autoBackup = Object.assign({ enabled: true, everyHours: 6, keep: 12 }, cfg.autoBackup || {});
+  // 定时自动重启：长时间跑的 TShock 会劣化（CPU 顶满、握手变慢），到点空服重启一次最省事
+  // idleOnly 默认开：只有没人在线才真重启，有人就往后顺延
+  cfg.autoRestart = Object.assign({ enabled: true, everyHours: 6, idleOnly: true }, cfg.autoRestart || {});
   cfg.ai = Object.assign(
     {
       enabled: false,
@@ -1681,6 +1684,40 @@ function runSystemCmd(file, args, timeout = 8000) {
   });
 }
 
+const FW_COMMENT = 'tshock-panel auto';
+
+/** ufw 现状：哪些端口放行了、哪些规则是面板自己加的（按注释认，别误删用户手动加的） */
+async function ufwSnapshot() {
+  const r = await runSystemCmd('ufw', ['status', 'numbered'], 6000);
+  if (!r.ok) return null;
+  const allowed = new Set();
+  const auto = new Map();
+  for (const line of String(r.out || '').split(/\r?\n/)) {
+    // 形如：[11] 7779/tcp   ALLOW IN  Anywhere  # tshock-panel auto
+    // IPv6 那份尾巴上带 "(v6)"，也要认出来，不然收端口只收 v4 半边
+    const m = line.match(/^\[\s*(\d+)\]\s+(\d+)(?:\/(?:tcp|udp))?\s*(?:\(v6\))?\s+ALLOW\b/i);
+    if (!m) continue;
+    const port = Number(m[2]);
+    allowed.add(port);
+    if (line.includes(FW_COMMENT)) {
+      const list = auto.get(port) || [];
+      list.push(Number(m[1]));
+      auto.set(port, list);
+    }
+  }
+  return { allowed, auto };
+}
+
+/** 按编号删 ufw 规则：编号必须从大到小删，不然删掉一条后面的编号就错位了 */
+async function deleteUfwRules(numbers) {
+  let ok = true;
+  for (const n of numbers.slice().sort((a, b) => b - a)) {
+    const r = await runSystemCmd('ufw', ['--force', 'delete', String(n)], 8000);
+    if (!r.ok) ok = false;
+  }
+  return ok;
+}
+
 /** 开服自动放行游戏端口 / 关服自动收回。只在面板本机有权限改防火墙时生效 */
 async function autoFirewallPort(port, open) {
   const p = Number(port || 0);
@@ -1701,16 +1738,18 @@ async function autoFirewallPort(port, open) {
 
   const ufwVer = await runSystemCmd('ufw', ['--version'], 3000);
   if (ufwVer.ok) {
+    const box = await ufwSnapshot();
     if (open) {
-      const r = await runSystemCmd('ufw', ['allow', p + '/tcp', 'comment', 'tshock-panel auto'], 8000);
+      if (box && box.allowed.has(p)) return { ok: true, changed: false, note: 'ufw 里已经放行 ' + p + '/tcp，不重复加' };
+      const r = await runSystemCmd('ufw', ['allow', p + '/tcp', 'comment', FW_COMMENT], 8000);
       return { ok: r.ok, changed: r.ok, note: r.ok ? 'ufw 已放行 ' + p + '/tcp' : (r.err || 'ufw 放行失败').slice(0, 160) };
     }
-    const chk = await runSystemCmd('ufw', ['status'], 4000);
-    if (!chk.ok) return { ok: false, changed: false, note: (chk.err || 'ufw status 失败').slice(0, 160) };
-    const hasRule = chk.out.split(/\r?\n/).some((l) => new RegExp('(^|\\s)' + p + '(\\s|/)').test(l) && /ALLOW/i.test(l));
-    if (!hasRule) return { ok: true, changed: false, note: '端口 ' + p + ' 本来就没放行' };
-    const r = await runSystemCmd('ufw', ['--force', 'delete', 'allow', p + '/tcp'], 8000);
-    return { ok: r.ok, changed: r.ok, note: r.ok ? 'ufw 已关闭 ' + p + '/tcp' : (r.err || 'ufw 关闭失败').slice(0, 160) };
+    if (!box) return { ok: false, changed: false, note: '读不到 ufw 规则（没权限？）' };
+    if (!box.allowed.has(p)) return { ok: true, changed: false, note: '端口 ' + p + ' 本来就没放行' };
+    const nos = box.auto.get(p) || [];
+    if (!nos.length) return { ok: true, changed: false, note: '端口 ' + p + ' 的规则不是面板加的，保留不动' };
+    const ok = await deleteUfwRules(nos);
+    return { ok, changed: ok, note: ok ? 'ufw 已收回 ' + p + '/tcp' : 'ufw 收回 ' + p + '/tcp 失败' };
   }
 
   const fwd = await runSystemCmd('firewall-cmd', ['--state'], 3000);
@@ -1726,6 +1765,183 @@ async function autoFirewallPort(port, open) {
   }
   return { ok: false, changed: false, note: '没找到 ufw / firewalld' };
 }
+
+/** 端口对账：跑着的本机实例必须放行，停了的把面板加过的规则收回。
+ *  为什么需要这一层：服务器可能是 systemd / 计划任务拉起来的（不是面板自己 spawn 的），
+ *  那种情况下面板的「开服钩子」根本不会触发，端口就一直没放行（1.2.6 的 7779 就是这么丢的）。 */
+let fwReconciling = false;
+async function firewallReconcile(reason) {
+  if (IS_WIN || process.platform !== 'linux') return { ok: false, skipped: true, note: '只有 Linux 需要这么管' };
+  if (fwReconciling) return { ok: false, skipped: true, note: '上一轮还没跑完' };
+  fwReconciling = true;
+  try {
+    const ufwVer = await runSystemCmd('ufw', ['--version'], 3000);
+    if (!ufwVer.ok) return { ok: false, skipped: true, note: '没装 ufw' };
+    const box = await ufwSnapshot();
+    if (!box) return { ok: false, note: '读不到 ufw 规则（没权限？）' };
+    const wanted = new Set();
+    for (const s of config.servers || []) {
+      const host = String(s.host || '127.0.0.1');
+      if (!['127.0.0.1', 'localhost', '::1'].includes(host)) continue;
+      let running = false;
+      try { running = await serverRunningNow(s); } catch { running = false; }
+      if (!running) continue;
+      const p = serverPortOf(s);
+      if (p) wanted.add(p);
+    }
+    const changed = [];
+    for (const p of wanted) {
+      if (box.allowed.has(p)) continue;
+      const r = await runSystemCmd('ufw', ['allow', p + '/tcp', 'comment', FW_COMMENT], 8000);
+      if (r.ok) changed.push('放行 ' + p);
+    }
+    for (const [p, nos] of box.auto) {
+      if (wanted.has(p)) continue;
+      if (await deleteUfwRules(nos)) changed.push('收回 ' + p);
+    }
+    if (changed.length) logLine(`[防火墙] ${reason || '对账'}：${changed.join('，')}`);
+    return { ok: true, wanted: [...wanted], changed };
+  } finally {
+    fwReconciling = false;
+  }
+}
+
+/* 面板起来先对一次表，之后每 2 分钟看一次 */
+setTimeout(() => { firewallReconcile('启动自检').catch(() => {}); }, 6000);
+const FW_TIMER = setInterval(() => { firewallReconcile('定时对账').catch(() => {}); }, 2 * 60 * 1000);
+if (FW_TIMER.unref) FW_TIMER.unref();
+
+/* ---------------------------- 定时自动重启 ---------------------------- */
+const AUTORESTART_STATE = path.join(DATA_DIR, 'autorestart.json');
+function readArState() {
+  try { return JSON.parse(fs.readFileSync(AUTORESTART_STATE, 'utf8')) || {}; } catch { return {}; }
+}
+function writeArState(s) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(AUTORESTART_STATE, JSON.stringify(s, null, 2), 'utf8');
+  } catch { /* 写不进去就下次再说 */ }
+}
+const waitMs = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** REST 问一下在线人数和当前世界；拿不到就返回 null（宁可不重启，也别把人踢下线） */
+async function instanceRuntime(s) {
+  if (!s || s.type === 'vanilla') return null;
+  const token = s.token || config.tshock.token || '';
+  if (!token) return null;
+  try {
+    const rc = new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token });
+    const r = await rc.call('/v2/server/status');
+    if (!r || !r.ok) return null;
+    return { players: Number((r.data && r.data.playercount) || 0), world: String((r.data && r.data.world) || '') };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 重启当前选中的这台服务器。
+ * 流程：确认在跑 → 看在线人数（idleOnly 时有人在就跳过）→ REST /exit 优雅存档退出
+ * → 等它回来（systemd 托管的会自己重启；不是的话面板重新拉起）→ 重新放行端口。
+ */
+async function runAutoRestart(force) {
+  const s = activeServerOf(config);
+  if (!s) return { ok: false, error: '面板里还没有服务器' };
+  if (!(await serverRunningNow(s))) {
+    const prev = readArState();
+    // 到点了可服务器本来就没开：重新开始计时，别每 5 分钟刷一次；手动点的话只记一笔跳过
+    const next = Object.assign({}, prev, { lastSkip: '服务器没在跑', lastSkipAt: Date.now() });
+    if (!force) next.timerFrom = Date.now();
+    writeArState(next);
+    return { ok: false, skipped: true, note: '服务器没在跑，跳过这次' };
+  }
+  const rt = await instanceRuntime(s);
+  const players = rt ? rt.players : null;
+  if (!force && config.autoRestart.idleOnly && players !== 0) {
+    const note = players === null ? '拿不到在线人数（令牌可能失效），先不动' : `还有 ${players} 人在线，等人走光再重启`;
+    writeArState(Object.assign({}, readArState(), { lastSkip: note, lastSkipAt: Date.now() }));
+    return { ok: false, skipped: true, note };
+  }
+
+  const port = serverPortOf(s);
+  const name = s.name || s.id;
+  const worldName = (rt && rt.world) || '';
+  logLine(`[自动重启] ${force ? '手动触发' : '定时到点'}：${name}（端口 ${port}${players ? '，' + players + ' 人在线' : ''}）`);
+
+  let worldBefore = worldName;
+  if (!worldBefore) {
+    try {
+      const st = await proc.status(s.dir || config.tshock.dir || '', {
+        host: s.host || '127.0.0.1',
+        restPort: Number(s.restPort || 7878),
+        serverPort: port,
+        worldsDir: instanceWorldsDir(s),
+      });
+      worldBefore = String((st && st.world) || '');
+    } catch { /* 拿不到就让它自己挑世界里唯一的那个 */ }
+  }
+
+  const stopped = await stopInstance(s, false).catch((err) => ({ ok: false, error: err.message }));
+  // 等它回来：systemd 托管的情况进程会被自己拉起来，就没必要面板再 spawn 一个
+  let back = false;
+  for (let i = 0; i < 60; i++) {
+    await waitMs(1000);
+    if (await serverRunningNow(s)) { back = true; break; }
+  }
+  let launched = null;
+  if (!back) {
+    const dir = s.dir || config.tshock.dir || '';
+    const wdir = instanceWorldsDir(s) || path.join(dir, 'Worlds');
+    try {
+      launched = proc.launch(dir, {
+        port,
+        maxPlayers: Number(s.maxPlayers || 8),
+        password: String(s.serverPassword || ''),
+        worldPath: wdir,
+        worldsDir: wdir,
+        savedir: path.dirname(wdir),
+        world: worldBefore,
+        name,
+        debug: false,
+      });
+    } catch (err) {
+      logLine(`[自动重启] 没起来：${err.message}（${stopped.error || ''}）`);
+      return { ok: false, error: '停掉了但没能重新拉起来：' + err.message };
+    }
+  }
+  await autoFirewallPort(port, true).catch(() => {});
+  const prev = readArState();
+  const now = Date.now();
+  writeArState({
+    lastRestart: now,
+    lastRestartMode: force ? 'manual' : 'auto',
+    timerFrom: now,
+    count: Number(prev.count || 0) + 1,
+    lastSkip: '',
+    lastSkipAt: 0,
+  });
+  logLine(`[自动重启] 完成：${name}${launched ? '（PID ' + launched.pid + '）' : '（被 systemd 自己拉回来了）'}`);
+  return { ok: true, note: `「${name}」已重启`, pid: launched ? launched.pid : 0, viaSystemd: !launched };
+}
+
+/** 每 5 分钟看一次到点没有；没到点什么都不做 */
+async function autoRestartTick() {
+  const c = config.autoRestart || {};
+  if (!c.enabled) return;
+  const st = readArState();
+  const everyMs = Math.max(1, Number(c.everyHours || 6)) * 3600 * 1000;
+  const from = Number(st.timerFrom || st.lastRestart || 0);
+  if (!from) {
+    // 面板刚装上 / 刚升级：从现在开始计时，不要一上来就重启
+    writeArState(Object.assign({}, st, { timerFrom: Date.now() }));
+    return;
+  }
+  if (Date.now() - from < everyMs) return;
+  await runAutoRestart(false);
+}
+setTimeout(() => { autoRestartTick().catch(() => {}); }, 60000);
+const AR_TIMER = setInterval(() => { autoRestartTick().catch(() => {}); }, 5 * 60 * 1000);
+if (AR_TIMER.unref) AR_TIMER.unref();
 
 /** 关服时把当前实例的游戏端口从防火墙收回 */
 async function closeActiveGamePort() {
@@ -2737,6 +2953,42 @@ route('POST', '/api/autobackup', async (req, res) => {
 
   audit(req, 'backup.auto.settings', config.autoBackup, 'ok');
   sendJson(res, 200, { ok: true, settings: config.autoBackup });
+});
+
+/* ---- 定时自动重启：读设置 / 改设置 / 立刻重启一次 ---- */
+route('GET', '/api/autorestart', async (req, res) => {
+  const st = readArState();
+  const everyMs = Math.max(1, Number((config.autoRestart || {}).everyHours || 6)) * 3600 * 1000;
+  const last = Number(st.lastRestart || 0);
+  const from = Number(st.timerFrom || last || 0);
+  sendJson(res, 200, {
+    ok: true,
+    settings: config.autoRestart,
+    lastRestart: last,
+    lastRestartMode: st.lastRestartMode || '',
+    nextAt: from ? from + everyMs : 0,
+    count: Number(st.count || 0),
+    lastSkip: st.lastSkip || '',
+    lastSkipAt: Number(st.lastSkipAt || 0),
+  });
+});
+
+route('POST', '/api/autorestart', async (req, res) => {
+  const body = await readBody(req);
+  if (!config.autoRestart) config.autoRestart = { enabled: true, everyHours: 6, idleOnly: true };
+  if (typeof body.enabled === 'boolean') config.autoRestart.enabled = body.enabled;
+  if (body.everyHours !== undefined) {
+    config.autoRestart.everyHours = Math.min(168, Math.max(1, Number(body.everyHours) || 6));
+  }
+  if (typeof body.idleOnly === 'boolean') config.autoRestart.idleOnly = body.idleOnly;
+  saveConfig();
+  if (body.runNow) {
+    const r = await runAutoRestart(true);
+    audit(req, 'server.autorestart.run', { ok: !!r.ok, pid: r.pid || 0 }, r.ok ? 'ok' : 'warn');
+    return sendJson(res, r.ok ? 200 : 400, Object.assign({ settings: config.autoRestart }, r));
+  }
+  audit(req, 'server.autorestart.settings', config.autoRestart, 'ok');
+  sendJson(res, 200, { ok: true, settings: config.autoRestart });
 });
 
 /* 启动 90 秒后试一次，之后每 10 分钟看一次是否到点 */
