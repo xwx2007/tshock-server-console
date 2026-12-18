@@ -700,6 +700,7 @@ route('GET', '/api/info', async (req, res) => {
     paths: config.paths,
     panelPort: config.panelPort,
     panelHost: config.panelHost,
+    publicHost: config.publicHost || '',
     lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
     pollMs: config.pollMs,
     activeServer: config.activeServer || '',
@@ -1325,6 +1326,7 @@ const GUEST_DENY = new Set([
   '/api/backups/download',
   '/api/fs/list',
   '/api/net/lan',
+  '/api/net/ip',
   '/api/ai/endpoints',
   '/api/update/config'
 ]);
@@ -4858,6 +4860,17 @@ route('GET', '/api/net/lan', async (req, res) => {
     panelUrls,
     tshockBind: String((config.tshock && config.tshock.host) || '127.0.0.1')
   });
+});
+
+/* ---- 公网 IP：给界面「复制 IP」用（结果缓存 5 分钟） ---- */
+route('GET', '/api/net/ip', async (req, res) => {
+  let ip = '';
+  try {
+    ip = await online.publicIp(false);
+  } catch {
+    ip = '';
+  }
+  sendJson(res, 200, { ok: true, ip: ip || '', publicHost: config.publicHost || '' });
 });
 
 /* ---- 联机体检：端口在听没听 / 防火墙放没放 / 是不是云服务器 ---- */
