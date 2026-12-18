@@ -35,20 +35,21 @@
   var ATTRS = ['title', 'placeholder', 'aria-label'];
 
   var touched = [];      // {node, src} 或 {el, attr, src}
-  var suppress = false;  // 自己改 DOM 时不被 MutationObserver 当成外部变化
-  var timer = null;
+  var mo = null;         // MutationObserver
+  var pending = null;    // 待扫描的根节点集合（增量）
+  var flushQueued = false;
 
   var RULES = { tpl: [], prefix: [] };
   var EFFECTIVE = null;   // 合并「回退语言」后的有效字典
   var EFFECTIVE_FOR = '';
 
-  /* 主语言（简中）不翻译；英文只查英文；繁体只查繁体。
-     其余六种语言缺词条时先回退英文，再找不到才保留中文。 */
+  /* 主语言（简中）不翻译；其他语言以自己词库为准，
+     缺词条时回退英文（避免缺翻译时又跳回中文），英文本身直接用自己的。 */
   function effectiveTable() {
     if (lang === 'zh-CN') return null;
     if (EFFECTIVE_FOR === lang) return EFFECTIVE;
     var base = DICT[lang] || {};
-    if (lang === 'zh-TW' || lang === 'en') {
+    if (lang === 'en') {
       EFFECTIVE = base;
     } else {
       var merged = {};
@@ -91,12 +92,12 @@
           src += escRe(parts[i]);
           if (i < ph.length) src += ph[i] === '{n}' ? '(\\d+(?:\\.\\d+)?)' : '([\\s\\S]+?)';
         }
-        try { RULES.tpl.push({ re: new RegExp('^' + src + '$'), val: v, n: ph.length }); } catch (e) {}
+        try { RULES.tpl.push({ re: new RegExp('^' + src + '$'), val: v, n: ph.length, lit: k.replace(/\{n\}|\{s\}/g, '').length }); } catch (e) {}
       } else if (k.charAt(0) === '*') {
         RULES.prefix.push({ k: k.slice(1), val: v });
       }
     });
-    RULES.tpl.sort(function (a, b) { return b.re.source.length - a.re.source.length; });
+    RULES.tpl.sort(function (a, b) { return (b.lit - a.lit) || (b.re.source.length - a.re.source.length); });
     RULES.prefix.sort(function (a, b) { return b.k.length - a.k.length; });
   }
 
@@ -173,8 +174,11 @@
   }
 
   function scanAttrs(root) {
-    if (!root.querySelectorAll) return;
-    var els = root.querySelectorAll('[title],[placeholder],[aria-label]');
+    if (!root) return;
+    var sel = '[title],[placeholder],[aria-label]';
+    var els = root.querySelectorAll ? Array.prototype.slice.call(root.querySelectorAll(sel)) : [];
+    /* 新增的节点本身（如导航按钮/折叠标题）也有 title 等属性，querySelectorAll 不含自身，需单独补上 */
+    if (root.nodeType === 1 && root.matches && root.matches(sel)) els.unshift(root);
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       for (var a = 0; a < ATTRS.length; a++) {
@@ -191,49 +195,124 @@
     }
   }
 
-  /* 改 DOM 期间压住 MutationObserver；MutationObserver 的回调是微任务，
-     在本轮同步代码之后的第一个微任务里触发，所以用 Promise 微任务再放开。 */
-  function silent(fn) {
-    suppress = true;
-    try { fn(); } finally {
-      Promise.resolve().then(function () { suppress = false; });
-    }
-  }
-
   var titleSrc = null;   // <title> 是中文原文，切换语言时要从这里还原
 
+  function pruneTouched() {
+    if (touched.length < 5000) return;
+    var keep = [];
+    for (var i = 0; i < touched.length; i++) {
+      var t = touched[i];
+      if ((t.node && t.node.isConnected) || (t.el && t.el.isConnected)) keep.push(t);
+    }
+    touched = keep;
+  }
+
+  /* 同步整页/子树扫描（启动与切换语言时使用）。
+     扫描会改动 DOM，期间先断掉观察器，扫完再接上，避免自己的改动又触发一轮扫描。 */
   function scan(root) {
     if (!table()) return;
     var target = root && root.nodeType === 1 ? root : document.body;
     if (!target) return;
-    silent(function () {
-      scanText(target);
-      scanAttrs(target);
-      if (target === document.body) {
-        if (titleSrc === null) titleSrc = document.title;
-        var tv = lookup((titleSrc || '').trim());
-        if (tv && tv !== document.title) document.title = tv;
-      }
-    });
+    if (mo) mo.disconnect();
+    scanText(target);
+    scanAttrs(target);
+    if (target === document.body) {
+      if (titleSrc === null) titleSrc = document.title;
+      var tv = lookup((titleSrc || '').trim());
+      if (tv && tv !== document.title) document.title = tv;
+    }
+    pruneTouched();
+    if (mo) startObserver();
   }
 
   function restore() {
-    silent(function () {
-      for (var i = 0; i < touched.length; i++) {
-        var t = touched[i];
-        try {
-          if (t.node) t.node.nodeValue = t.src;
-          else if (t.el) t.el.setAttribute(t.attr, t.src);
-        } catch (e) { /* 节点已被替换，忽略 */ }
-      }
-      touched.length = 0;
-      if (titleSrc !== null) document.title = titleSrc;
-    });
+    for (var i = 0; i < touched.length; i++) {
+      var t = touched[i];
+      try {
+        if (t.node && t.node.isConnected) t.node.nodeValue = t.src;
+        else if (t.el && t.el.isConnected) t.el.setAttribute(t.attr, t.src);
+      } catch (e) { /* 节点已被替换，忽略 */ }
+    }
+    touched = [];
+    if (titleSrc !== null) document.title = titleSrc;
   }
 
   function rescanAll() {
+    if (mo) mo.disconnect();
     restore();
-    scan(document.body);
+    if (lang !== 'zh-CN') scan(document.body);
+    if (mo) startObserver();
+  }
+
+  /* 增量扫描：只处理新插入/改动的节点，不再每次轮询都扫整页；
+     用微任务调度，在浏览器绘制之前完成翻译，不会闪一下中文。 */
+  function queueRoot(root) {
+    if (!root || root.nodeType !== 1) return;
+    if (!pending) pending = new Set();
+    if (pending.size < 120) pending.add(root);
+    else pending.add(document.body); // 改动太多时合并成一次整页扫描
+  }
+
+  function scheduleFlush() {
+    if (flushQueued) return;
+    flushQueued = true;
+    Promise.resolve().then(flushPending);
+  }
+
+  function flushPending() {
+    flushQueued = false;
+    var roots = pending ? Array.from(pending) : [];
+    pending = null;
+    if (!table() || !roots.length) return;
+    /* 去掉被其他待扫根节点包含的子节点，避免重复扫描 */
+    var list = [];
+    for (var i = 0; i < roots.length; i++) {
+      var r = roots[i];
+      if (!r || !r.isConnected) continue;
+      var covered = false;
+      for (var j = 0; j < roots.length; j++) {
+        var o = roots[j];
+        if (o !== r && o && o.contains && o.contains(r)) { covered = true; break; }
+      }
+      if (!covered) list.push(r);
+    }
+    for (var k = 0; k < list.length; k++) {
+      scanText(list[k]);
+      scanAttrs(list[k]);
+    }
+    pruneTouched();
+  }
+
+  function onMutations(muts) {
+    if (lang === 'zh-CN') return;
+    for (var i = 0; i < muts.length; i++) {
+      var m = muts[i];
+      if (m.type === 'childList') {
+        for (var j = 0; j < m.addedNodes.length; j++) {
+          var n = m.addedNodes[j];
+          if (n.nodeType === 1) queueRoot(n);
+          else if (n.nodeType === 3 && n.parentNode && n.parentNode.nodeType === 1) queueRoot(n.parentNode);
+        }
+      } else if (m.type === 'characterData') {
+        if (m.target && m.target.parentNode && m.target.parentNode.nodeType === 1) queueRoot(m.target.parentNode);
+      } else if (m.type === 'attributes') {
+        if (m.target && m.target.nodeType === 1) queueRoot(m.target);
+      }
+    }
+    if (pending && pending.size) {
+      scheduleFlush();
+      if (document.querySelector('#langBtn') === null) buildUI();
+    }
+  }
+
+  function startObserver() {
+    if (!mo) mo = new MutationObserver(onMutations);
+    if (document.body) {
+      mo.observe(document.body, {
+        childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: ATTRS
+      });
+    }
   }
 
   /* ---------- 语言切换 UI ---------- */
@@ -316,16 +395,17 @@
 
   function setLang(code) {
     if (!LANGS.some(function (l) { return l.code === code; })) return;
+    if (mo) mo.disconnect();
     /* 先把 DOM 还原成中文原文，再按新语言扫一遍。
-       顺序不能反：反了就是拿旧语言的文本去查新语言的字典，什么都查不到，
-       所以以前切完语言必须刷新一次才生效。 */
+       顺序不能反：反了就是拿旧语言的文本去查新语言的字典，什么都查不到。 */
     restore();
     lang = code;
     try { localStorage.setItem(STORE_KEY, lang); } catch (e) { /* 隐私模式 */ }
     document.documentElement.lang = lang;
     compileRules();
-    scan(document.body);
+    if (lang !== 'zh-CN') scan(document.body);
     refreshUI();
+    if (mo) startObserver();
     try {
       document.dispatchEvent(new CustomEvent('plaza:lang', { detail: { lang: lang } }));
     } catch (e) { /* 老浏览器 */ }
@@ -342,16 +422,7 @@
     buildUI();
     compileRules();
     if (lang !== 'zh-CN') scan(document.body);
-
-    var mo = new MutationObserver(function () {
-      if (suppress) return;
-      clearTimeout(timer);
-      timer = setTimeout(function () {
-        if (document.querySelector('#langBtn') === null) buildUI();
-        scan(document.body);
-      }, 120);
-    });
-    if (document.body) mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+    startObserver();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

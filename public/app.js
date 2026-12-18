@@ -173,6 +173,112 @@ function promptDialog({ title = '请输入', label = '', value = '', placeholder
   });
 }
 
+/* ---------- 选择文件夹：Windows 用系统对话框，Linux/无桌面用网页目录浏览器 ---------- */
+async function pickFolderSmart(start) {
+  const plat = S.info && S.info.platform;
+  if (plat === 'win32') {
+    try {
+      const r = await api('/api/dialog/pick-folder', { body: { start: start || '' } });
+      if (r && r.ok) return r;
+    } catch (e) {
+      /* 原生对话框失败就退回网页目录浏览器 */
+    }
+  }
+  return await browserPickFolder(start);
+}
+
+function browserPickFolder(start) {
+  return new Promise((resolve) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'modal folder-modal';
+    wrap.innerHTML = `
+      <div class="modal-card folder-card">
+        <h3>选择文件夹</h3>
+        <div class="fb-path mono" id="fbPath">读取中…</div>
+        <div class="fb-inputrow">
+          <input id="fbInput" class="mono" placeholder="输入服务器所在范围内的路径，回车跳转" autocomplete="off" />
+          <button type="button" class="btn small" id="fbGo">前往</button>
+        </div>
+        <div class="mini muted" style="margin:-2px 0 2px">只显示服务器目录所在范围（面板自身目录已隐藏），越界路径会回到服务器目录。</div>
+        <div class="fb-quick" id="fbQuick"></div>
+        <div class="fb-list" id="fbList"><div class="fb-empty muted">读取中…</div></div>
+        <div class="fb-foot">
+          <button type="button" class="btn ghost" id="fbCancel">取消</button>
+          <button type="button" class="btn primary" id="fbPick">选择当前文件夹</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+    let info = null;
+    const q = (sel) => wrap.querySelector(sel);
+    const close = (val) => {
+      wrap.remove();
+      resolve(val || { ok: true, path: '' });
+    };
+    wrap.addEventListener('click', (e) => {
+      if (e.target === wrap) close(null);
+    });
+    q('#fbCancel').onclick = () => close(null);
+    const go = () => {
+      const v = q('#fbInput').value.trim();
+      if (v) load(v);
+    };
+    q('#fbGo').onclick = go;
+    q('#fbInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        go();
+      }
+    });
+    q('#fbPick').onclick = () => {
+      if (info && info.path) close({ ok: true, path: info.path });
+    };
+    q('#fbQuick').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-go]');
+      if (b) load(b.dataset.go);
+    });
+    q('#fbList').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-go]');
+      if (b) load(b.dataset.go);
+    });
+
+    async function load(p) {
+      const list = q('#fbList');
+      list.innerHTML = '<div class="fb-empty muted">读取中…</div>';
+      const r = await api('/api/fs/list?path=' + encodeURIComponent(p || ''));
+      if (!r || !r.ok) {
+        list.innerHTML = `<div class="fb-empty fb-err">${esc((r && r.error) || '读取失败')}</div>`;
+        return;
+      }
+      info = r;
+      q('#fbPath').textContent = r.path;
+      q('#fbInput').value = r.path;
+      const chips = [];
+      if (r.parent) chips.push(`<button type="button" class="fb-chip" data-go="${esc(r.parent)}">⬆ 上一级</button>`);
+      (r.roots || []).forEach((x) => chips.push(`<button type="button" class="fb-chip" data-go="${esc(x)}">${esc(x)}</button>`));
+      if (r.startDir && r.startDir !== r.path) chips.push(`<button type="button" class="fb-chip" data-go="${esc(r.startDir)}">当前服务器目录</button>`);
+      q('#fbQuick').innerHTML = chips.join('');
+      const dirs = r.dirs || [];
+      if (!dirs.length) {
+        list.innerHTML = '<div class="fb-empty muted">下面没有子文件夹，可以直接点「选择当前文件夹」</div>';
+        return;
+      }
+      list.innerHTML = dirs
+        .map(
+          (d) =>
+            `<button type="button" class="fb-item" data-go="${esc(d.path)}">` +
+            `<span class="fb-ico">📁</span><span class="fb-name">${esc(d.name)}</span>` +
+            (d.server ? '<span class="fb-tag">服务端</span>' : '') +
+            `<span class="fb-arrow">›</span></button>`
+        )
+        .join('');
+      if (r.total > dirs.length) {
+        list.insertAdjacentHTML('beforeend', `<div class="fb-empty muted">只显示前 ${dirs.length} 个，共 ${r.total} 个</div>`);
+      }
+    }
+    load(start);
+  });
+}
+
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {} };
   if (opts.body) {
@@ -553,6 +659,82 @@ window.addEventListener('hashchange', () => {
   }
   render();
 });
+/* ---------- 卡片折叠：点卡片标题收起/展开，状态记在 localStorage ---------- */
+const CARD_COLLAPSE_KEY = 'plaza.collapsedCards';
+function cardCollapseMap() {
+  try {
+    const m = JSON.parse(localStorage.getItem(CARD_COLLAPSE_KEY) || '{}');
+    return m && typeof m === 'object' ? m : {};
+  } catch {
+    return {};
+  }
+}
+function cardHeaderEl(card) {
+  for (const el of card.children) {
+    if (el.tagName === 'H3') return el;
+    if (el.classList && el.classList.contains('detect-head')) {
+      const h = el.querySelector('h3');
+      if (h) return h;
+    }
+  }
+  return null;
+}
+function applyCardCollapse() {
+  const map = cardCollapseMap();
+  const route = (typeof S !== 'undefined' && S && S.route) || '';
+  document.querySelectorAll('.card').forEach((card) => {
+    if (card.dataset.cColReady === '1') return;
+    const h3 = cardHeaderEl(card);
+    if (!h3) return;
+    const clone = h3.cloneNode(true);
+    clone.querySelectorAll('.sub').forEach((x) => x.remove());
+    const title = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (!title) return;
+    const key = route + '|' + title;
+    card.dataset.cColReady = '1';
+    card.dataset.cKey = key;
+    h3.classList.add('c-toggle');
+    h3.setAttribute('role', 'button');
+    h3.setAttribute('tabindex', '0');
+    h3.setAttribute('title', '点一下收起 / 展开');
+    if (map[key]) card.classList.add('is-collapsed');
+  });
+}
+let cardColTimer = null;
+function scheduleCardCollapse() {
+  if (cardColTimer) return;
+  cardColTimer = setTimeout(() => {
+    cardColTimer = null;
+    try { applyCardCollapse(); } catch {}
+  }, 60);
+}
+document.addEventListener('click', (e) => {
+  const h3 = e.target && e.target.closest && e.target.closest('h3.c-toggle');
+  if (!h3) return;
+  if (e.target.closest('button,a,input,select,label')) return;
+  const card = h3.closest('.card');
+  if (!card || !card.dataset.cKey) return;
+  const collapsed = card.classList.toggle('is-collapsed');
+  const map = cardCollapseMap();
+  if (collapsed) map[card.dataset.cKey] = 1;
+  else delete map[card.dataset.cKey];
+  try { localStorage.setItem(CARD_COLLAPSE_KEY, JSON.stringify(map)); } catch {}
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const h3 = e.target && e.target.closest && e.target.closest('h3.c-toggle');
+  if (!h3) return;
+  e.preventDefault();
+  h3.click();
+});
+if (typeof MutationObserver === 'function') {
+  try {
+    const cardObs = new MutationObserver(scheduleCardCollapse);
+    cardObs.observe(document.body, { childList: true, subtree: true });
+  } catch {}
+}
+scheduleCardCollapse();
+
 $('#refreshBtn').addEventListener('click', async () => {
   await loadState();
   render();
@@ -2322,6 +2504,16 @@ async function renderWorld(view) {
   const world = S.state.world || {};
   const files = await api('/api/files?kind=worlds');
   const worldFiles = files.ok ? files.files : [];
+  let instData = { active: '', items: [] };
+  try {
+    const ir = await api('/api/world/instances');
+    if (ir.ok && ir.data) instData = ir.data;
+  } catch {}
+  const instItems = instData.items || [];
+  const activeInst = instItems.find((x) => x.isActive) || instItems.find((x) => x.id === instData.active) || null;
+  const otherInsts = instItems.filter((x) => activeInst ? x.id !== activeInst.id : !x.isActive);
+  const activeInstId = activeInst ? activeInst.id : instData.active || '';
+  const activeInstName = activeInst ? activeInst.name : '';
 
   view.innerHTML = `
   ${cmdTargetBar('下面这些命令发给')}
@@ -2367,17 +2559,72 @@ async function renderWorld(view) {
   </div>
 
   <div class="card" style="margin-top:16px">
-    <h3><span class="dot"></span>世界存档 <span class="sub">${esc(files.dir || '未配置目录')}</span></h3>
+    <h3><span class="dot"></span>世界存档 <span class="sub">${activeInstName ? esc(activeInstName) + ' · ' : ''}${esc(files.dir || '未配置目录')}</span></h3>
     <div class="btn-row" style="margin-bottom:12px">
       <button class="btn primary" data-act="save">立即保存世界</button>
       <button class="btn" data-act="backup">备份世界文件</button>
       <button class="btn ghost" id="openSettings">改存档目录</button>
     </div>
-    ${worldFiles.length ? fileTable(worldFiles, 'worlds') : `<div class="empty">没有读到 .wld 文件。<br>把「设置 → 存档目录」指到 Terraria 的 Worlds 文件夹即可。</div>`}
+    ${worldFiles.length ? fileTable(worldFiles, 'worlds') : `<div class="empty">当前实例还没有世界存档。<br>去控制台新建一个，或在下方把其他服务器的地图移入本服。</div>`}
     <div class="note">删世界会连它的 <code>.bak</code> 旧存档一起挪进 <code>data\\recycle\\</code>，不是直接抹掉；服务器正跑着某个世界时，那个世界不让删（先停服）。</div>
+  </div>
+
+  <div class="card" style="margin-top:16px" id="worldClassifyCard">
+    <h3><span class="dot"></span>其他服务器的世界 <span class="sub">可以把地图移到当前实例「${esc(activeInstName || '当前')}」专属使用</span></h3>
+    <div class="note" style="margin-top:0">各实例的世界目录彼此独立，地图文件按实例分类存放，不会混在一起。移入前两边都要先停服，移动会连同 .bak 旧存档一起移走。</div>
+    ${
+      otherInsts.length
+        ? otherInsts
+            .map(
+              (o) => `<div class="world-group" style="margin-top:12px">
+        <div class="wg-head" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px">
+          <b>${esc(o.name || o.id)}</b>
+          <span class="tag">${o.type === 'vanilla' ? '原版' : 'TShock'}</span>
+          ${o.running ? '<span class="pill ok">运行中</span>' : '<span class="pill">未运行</span>'}
+          <span class="mini muted mono">${esc(o.worldsDir || '')}</span>
+        </div>
+        ${
+          o.worlds && o.worlds.length
+            ? `<div class="wmove-list">${o.worlds
+                .map(
+                  (w) => `<div class="wmove-row">
+              <div class="wmove-info">
+                <div class="mono">${esc(w.file)}</div>
+                <div class="mini muted">${fmtSize(w.size)} · ${esc(fmtTime(w.mtime))}</div>
+              </div>
+              <button class="btn small primary" type="button" data-world-move="${esc(w.file)}" data-from="${esc(o.id)}">移入本服</button>
+            </div>`
+                )
+                .join('')}</div>`
+            : '<div class="mini muted">没有世界存档</div>'
+        }
+      </div>`
+            )
+            .join('')
+        : '<div class="mini muted" style="margin-top:8px">没有其他服务器</div>'
+    }
   </div>`;
 
   view.addEventListener('click', async (e) => {
+    const mv = e.target.closest('[data-world-move]');
+    if (mv && activeInstId) {
+      const fromId = mv.dataset.from;
+      const name = mv.dataset.worldMove;
+      const fromInst = otherInsts.find((x) => x.id === fromId);
+      const fromName = fromInst ? fromInst.name || fromInst.id : fromId;
+      const tt = (k) => (window.PlazaI18N && window.PlazaI18N.t ? window.PlazaI18N.t(k) : k);
+      const ok = await confirmDialog({
+        title: tt('移入当前实例？'),
+        body: `<p>${esc(tt('把这个世界移到当前实例：'))} <code>${esc(name)}</code>（${esc(fromName)} → ${esc(activeInstName || activeInstId)}）</p><p class="mini muted">${esc(tt('地图文件会换成当前实例的目录保存，之后只归当前实例使用；两边服务器都要先停止。'))}</p>`,
+        okText: tt('移入本服')
+      });
+      if (!ok) return;
+      const r = await api('/api/world/move', { body: { fromId, toId: activeInstId, name, mode: 'move' } });
+      if (!r.ok) return toast(tt('移不了'), r.error, 'err');
+      toast(tt('已移入'), r.note || `${name} → ${activeInstName || activeInstId}`);
+      setTimeout(() => render(), 300);
+      return;
+    }
     const cmdBtn = e.target.closest('[data-cmd]');
     if (cmdBtn) return doCmd(cmdBtn.dataset.cmd, cmdBtn.textContent.trim());
     const del = e.target.closest('[data-del]');
@@ -3386,7 +3633,7 @@ async function renderConsole(view) {
     <div class="wiz hide" id="srvWizard">
       <div class="wiz-head">
         <span class="wiz-step" data-step="1">1 选类型</span>
-        <span class="wiz-step" data-step="2">2 选版本</span>
+        <span class="wiz-step" data-step="2">2 选目录</span>
         <span class="wiz-step" data-step="3">3 起实例</span>
         <span class="wiz-kind" id="wizKindLabel">TShock</span>
       </div>
@@ -3399,14 +3646,14 @@ async function renderConsole(view) {
       </div>
       <div class="wiz-pane hide" data-pane="2">
         <div class="search-row">
-          <select id="wizLib"><option value="">从服务器库里挑…</option></select>
-          <input id="wizDir" placeholder="或手填服务端目录（含 TShock.Server / TerrariaServer 那层）" autocomplete="off" />
+          <input id="wizDir" placeholder="服务端目录（含 TShock.Server / TerrariaServer 的那层）" autocomplete="off" />
+          <button class="btn small primary" id="wizPick" type="button">选择文件夹</button>
         </div>
         <div class="btn-row">
-          <button class="btn small ghost" id="wizCheck" type="button">体检这个目录</button>
           <button class="btn small ghost" id="wizTo3" type="button">下一步</button>
         </div>
         <div class="mini" id="wizCheckOut"></div>
+        <div class="note">选完目录会自动体检；已导入的版本可以在「服务器库」里看。</div>
       </div>
       <div class="wiz-pane hide" data-pane="3">
         <div class="search-row">
@@ -3414,10 +3661,15 @@ async function renderConsole(view) {
           <input id="wizPort" placeholder="游戏端口（留空自动分配）" autocomplete="off" />
         </div>
         <div class="search-row">
-          <input id="wizWorlds" placeholder="世界目录（留空 = 服务端目录下 Worlds）" autocomplete="off" />
+          <input id="wizWorlds" placeholder="世界目录（留空 = 自动独立目录，实例间地图不混用）" autocomplete="off" />
           <input id="wizHost" placeholder="host（留空 127.0.0.1）" autocomplete="off" />
         </div>
+        <div class="search-row">
+          <input id="wizMaxPlayers" type="number" min="1" max="255" placeholder="玩家上限（留空 16）" autocomplete="off" />
+          <input id="wizPassword" type="password" placeholder="进服密码（留空 = 不设）" autocomplete="new-password" />
+        </div>
         <div class="mini muted" id="wizSummary"></div>
+        <div class="note" style="margin:6px 0">每个实例的世界单独保存；留空会自动建独立目录，不会和别的实例共用地图。</div>
         <div class="btn-row">
           <button class="btn primary" id="wizCreate" type="button">创建实例</button>
           <button class="btn ghost small" id="wizCancel" type="button">取消</button>
@@ -3446,6 +3698,7 @@ async function renderConsole(view) {
     try {
       const qs = active && active.id ? '?id=' + encodeURIComponent(active.id) : '';
       const r = await api('/api/net/check' + qs);
+      if (!document.body.contains(view)) return;
       if (!r.ok) {
         body.innerHTML = `<div class="mini err">${esc(r.error || '体检失败')}</div>`;
         return;
@@ -3578,8 +3831,8 @@ async function renderConsole(view) {
     }
   });
 
-  /* 3 步新建实例向导：选类型 → 选版本（从库里挑 / 手填目录）→ 起实例 */
-  const wiz = { step: 1, kind: 'tshock', libId: '', dir: '' };
+  /* 3 步新建实例向导：选类型 → 选目录 → 起实例 */
+  const wiz = { step: 1, kind: 'tshock', dir: '' };
   const showPane = (n) => {
     wiz.step = n;
     view.querySelectorAll('.wiz-pane').forEach((p) => p.classList.toggle('hide', Number(p.dataset.pane) !== n));
@@ -3587,35 +3840,7 @@ async function renderConsole(view) {
     const lbl = $('#wizKindLabel');
     if (lbl) lbl.textContent = wiz.kind === 'vanilla' ? '原版' : 'TShock';
   };
-  let libItems = [];
-  const fillLib = async () => {
-    try {
-      const r = await api('/api/library');
-      libItems = (r.ok && r.data && r.data.items) || [];
-    } catch {
-      libItems = [];
-    }
-    const sel = $('#wizLib');
-    if (!sel) return;
-    const mine = libItems.filter((x) => x.kind === wiz.kind && x.exists !== false);
-    sel.innerHTML = mine.length
-      ? '<option value="">从服务器库里挑…</option>' +
-        mine
-          .map(
-            (x) =>
-              `<option value="${esc(x.id)}">${esc(x.kind === 'vanilla' ? '原版' : 'TShock')} ${esc(x.version || '未知版本')} · ${esc(x.dir)}${x.refCount ? `（${x.refCount} 个实例在用）` : ''}</option>`
-          )
-          .join('')
-      : '<option value="">库里还没有这类服务端 —— 先去「服务器库」导入或下载</option>';
-    sel.value = '';
-  };
-  const wizDirValue = () => {
-    if (wiz.libId) {
-      const hit = libItems.find((x) => x.id === wiz.libId);
-      if (hit) return hit.dir;
-    }
-    return (($('#wizDir') || {}).value || '').trim();
-  };
+  const wizDirValue = () => (($('#wizDir') || {}).value || '').trim();
   const wizCheckOut = async () => {
     const dir = wizDirValue();
     const box = $('#wizCheckOut');
@@ -3638,10 +3863,6 @@ async function renderConsole(view) {
     return !!info.ok;
   };
 
-  view.addEventListener('change', (e) => {
-    if (e.target.id === 'wizLib') wiz.libId = (e.target.value || '').trim();
-  });
-
   view.addEventListener('click', async (e) => {
     const chip = e.target.closest('[data-srv-id]');
     if (chip) {
@@ -3660,10 +3881,12 @@ async function renderConsole(view) {
       box.classList.toggle('hide');
       if (opening) {
         wiz.kind = 'tshock';
-        wiz.libId = '';
         wiz.dir = '';
+        const inp = $('#wizDir');
+        if (inp) inp.value = '';
+        const out = $('#wizCheckOut');
+        if (out) out.innerHTML = '';
         showPane(1);
-        await fillLib();
       }
       return;
     }
@@ -3674,20 +3897,28 @@ async function renderConsole(view) {
     const wtype = e.target.closest('[data-wtype]');
     if (wtype) {
       wiz.kind = wtype.dataset.wtype === 'vanilla' ? 'vanilla' : 'tshock';
-      wiz.libId = '';
       wiz.dir = '';
       showPane(2);
-      await fillLib();
       return;
     }
-    if (e.target.id === 'wizCheck') {
+    if (e.target.id === 'wizPick') {
+      const btn = e.target;
+      const old = btn.innerHTML;
+      btn.disabled = true;
+      btn.textContent = '选择中…';
+      const r = await pickFolderSmart(($('#wizDir') || {}).value || '');
+      btn.disabled = false;
+      btn.innerHTML = old;
+      if (!r || !r.ok) return toast('选择失败', (r && r.error) || '', 'err');
+      if (!r.path) return;
+      const inp = $('#wizDir');
+      if (inp) inp.value = r.path;
       await wizCheckOut();
       return;
     }
     if (e.target.id === 'wizTo3') {
       const pass = await wizCheckOut();
       if (!pass) return toast('先过体检', '这个目录还不能起实例，按上面的红项修一下', 'err');
-      wiz.libId = (($('#wizLib') || {}).value || '').trim();
       const sum = $('#wizSummary');
       if (sum) {
         sum.textContent = `目录 ${wizDirValue()} · ${wiz.kind === 'vanilla' ? '原版' : 'TShock'} · 端口留空就自动分配`;
@@ -3704,12 +3935,14 @@ async function renderConsole(view) {
       const payload = {
         type: wiz.kind,
         kind: wiz.kind,
-        libraryId: wiz.libId || (($('#wizLib') || {}).value || '').trim(),
         dir: wizDirValue(),
         name: (($('#wizName') || {}).value || '').trim(),
         worldsDir: (($('#wizWorlds') || {}).value || '').trim(),
-        host: (($('#wizHost') || {}).value || '').trim()
+        host: (($('#wizHost') || {}).value || '').trim(),
+        serverPassword: (($('#wizPassword') || {}).value || '')
       };
+      const mp = Number((($('#wizMaxPlayers') || {}).value || '').trim());
+      if (mp) payload.maxPlayers = mp;
       const p = Number((($('#wizPort') || {}).value || '').trim());
       if (p) {
         if (wiz.kind === 'vanilla') payload.port = p;
@@ -3783,10 +4016,11 @@ async function renderLibrary(view) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
   const rowOf = (x) => `
-    <div class="lib-row" data-lib="${esc(x.id)}">
+    <div class="lib-row" data-lib="${esc(x.id)}" data-name="${esc(x.name || '')}">
       <div class="lib-head">
         <span class="lib-tag ${x.kind === 'vanilla' ? 'v' : 't'}">${x.kind === 'vanilla' ? '原版' : 'TShock'}</span>
-        <b class="lib-ver">${esc(x.version || '未知版本')}</b>
+        <b class="lib-ver">${esc(x.name || x.version || '未命名')}</b>
+        ${x.name && x.version ? `<span class="lib-tag" title="识别出的版本号">v${esc(x.version)}</span>` : ''}
         ${x.running ? '<span class="lib-tag run">运行中</span>' : ''}
         ${x.refCount ? `<span class="lib-tag ref">${x.refCount} 个实例在用</span>` : '<span class="lib-tag free">没实例引用</span>'}
         ${x.exists === false ? '<span class="lib-tag bad">目录不见了</span>' : ''}
@@ -3796,6 +4030,7 @@ async function renderLibrary(view) {
         x.refNames && x.refNames.length ? ' · ' + esc(x.refNames.join('、')) : ''
       }</div>
       <div class="btn-row">
+        <button class="btn small ghost" data-act="rename" type="button">改名</button>
         <button class="btn small ghost" data-act="redetect" type="button">重新识别</button>
         <button class="btn small ghost" data-act="reveal" type="button">打开目录</button>
         <button class="btn small ghost danger" data-act="remove" type="button" ${x.refCount ? 'disabled title="还有实例在用，先删实例"' : ''}>移出库</button>
@@ -3867,6 +4102,22 @@ async function renderLibrary(view) {
         const r = await api('/api/library/reveal', { body: { id } });
         if (!r.ok) return toast('打不开', r.error, 'err');
         toast('已打开', r.data.dir);
+        return;
+      }
+      if (kind === 'rename') {
+        const oldName = (box && box.dataset.name) || '';
+        const name = await promptDialog({
+          title: '给服务器库条目改名',
+          label: '显示名称（只改面板里显示的名字，不动文件夹）',
+          value: oldName,
+          placeholder: '例如：TShock 1.4.6.2 主服',
+          okText: '保存'
+        });
+        if (!name) return;
+        const r = await api('/api/library/rename', { body: { id, name } });
+        if (!r.ok) return toast('改名失败', r.error, 'err');
+        toast('已改名', name);
+        render();
         return;
       }
       if (kind === 'redetect') {
@@ -3981,11 +4232,18 @@ async function renderTshockConsole(view) {
     <div class="kv-grid" id="procInfo"><div class="info">读取中…</div></div>
     <div id="procHintBox"></div>
     <div class="search-row" style="margin-top:12px">
+      <input id="srvMaxPlayers" type="number" min="1" max="255" placeholder="玩家上限（如 19）" title="玩家上限" autocomplete="off" />
+      <input id="srvPassword" type="password" placeholder="进服密码（留空不设）" title="进服密码" autocomplete="new-password" />
+      <button class="btn small primary" id="srvSaveCfg" type="button">保存</button>
+    </div>
+    <div class="mini muted" id="srvCfgHint" style="margin-top:4px">启动时面板会自动填人数、端口和密码，不用手动在控制台输入。</div>
+    <div class="search-row" style="margin-top:10px">
       <select id="srvWorld" title="启动哪个世界">
         <option value="">（还没有世界）</option>
       </select>
       <button class="btn primary" id="procLaunch">启动选中世界</button>
     </div>
+    <div class="mini muted" id="worldScopeHint" style="margin-top:6px"></div>
     <div class="btn-row" style="margin-top:8px">
       <button class="btn ghost" id="procWindow">开黑窗口（手动敲菜单）</button>
       <button class="btn ghost" id="procStop">停止</button>
@@ -4102,6 +4360,10 @@ async function renderTshockConsole(view) {
     <div class="note">危险命令（/off、/su、/sudo）也能在这里执行，但面板不会拦你——这是你自己服务器的控制台。</div>
   </div>`;
 
+  let cfgDirty = false;
+  view.addEventListener('input', (e) => {
+    if (e.target && (e.target.id === 'srvMaxPlayers' || e.target.id === 'srvPassword')) cfgDirty = true;
+  });
   const renderProc = (d) => {
     const box = $('#procInfo');
     if (!box) return;
@@ -4120,13 +4382,23 @@ async function renderTshockConsole(view) {
       <div><span class="k">状态</span><span class="v">${tag} ${d.pids && d.pids.length ? `PID ${d.pids.join(', ')}${d.managed ? '（面板托管）' : ''}` : ''}</span></div>
       ${gen}
       <div><span class="k">已运行</span><span class="v">${up}</span></div>
-      <div><span class="k">7777 端口</span><span class="v">${d.serverPortOpen ? '在听（能进游戏）' : '没在听'}</span></div>
-      <div><span class="k">7878 REST</span><span class="v">${d.restPortOpen ? '在听（面板能连）' : '没在听'}</span></div>
+      <div><span class="k">${esc(d.serverPort || 7777)} 端口</span><span class="v">${d.serverPortOpen ? '在听（能进游戏）' : '没在听'}</span></div>
+      <div><span class="k">${esc(d.restPort || 7878)} REST</span><span class="v">${d.restPortOpen ? '在听（面板能连）' : '没在听'}</span></div>
       <div><span class="k">世界存档</span><span class="v">${d.worlds ? `${d.worlds} 个：${esc((d.worldList || []).slice(0, 4).map((w) => w.name).join('、'))}` : '还没有'}</span></div>
+      <div><span class="k">世界目录</span><span class="v mono">${esc(d.worldsDir || '未设置')}</span></div>
       <div><span class="k">终端</span><span class="v">${d.winpty ? 'winpty（能替你应答菜单、能发命令）' : '普通管道（不能应答菜单，只能看日志）'}</span></div>
       <div><span class="k">服务器目录</span><span class="v mono">${esc(d.dir || '未设置')}</span></div>`;
+    const scope = $('#worldScopeHint');
+    if (scope) {
+      const nm = d.instanceName || d.instanceId || '当前实例';
+      scope.innerHTML = `<span>当前实例「${esc(nm)}」的世界单独存放，不会和其他服的存档混用</span> · <a href="#/world">去世界页分类/移入 →</a>`;
+    }
     const hb = $('#procHintBox');
     if (hb) hb.innerHTML = procHint(d);
+    const mpEl = $('#srvMaxPlayers');
+    if (mpEl && !cfgDirty) mpEl.value = d.maxPlayers || 16;
+    const pwEl = $('#srvPassword');
+    if (pwEl && !cfgDirty) pwEl.value = d.serverPassword || '';
   };
 
   const createWorld = async () => {
@@ -4171,6 +4443,7 @@ async function renderTshockConsole(view) {
 
   const loadLog = async () => {
     const r = await api(`/api/server/proc/log?since=${srvSeq}`);
+    if (!document.body.contains(view)) return;
     if (!r.ok || !r.data) return;
     const { lines, seq } = r.data;
     if (srvSeq === 0 && lines.length) {
@@ -4202,6 +4475,7 @@ async function renderTshockConsole(view) {
     } catch {
       r = { ok: false, error: 'fetch failed' };
     }
+    if (!document.body.contains(view)) return;
     if (!r.ok) {
       renderProc(null);
       return;
@@ -4297,6 +4571,7 @@ async function renderTshockConsole(view) {
     } catch {
       return;
     }
+    if (!document.body.contains(view)) return;
     if (!r.ok) {
       box.innerHTML = `<div class="info">${esc(r.error || '读不到准入设置')}</div>`;
       return;
@@ -4439,6 +4714,20 @@ async function renderTshockConsole(view) {
       srvWrite(`[面板] ${r.ok ? r.note : '✗ ' + r.error}`, r.ok ? 'cmd' : 'err');
       setTimeout(loadProc, 1500);
       setTimeout(loadLog, 1500);
+    }
+    if (e.target.id === 'srvSaveCfg') {
+      const sid = (S.info && S.info.activeServer) || '';
+      if (!sid) return;
+      const mpEl = $('#srvMaxPlayers');
+      const pwEl = $('#srvPassword');
+      const n = Number(String((mpEl && mpEl.value) || '').trim() || '16');
+      if (!Number.isInteger(n) || n < 1 || n > 255) return toast('人数不对', '玩家上限填 1 到 255 的整数', 'err');
+      const r = await api('/api/servers/update', { body: { id: sid, maxPlayers: n, serverPassword: (pwEl && pwEl.value) || '' } });
+      if (!r.ok) return toast('保存失败', r.error, 'err');
+      cfgDirty = false;
+      toast('开服设置已保存', '下次启动自动用面板里的人数、端口和密码');
+      loadProc();
+      return;
     }
     if (e.target.id === 'procRefresh') loadProc();
     if (e.target.id === 'wCreate') await createWorld();
@@ -5135,7 +5424,7 @@ async function renderSettings(view) {
   view.innerHTML = `
   <div id="detectBox"></div>
   <div class="card">
-    <h3><span class="dot"></span>接入真实服务器 <span class="sub">三步，不用手改 config</span></h3>
+    <h3><span class="dot"></span>接入当前服务器 <span class="sub">改目录 / 开 REST / 换令牌（新建实例去「总控制台」）</span></h3>
     <div class="steps">
       <div class="step">
         <b>1 · 找到服务器目录</b>
@@ -5144,7 +5433,7 @@ async function renderSettings(view) {
           <button class="btn primary" id="tsBrowse"><span class="btn-ic">${icon('folderOpen')}</span>选择文件夹</button>
           <button class="btn" id="tsDetect">检测</button>
         </div>
-        <div id="tsDirResult" class="mini muted" style="margin-top:8px">点「选择文件夹」直接从系统的选择窗口里挑，选完会自动检测；也可以手动粘路径。</div>
+        <div id="tsDirResult" class="mini muted" style="margin-top:8px">点「选择文件夹」在目录列表里选，选完会自动检测；也可以手动粘路径。</div>
       </div>
       <div class="step">
         <b>2 · 打开 REST 接口</b>
@@ -5163,7 +5452,7 @@ async function renderSettings(view) {
           <button class="btn primary" id="tsConnect">连接并保存</button>
           <button class="btn ghost" id="useDemo">切回演示模式</button>
         </div>
-        <div class="note">令牌只在本次服务器进程有效，重启服务器后失效，回来点一次「连接并保存」就行。要长期免重连，把令牌抄到 <code>tshock/config.json</code> 的 <code>ApplicationRestTokens</code>。</div>
+        <div class="note">令牌只在本次服务器进程有效，重启服务器后失效，回来点一次「连接并保存」就行。要长期免重连，把令牌抄到 tshock/config.json 的 ApplicationRestTokens。</div>
       </div>
     </div>
   </div>
@@ -5298,10 +5587,10 @@ async function renderSettings(view) {
       const old = pick.textContent;
       pick.disabled = true;
       pick.textContent = '选…';
-      const r = await api('/api/dialog/pick-folder', { body: { start: (input && input.value) || '' } });
+      const r = await pickFolderSmart((input && input.value) || '');
       pick.disabled = false;
       pick.textContent = old;
-      if (!r.ok) return toast('打不开选择窗口', r.error, 'err');
+      if (!r || !r.ok) return toast('选择失败', (r && r.error) || '', 'err');
       if (!r.path) return;
       if (input) input.value = r.path;
       toast('已选中', '记得点下面「保存目录」才会生效');
@@ -5311,15 +5600,15 @@ async function renderSettings(view) {
     if (browse) {
       const old = browse.innerHTML;
       browse.disabled = true;
-      browse.innerHTML = '等你在窗口里挑…';
+      browse.innerHTML = '选择中…';
       const box = $('#tsDirResult');
-      if (box) box.innerHTML = '<span style="color:#c9a227">已经弹出系统选择窗口了，去桌面上那个「选择文件夹」窗口里挑，挑完这里会自动填。</span>';
-      const r = await api('/api/dialog/pick-folder', { body: { start: ($('#tsDir') || {}).value || '' } });
+      if (box) box.innerHTML = '<span style="color:#c9a227">正在打开文件夹列表…</span>';
+      const r = await pickFolderSmart(($('#tsDir') || {}).value || '');
       browse.disabled = false;
       browse.innerHTML = old;
-      if (!r.ok) {
-        if (box) box.innerHTML = `<span style="color:#d9534f">${esc(r.error)}</span>`;
-        return toast('打不开选择窗口', r.error, 'err');
+      if (!r || !r.ok) {
+        if (box) box.innerHTML = `<span style="color:#d9534f">${esc((r && r.error) || '读取目录失败')}</span>`;
+        return toast('选择失败', (r && r.error) || '', 'err');
       }
       if (!r.path) {
         if (box) box.textContent = '取消了，目录没变。也可以手动粘路径再点检测。';
@@ -5944,11 +6233,11 @@ function bindWizard() {
       return;
     }
     if (act === 'browse') {
-      const r = await api('/api/dialog/pick-folder', { body: { start: WIZ.tsDir || '' } });
-      if (r.ok && r.path) {
+      const r = await pickFolderSmart(WIZ.tsDir || '');
+      if (r && r.ok && r.path) {
         WIZ.tsDir = r.path;
         paintWizard();
-      } else if (r.ok === false) toast('打不开选择窗口', r.error || '', 'err');
+      } else if (r && r.ok === false) toast('选择失败', r.error || '', 'err');
       return;
     }
     if (act === 'scan') {

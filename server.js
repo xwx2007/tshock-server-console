@@ -49,7 +49,7 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
@@ -197,8 +197,9 @@ function loadConfig() {
   // 多服务器：servers[] 是权威清单，tshock/vanilla 两段只是「当前选中那条」的投影，
   // 这样原来那 100 多处 config.tshock / config.vanilla 的引用一行都不用改。
   const migrated = migrateServers(cfg);
+  const dirsChanged = ensureInstanceWorldDirs(cfg);
   applyActiveServer(cfg);
-  if (fresh || migrated) fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+  if (fresh || migrated || dirsChanged) fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
   return cfg;
 }
 
@@ -243,6 +244,52 @@ function activeServerOf(cfg) {
   return list.find((s) => s.id === cfg.activeServer) || list[0] || null;
 }
 
+/** 实例自己的世界存档目录（实际的 Worlds 文件夹，里面放 .wld）。
+ *  多实例共用一套服务端文件时，每个实例各用各的 Worlds，地图不会混。
+ *  s.worldsDir 兼容两种写法：写到 Worlds 这一层，或者写到上一级（自动补 /Worlds）。 */
+function normalizeWorldsDir(dir) {
+  let raw = String(dir || '').trim();
+  if (!raw) return '';
+  raw = raw.replace(/[\\/]+$/, '');
+  const abs = path.isAbsolute(raw) ? raw : path.resolve(ROOT, raw);
+  return /[\\/]Worlds$/i.test(abs) ? abs : path.join(abs, 'Worlds');
+}
+function instanceWorldsDir(s) {
+  if (!s) return '';
+  return normalizeWorldsDir(s.worldsDir) || (s.dir ? path.join(s.dir, 'Worlds') : '');
+}
+function instanceSaveDir(s) {
+  const wd = instanceWorldsDir(s);
+  return wd ? path.dirname(wd) : '';
+}
+function ensureInstanceWorldDirs(cfg) {
+  let changed = false;
+  const legacyUsed = new Set();
+  for (const s of cfg.servers || []) {
+    if (!s.dir) continue;
+    const key = path.resolve(s.dir);
+    let wd = normalizeWorldsDir(s.worldsDir);
+    if (!wd) {
+      if (!legacyUsed.has(key)) {
+        // 原来就在用服务端目录下 Worlds 的那台（老实例）继续用原目录，保证旧地图不丢
+        wd = path.join(key, 'Worlds');
+      } else if (s.type !== 'vanilla') {
+        // 同一套服务端文件再开实例：自动分到 data/instances/<id>/Worlds，地图互不混用
+        wd = path.join(DATA_DIR, 'instances', s.id, 'Worlds');
+      } else {
+        // 原版服暂不支持分目录（serverconfig 固定读 Worlds），沿用原目录
+        wd = path.join(key, 'Worlds');
+      }
+    }
+    if (String(s.worldsDir || '') !== wd) { s.worldsDir = wd; changed = true; }
+    legacyUsed.add(key);
+    if (s.type !== 'vanilla') {
+      try { fs.mkdirSync(wd, { recursive: true }); } catch {}
+    }
+  }
+  return changed;
+}
+
 /** 把「当前选中那条」投影进 tshock / vanilla 两段 */
 function applyActiveServer(cfg) {
   const s = activeServerOf(cfg);
@@ -261,10 +308,10 @@ function applyActiveServer(cfg) {
     cfg.tshock.token = s.token || '';
     if (s.dir) {
       cfg.tshock.dir = s.dir;
-      cfg.paths.worlds = path.join(s.dir, 'Worlds');
       cfg.paths.plugins = path.join(s.dir, 'ServerPlugins');
     }
   }
+  if (s.dir || s.worldsDir) cfg.paths.worlds = instanceWorldsDir(s);
 }
 
 let config = loadConfig();
@@ -304,6 +351,10 @@ function syncActiveServer(cfg) {
     s.restPort = cfg.tshock.restPort;
     s.token = cfg.tshock.token;
     s.dir = cfg.tshock.dir;
+  }
+  if (cfg.paths && cfg.paths.worlds) {
+    const wd = normalizeWorldsDir(cfg.paths.worlds);
+    if (wd && wd !== s.worldsDir) s.worldsDir = wd;
   }
 }
 
@@ -618,6 +669,7 @@ route('GET', '/api/info', async (req, res) => {
   sendJson(res, 200, {
     ok: true,
     version: VERSION,
+    platform: process.platform,
     needsLogin: passwordOn() && !session,
     passwordEnabled: passwordOn(),
     mode: currentMode(),
@@ -645,6 +697,7 @@ route('GET', '/api/info', async (req, res) => {
       restPort: s.type === 'vanilla' ? 0 : Number(s.restPort || 7878),
       host: s.host || '127.0.0.1',
       active: s.id === config.activeServer,
+      worldsDir: instanceWorldsDir(s),
     }))
   });
 }, { auth: false });
@@ -696,7 +749,7 @@ route('GET', '/api/servers', async (req, res) => {
         libraryId: s.libraryId || '',
         version: lib ? lib.version : '',
         sharedDir: !!(s.dir && (config.servers || []).filter((o) => o.dir && path.resolve(o.dir) === path.resolve(s.dir)).length > 1),
-        worldsDir: s.worldsDir || '',
+        worldsDir: instanceWorldsDir(s),
       };
     })
   );
@@ -763,8 +816,16 @@ route('POST', '/api/servers/add', async (req, res) => {
     });
   }
 
-  // 每个实例的世界/配置目录独立；留空 = 就用服务端目录里的 Worlds（老行为）
-  const worldsDir = String(body.worldsDir || '').trim();
+  // 每个实例的世界目录独立：留空时新实例默认放到 data/instances/<id>/Worlds，
+  // 即使引用同一套服务端文件也不会跟别的实例共用地图；手动填写则按填的目录用。
+  const worldsDir = body.worldsDir
+    ? normalizeWorldsDir(body.worldsDir)
+    : type === 'vanilla'
+      ? ''
+      : path.join(DATA_DIR, 'instances', id, 'Worlds');
+  if (worldsDir) {
+    try { fs.mkdirSync(worldsDir, { recursive: true }); } catch {}
+  }
   const item =
     type === 'vanilla'
       ? {
@@ -787,6 +848,8 @@ route('POST', '/api/servers/add', async (req, res) => {
           serverPort: port,
           restPort: Number(body.restPort || 0) || port + 100,
           token: String(body.token || '').trim() || (lib ? config.tshock.token || '' : ''),
+          maxPlayers: Math.min(255, Math.max(1, Number(body.maxPlayers || 16) || 16)),
+          serverPassword: String(body.serverPassword || '').slice(0, 64),
           dir,
           libraryId: lib ? lib.id : '',
           worldsDir,
@@ -795,6 +858,29 @@ route('POST', '/api/servers/add', async (req, res) => {
   saveConfig();
   audit(req, 'servers.add', { id, type, dir, port, lib: lib ? lib.id : '' }, 'ok');
   sendJson(res, 200, { ok: true, data: { id, type, port, item } });
+});
+
+route('POST', '/api/servers/update', async (req, res) => {
+  const body = await readBody(req);
+  const s = (config.servers || []).find((x) => x.id === String(body.id || ''));
+  if (!s) return sendJson(res, 404, { ok: false, error: '面板里没有这个实例' });
+  if (s.type !== 'tshock') return sendJson(res, 400, { ok: false, error: '原版实例暂不支持在面板里改开服人数/密码' });
+  if (body.maxPlayers !== undefined) {
+    const n = Number(body.maxPlayers);
+    if (!Number.isInteger(n) || n < 1 || n > 255) {
+      return sendJson(res, 400, { ok: false, error: '玩家上限要填 1 到 255 之间的整数' });
+    }
+    s.maxPlayers = n;
+  }
+  if (body.serverPassword !== undefined) {
+    s.serverPassword = String(body.serverPassword || '').slice(0, 64);
+  }
+  saveConfig();
+  audit(req, 'servers.update', { id: s.id, maxPlayers: s.maxPlayers, hasPassword: !!s.serverPassword }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: { id: s.id, maxPlayers: Number(s.maxPlayers || 16), serverPassword: String(s.serverPassword || '') },
+  });
 });
 
 route('POST', '/api/servers/remove', async (req, res) => {
@@ -932,6 +1018,16 @@ route('POST', '/api/library/redetect', async (req, res) => {
   const body = await readBody(req);
   const it = await library.redetect(String(body.id || ''));
   if (!it) return sendJson(res, 404, { ok: false, error: '没有这条库记录' });
+  sendJson(res, 200, { ok: true, data: it });
+});
+
+route('POST', '/api/library/rename', async (req, res) => {
+  const body = await readBody(req);
+  const id = String(body.id || '');
+  const raw = String(body.name == null ? '' : body.name).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40);
+  const it = library.rename(id, raw);
+  if (!it) return sendJson(res, 404, { ok: false, error: '没有这条库记录' });
+  audit(req, 'library.rename', { id, name: raw }, 'ok');
   sendJson(res, 200, { ok: true, data: it });
 });
 
@@ -1306,46 +1402,159 @@ route('GET', '/api/server/rules', async (req, res) => {
 
 route('GET', '/api/server/proc', async (req, res) => {
   const dir = config.tshock.dir || '';
+  const act = activeServerOf(config);
+  const worldsDir = instanceWorldsDir(act) || config.paths.worlds || (dir ? path.join(dir, 'Worlds') : '');
   const st = await proc.status(dir, {
     host: config.tshock.host || '127.0.0.1',
     restPort: Number(config.tshock.restPort || 7878),
     serverPort: Number(config.tshock.serverPort || 7777),
+    worldsDir,
   });
+  st.instanceId = act ? act.id : '';
+  st.instanceName = act ? act.name || act.id : '';
+  st.maxPlayers = Number((act && act.maxPlayers) || 16);
+  st.serverPassword = String((act && act.serverPassword) || '');
   sendJson(res, 200, { ok: true, data: st, mode: currentMode() });
 });
 
 route('GET', '/api/server/proc/files', async (req, res) => {
+  const act = activeServerOf(config);
   const dir = config.tshock.dir || '';
-  const worldsDir = config.paths.worlds || (dir ? path.join(dir, 'Worlds') : '');
+  const worldsDir = instanceWorldsDir(act) || config.paths.worlds || (dir ? path.join(dir, 'Worlds') : '');
   const list = worldsDir ? store.listFiles(worldsDir, store.WORLD_EXT) : { exists: false, files: [] };
   sendJson(res, 200, { ok: true, data: { worldsDir, worlds: list.files } });
+});
+
+/** 启动前把 TShock 的 REST 端口对齐到当前实例配置（共用一份服务端目录时端口按当前实例生效） */
+function syncTshockRestPort(dir, port) {
+  try {
+    const p = path.join(dir, 'tshock', 'config.json');
+    if (!fs.existsSync(p)) return;
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const cfg = j.Settings || j;
+    const want = Number(port || 7878);
+    if (cfg.RestApiEnabled === true && Number(cfg.RestApiPort) === want) return;
+    fs.copyFileSync(p, p + '.bak-panel');
+    cfg.RestApiEnabled = true;
+    cfg.RestApiPort = want;
+    fs.writeFileSync(p, JSON.stringify(j, null, 2), 'utf8');
+  } catch { /* 配置改不动不影响起服，面板会提示连不上 REST */ }
+}
+
+/** 执行一个系统命令（不抛异常），给防火墙自动放行/关闭用 */
+function runSystemCmd(file, args, timeout = 8000) {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout }, (err, stdout, stderr) => {
+      resolve({
+        ok: !err,
+        out: String(stdout || '').trim(),
+        err: String(stderr || '').trim() || (err ? err.message : ''),
+      });
+    });
+  });
+}
+
+/** 开服自动放行游戏端口 / 关服自动收回。只在面板本机有权限改防火墙时生效 */
+async function autoFirewallPort(port, open) {
+  const p = Number(port || 0);
+  if (!p) return { ok: false, changed: false, note: '没有游戏端口' };
+  if (IS_WIN) {
+    if (open) {
+      try {
+        const r = await online.openPorts([p]);
+        return { ok: !!r.ok, changed: !!r.ok, note: (r && r.note) || '' };
+      } catch (err) {
+        return { ok: false, changed: false, note: err.message };
+      }
+    }
+    const r = await runSystemCmd('netsh', ['advfirewall', 'firewall', 'delete', 'rule', 'name=TerrariaServerConsole-' + p], 6000);
+    return { ok: r.ok, changed: r.ok, note: r.ok ? 'Windows 防火墙规则已移除' : '没有找到对应规则' };
+  }
+  if (process.platform !== 'linux') return { ok: false, changed: false, note: '当前系统不支持自动改防火墙' };
+
+  const ufwVer = await runSystemCmd('ufw', ['--version'], 3000);
+  if (ufwVer.ok) {
+    if (open) {
+      const r = await runSystemCmd('ufw', ['allow', p + '/tcp', 'comment', 'tshock-panel auto'], 8000);
+      return { ok: r.ok, changed: r.ok, note: r.ok ? 'ufw 已放行 ' + p + '/tcp' : (r.err || 'ufw 放行失败').slice(0, 160) };
+    }
+    const chk = await runSystemCmd('ufw', ['status'], 4000);
+    if (!chk.ok) return { ok: false, changed: false, note: (chk.err || 'ufw status 失败').slice(0, 160) };
+    const hasRule = chk.out.split(/\r?\n/).some((l) => new RegExp('(^|\\s)' + p + '(\\s|/)').test(l) && /ALLOW/i.test(l));
+    if (!hasRule) return { ok: true, changed: false, note: '端口 ' + p + ' 本来就没放行' };
+    const r = await runSystemCmd('ufw', ['--force', 'delete', 'allow', p + '/tcp'], 8000);
+    return { ok: r.ok, changed: r.ok, note: r.ok ? 'ufw 已关闭 ' + p + '/tcp' : (r.err || 'ufw 关闭失败').slice(0, 160) };
+  }
+
+  const fwd = await runSystemCmd('firewall-cmd', ['--state'], 3000);
+  if (fwd.ok) {
+    if (open) {
+      const r = await runSystemCmd('firewall-cmd', ['--permanent', '--add-port=' + p + '/tcp'], 8000);
+      if (r.ok) await runSystemCmd('firewall-cmd', ['--reload'], 8000);
+      return { ok: r.ok, changed: r.ok, note: r.ok ? 'firewalld 已放行 ' + p + '/tcp' : 'firewalld 放行失败' };
+    }
+    const r = await runSystemCmd('firewall-cmd', ['--permanent', '--remove-port=' + p + '/tcp'], 8000);
+    if (r.ok) await runSystemCmd('firewall-cmd', ['--reload'], 8000);
+    return { ok: r.ok, changed: r.ok, note: r.ok ? 'firewalld 已关闭 ' + p + '/tcp' : 'firewalld 关闭失败' };
+  }
+  return { ok: false, changed: false, note: '没找到 ufw / firewalld' };
+}
+
+/** 关服时把当前实例的游戏端口从防火墙收回 */
+async function closeActiveGamePort() {
+  const act = activeServerOf(config) || {};
+  const p = Number(act.type === 'vanilla' ? act.port || 7778 : act.serverPort || config.tshock.serverPort || 7777);
+  const r = await autoFirewallPort(p, false).catch((err) => ({ ok: false, changed: false, note: err.message }));
+  if (r && r.ok && r.changed) logLine(`[防火墙] 关服自动关闭端口 ${p}：${r.note}`);
+  return r;
+}
+
+/* 面板拉起的服务器进程退出（正常退出 / 强杀 / 控制台敲 exit）都会触发，自动收回端口 */
+proc.onExit((info) => {
+  const p = Number((info && info.port) || 0);
+  if (!p) return;
+  autoFirewallPort(p, false)
+    .then((r) => {
+      if (r && r.ok && r.changed) logLine(`[防火墙] 服务器已退出，自动关闭端口 ${p}：${r.note}`);
+    })
+    .catch(() => {});
 });
 
 route('POST', '/api/server/proc/launch', async (req, res) => {
   const body = await readBody(req);
   const dir = body.dir || config.tshock.dir || '';
   const creating = !!body.createWorld;
+  const act = activeServerOf(config);
+  const worldsDir = instanceWorldsDir(act) || path.join(dir, 'Worlds');
+  const savedir = path.dirname(worldsDir);
   const st = await proc.status(dir, {
     host: config.tshock.host || '127.0.0.1',
     restPort: Number(config.tshock.restPort || 7878),
     serverPort: Number(config.tshock.serverPort || 7777),
+    worldsDir,
   });
   if (st.running) {
     return sendJson(res, 409, {
       ok: false,
-      error: '服务器已经在跑了，别再开一个（会抢 7777 端口）。要换世界先点「停止」。',
+      error: `服务器已经在跑了，别再开一个（会抢 ${Number(config.tshock.serverPort || 7777)} 端口）。要换世界先点「停止」。`,
       code: 'RUNNING',
     });
   }
   try {
     const name = String(body.name || '').trim();
-    const act = activeServerOf(config);
+    syncTshockRestPort(dir, config.tshock.restPort || 7878);
+    const wantMax = body.maxPlayers !== undefined ? Number(body.maxPlayers) : Number((act && act.maxPlayers) || 16);
+    const maxPlayers = Number.isInteger(wantMax) && wantMax >= 1 && wantMax <= 255 ? wantMax : 16;
+    const serverPassword = body.password !== undefined ? String(body.password) : String((act && act.serverPassword) || '');
     const r = proc.launch(dir, {
       port: Number(config.tshock.serverPort || 7777),
-      maxPlayers: Number(body.maxPlayers || 8),
-      worldPath: config.paths.worlds || path.join(dir, 'Worlds'),
-      savedir: act && act.worldsDir ? act.worldsDir : '',
+      maxPlayers,
+      password: serverPassword,
+      worldPath: worldsDir,
+      worldsDir,
+      savedir,
       createWorld: creating,
+      world: String(body.world || '').trim(),
       size: Number(body.size || 2),
       diff: Number(body.diff || 1),
       evil: Number(body.evil || 2),
@@ -1356,19 +1565,25 @@ route('POST', '/api/server/proc/launch', async (req, res) => {
     });
     config.tshock.dir = dir;
     saveConfig();
+    // 开服自动放行游戏端口（关服时由退出回调 / stop 路由自动收回）
+    const gamePort = Number(config.tshock.serverPort || 7777);
+    const fw = await autoFirewallPort(gamePort, true);
+    if (fw.ok) logLine(`[防火墙] 开服自动放行端口 ${gamePort}：${fw.note}`);
+    else logLine(`[防火墙] 自动放行端口 ${gamePort} 失败：${fw.note}`);
     // 服务器起来后 7878 才可用，令牌又随进程重建，所以隔一会儿自动续几张试试
     [8000, 18000, 32000, 50000].forEach((ms) => {
       setTimeout(() => {
         autoRefreshToken().catch(() => {});
       }, ms);
     });
-    audit(req, 'server.proc.launch', { dir, pid: r.pid, creating }, 'ok');
+    audit(req, 'server.proc.launch', { dir, pid: r.pid, creating, fw: fw.ok }, fw.ok ? 'ok' : 'warn');
+    const fwNote = fw.ok ? `；已自动放行端口 ${gamePort}/tcp` : `；端口自动放行失败（${fw.note}）`;
     sendJson(res, 200, {
       ok: true,
-      data: r,
-      note: creating
+      data: Object.assign({ firewall: fw }, r),
+      note: (creating
         ? `开始生成世界「${name || 'Terraria'}」（PID ${r.pid}）。面板会自动替你回答菜单，进度打在下面的服务器输出里。中小世界通常几十秒到两分钟。`
-        : `已启动（PID ${r.pid}），服务器输出会实时打到下面的窗口。等它把世界载完、7878 起来，面板就能连了。`,
+        : `已启动（PID ${r.pid}），服务器输出会实时打到下面的窗口。等它把世界载完、7878 起来，面板就能连了。`) + fwNote,
     });
   } catch (err) {
     audit(req, 'server.proc.launch', { dir, code: err.code || '' }, err.message);
@@ -1416,43 +1631,62 @@ route('POST', '/api/server/proc/window', async (req, res) => {
 route('POST', '/api/server/proc/stop', async (req, res) => {
   const body = await readBody(req);
   const force = !!body.force;
-  // 先试优雅：REST 发 exit（它会先存档再关）
-  if (!force && config.tshock.token) {
-    const r = await callTs('/v3/server/rawcmd', { cmd: 'exit' }).catch(() => ({ ok: false }));
-    if (r && r.ok) {
-      // 坑：TShock 收到 exit 后有时会退回「选世界」菜单，进程不退、7878 还占着，
-      // 下次启动就会被端口冲突挡住。所以必须确认进程真没了，没退就强杀。
-      // 正常 exit 一秒内就退了，所以前 6 秒密查（400ms），不行再补两次慢查。
+  if (!force) {
+    // 先试优雅关闭：优先 REST 发 /exit；没有 REST 令牌时，如果进程是面板拉起的，直接往控制台写 /exit
+    let gracefulVia = '';
+    if (config.tshock.token) {
+      const r = await callTs('/v3/server/rawcmd', { cmd: '/exit' }).catch(() => ({ ok: false }));
+      if (r && r.ok) gracefulVia = 'rest';
+    }
+    if (!gracefulVia) {
+      try {
+        const st = await proc.status(body.dir || config.tshock.dir || '');
+        if (st.managed && st.running && proc.sendInput('/exit')) gracefulVia = 'stdin';
+      } catch { /* 没接管进程就走强杀 */ }
+    }
+    if (gracefulVia) {
+      // 确认进程真的退了：正常 /exit 会先存档再退出，一秒内一般就没了；没退再强杀
       let left = 0;
-      const waits = [400, 400, 400, 400, 400, 400, 500, 600, 800, 1000];
+      const waits = Array(25).fill(800);
       for (const w of waits) {
         await new Promise((done) => setTimeout(done, w));
         left = (await proc.listProcs()).length;
         if (!left) break;
       }
       if (!left) {
-        audit(req, 'server.proc.stop', { via: 'rest' }, 'ok');
+        await closeActiveGamePort();
+        audit(req, 'server.proc.stop', { via: gracefulVia }, 'ok');
         return sendJson(res, 200, {
           ok: true,
-          data: { via: 'rest', forced: false },
-          note: '服务器已关闭，世界已存档',
+          data: { via: gracefulVia, forced: false },
+          note: '服务器已关闭，世界已存档，端口已自动关闭',
         });
       }
       const kr = await proc.killAll();
-      audit(req, 'server.proc.stop', { via: 'rest+kill', left: left }, 'forced');
+      for (let i = 0; i < 12; i++) {
+        await new Promise((done) => setTimeout(done, 300));
+        if (!(await proc.listProcs()).length) break;
+      }
+      await closeActiveGamePort();
+      audit(req, 'server.proc.stop', { via: gracefulVia + '+kill', left: left }, 'forced');
       return sendJson(res, 200, {
         ok: true,
-        data: Object.assign({ via: 'rest+kill', forced: true }, kr),
-        note: '它没自己退出（停在菜单里占着端口），已强制结束',
+        data: Object.assign({ via: gracefulVia + '+kill', forced: true }, kr),
+        note: '它没自己退出（停在菜单里占着端口），已强制结束，端口已自动关闭',
       });
     }
   }
   const r = await proc.killAll();
+  for (let i = 0; i < 12; i++) {
+    await new Promise((done) => setTimeout(done, 300));
+    if (!(await proc.listProcs()).length) break;
+  }
+  await closeActiveGamePort();
   audit(req, 'server.proc.stop', { via: 'kill', ...r }, r.killed.length ? 'ok' : 'none');
   sendJson(res, 200, {
     ok: true,
     data: r,
-    note: r.found.length ? `已强制结束 ${r.killed.length} 个进程` : '本来就没在跑，没找到 TShock.Server.exe',
+    note: (r.found.length ? `已强制结束 ${r.killed.length} 个进程，端口已自动关闭` : '本来就没在跑，没找到 TShock.Server.exe，端口已确认关闭'),
   });
 });
 
@@ -1669,7 +1903,8 @@ route('POST', '/api/files/delete', async (req, res) => {
     const st = await proc.status(config.tshock.dir || '', {
       host: config.tshock.host || '127.0.0.1',
       restPort: Number(config.tshock.restPort || 7878),
-      serverPort: Number(config.tshock.serverPort || 7777)
+      serverPort: Number(config.tshock.serverPort || 7777),
+      worldsDir: instanceWorldsDir(activeServerOf(config)) || config.paths.worlds || ''
     });
     if (st.running) {
       const cur = String(st.worldFile || '').split(/[\\/]/).pop();
@@ -1719,6 +1954,132 @@ route('POST', '/api/files/delete', async (req, res) => {
   }
   audit(req, 'file.delete', { kind, name, moved }, 'ok');
   sendJson(res, 200, { ok: true, moved, trash: trashDir });
+});
+
+/* ---- 多实例世界分类：列出每个实例自己的世界、把世界移到当前实例 ---- */
+
+function serverPortOf(s) {
+  return s && s.type === 'vanilla' ? Number(s.port || 7778) : Number((s && s.serverPort) || 7777);
+}
+async function serverRunningNow(s) {
+  if (!s) return false;
+  if (await probeServerPort(s.host || '127.0.0.1', serverPortOf(s))) return true;
+  if (s.type === 'vanilla') return false;
+  // 进程已拉起但还没开始监听端口时也算在跑（例如停在选世界菜单）
+  try { return (await proc.listProcs()).length > 0; } catch { return false; }
+}
+
+route('GET', '/api/world/instances', async (req, res) => {
+  const activeId = config.activeServer || '';
+  const list = config.servers || [];
+  const items = await Promise.all(
+    list.map(async (s) => {
+      const worldsDir = instanceWorldsDir(s);
+      let worlds = [];
+      try {
+        worlds = (store.listFiles(worldsDir, store.WORLD_EXT).files || []).map((f) => ({
+          ...f,
+          file: f.name,
+          name: f.name.replace(/\.wld$/i, ''),
+        }));
+      } catch {}
+      return {
+        id: s.id,
+        name: s.name || s.id,
+        type: s.type === 'vanilla' ? 'vanilla' : 'tshock',
+        port: serverPortOf(s),
+        running: await serverRunningNow(s),
+        isActive: s.id === activeId,
+        worldsDir,
+        worlds,
+      };
+    })
+  );
+  sendJson(res, 200, { ok: true, data: { active: activeId, items } });
+});
+
+route('POST', '/api/world/move', async (req, res) => {
+  const body = await readBody(req);
+  const list = config.servers || [];
+  const from = list.find((x) => x.id === String(body.fromId || ''));
+  const to = list.find((x) => x.id === String(body.toId || ''));
+  if (!from || !to) return sendJson(res, 404, { ok: false, error: '找不到源实例或目标实例' });
+  if (from.id === to.id) return sendJson(res, 400, { ok: false, error: '源实例和目标实例是同一台' });
+  let name = String(body.name || '').trim();
+  if (name && !/\.wld$/i.test(name)) name += '.wld';
+  if (!/^[^\\/:*?"<>|]+\.wld$/i.test(name) || name.includes('..')) {
+    return sendJson(res, 400, { ok: false, error: '世界文件名不合法' });
+  }
+  const srcDir = instanceWorldsDir(from);
+  const dstDir = instanceWorldsDir(to);
+  if (!srcDir || !dstDir) return sendJson(res, 400, { ok: false, error: '实例还没有世界目录' });
+  if (path.resolve(srcDir) === path.resolve(dstDir)) {
+    return sendJson(res, 409, { ok: false, error: '两台实例用的是同一个世界目录，不需要移动；先给它们分不同目录' });
+  }
+  if (!fs.existsSync(path.join(srcDir, name))) return sendJson(res, 404, { ok: false, error: '源实例里没有这个世界：' + name });
+  if (await serverRunningNow(from)) {
+    return sendJson(res, 409, { ok: false, error: `「${from.name || from.id}」正在运行，先停止它再移世界（运行中移走地图会写入冲突）` });
+  }
+  if (await serverRunningNow(to)) {
+    return sendJson(res, 409, { ok: false, error: `「${to.name || to.id}」正在运行，先停止它再移世界（避免正在加载的地图被覆盖）` });
+  }
+  if (from.type === 'vanilla' || to.type === 'vanilla') {
+    if (vanilla.alive()) return sendJson(res, 409, { ok: false, error: '原版服正在运行，先停止原版服再移世界' });
+  }
+  if (from.type === 'vanilla' && config.vanilla.dir === from.dir) {
+    // 不拦，原版服停止后可以移出
+  }
+  let srcFiles = [];
+  try {
+    srcFiles = fs.readdirSync(srcDir).filter((f) => {
+      const lf = f.toLowerCase(), ln = name.toLowerCase();
+      return lf === ln || lf.startsWith(ln + '.bak');
+    });
+  } catch (err) {
+    return sendJson(res, 500, { ok: false, error: '读源世界目录失败：' + err.message });
+  }
+  let existingDst = [];
+  try {
+    existingDst = fs.readdirSync(dstDir).filter((f) => {
+      const lf = f.toLowerCase(), ln = name.toLowerCase();
+      return lf === ln || lf.startsWith(ln + '.bak');
+    });
+  } catch {}
+  if (existingDst.length) {
+    return sendJson(res, 409, { ok: false, error: `「${to.name || to.id}」里已经有同名世界 ${name}，先在那边改个名或删掉再移` });
+  }
+  try { fs.mkdirSync(dstDir, { recursive: true }); } catch (err) {
+    return sendJson(res, 500, { ok: false, error: '建目标世界目录失败：' + err.message });
+  }
+  const mode = body.mode === 'copy' ? 'copy' : 'move';
+  const done = [];
+  for (const f of srcFiles) {
+    const src = path.join(srcDir, f);
+    const dst = path.join(dstDir, f);
+    try {
+      if (mode === 'copy') {
+        fs.copyFileSync(src, dst);
+      } else {
+        try {
+          fs.renameSync(src, dst);
+        } catch (err) {
+          // 跨分区/跨盘符：复制后删源
+          fs.copyFileSync(src, dst);
+          fs.unlinkSync(src);
+        }
+      }
+      done.push(f);
+    } catch (err) {
+      audit(req, 'world.move', { fromId: from.id, toId: to.id, name, mode, done }, err.message);
+      return sendJson(res, 500, { ok: false, error: `${f} ${mode === 'copy' ? '复制' : '移动'}失败：${err.message}（已处理：${done.join('、') || '无'}）`, data: { files: done } });
+    }
+  }
+  audit(req, 'world.move', { fromId: from.id, toId: to.id, name, mode, files: done }, 'ok');
+  sendJson(res, 200, {
+    ok: true,
+    data: { fromId: from.id, toId: to.id, name, mode, files: done },
+    note: `${mode === 'copy' ? '复制' : '移入'}成功：${name} 现在归「${to.name || to.id}」使用（含 ${done.length} 个文件）`,
+  });
 });
 
 /* ---- 备份 ---- */
@@ -2182,6 +2543,129 @@ route('POST', '/api/dialog/pick-folder', async (req, res) => {
   const r = await dialog.pickFolder({ data: DATA_DIR }, start);
   audit(req, 'dialog.pickFolder', { picked: r.path || '' }, r.ok ? 'ok' : 'fail');
   sendJson(res, r.ok ? 200 : 500, r);
+});
+
+/* ---- 网页版目录浏览器（Linux / 无图形界面服务器上选文件夹，代替 zenity） ---- */
+/* ---- 目录浏览器可见范围：只开放服务器目录所在的父目录，并排除面板自身目录 ---- */
+function fsReal(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+function fsBrowseRoots() {
+  const set = new Set();
+  const addParent = (dir) => {
+    if (!dir) return;
+    try {
+      const abs = fsReal(String(dir));
+      const parent = path.dirname(abs);
+      if (parent && parent !== path.dirname(parent)) set.add(fsReal(parent));
+    } catch {}
+  };
+  for (const s of config.servers || []) addParent(s.dir);
+  if (config.tshock && config.tshock.dir) addParent(config.tshock.dir);
+  if (config.vanilla && config.vanilla.dir) addParent(config.vanilla.dir);
+  try {
+    const l = library.list();
+    for (const it of (Array.isArray(l) ? l : (l && l.items) || [])) addParent(it.dir);
+  } catch {}
+  if (!set.size) set.add(fsReal(process.platform === 'win32' ? 'C:\\' : '/opt'));
+  return [...set].filter((r) => {
+    try {
+      return fs.statSync(r).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+function fsInPanelDir(p, roots) {
+  const panel = fsReal(ROOT);
+  const rel = path.relative(panel, p);
+  if (rel === '' || (rel && !rel.startsWith('..') && !path.isAbsolute(rel))) return true;
+  return (roots || []).some((r) => r === panel);
+}
+function fsPathAllowed(p, roots) {
+  if (fsInPanelDir(p, roots)) return false;
+  for (const r of roots) {
+    if (p === r) return true;
+    const rel = path.relative(r, p);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return true;
+  }
+  return false;
+}
+
+route('GET', '/api/fs/list', async (req, res, url) => {
+  const roots = fsBrowseRoots();
+  const startRaw = (config.tshock && config.tshock.dir) || (config.servers && config.servers[0] && config.servers[0].dir) || '';
+  const startDir = startRaw && fsPathAllowed(fsReal(startRaw), roots) ? fsReal(startRaw) : roots[0] || '/';
+  const raw0 = String(url.searchParams.get('path') || '').trim();
+  let raw = raw0 || startDir;
+  if (raw === '~') raw = os.homedir();
+  else if (raw.startsWith('~/')) raw = path.join(os.homedir(), raw.slice(2));
+  if (!path.isAbsolute(raw)) raw = '/' + raw;
+  let p = path.resolve(raw);
+  for (let i = 0; i < 40; i++) {
+    try {
+      if (fs.statSync(p).isDirectory()) break;
+    } catch {}
+    const up = path.dirname(p);
+    if (up === p) break;
+    p = up;
+  }
+  // 只允许落在服务器目录所在范围内，且不能进面板自己的目录（里面有配置和密码）；越界就回到起点
+  p = fsReal(p);
+  if (!fsPathAllowed(p, roots)) p = startDir;
+  const parentRaw = path.dirname(p);
+  const parent = parentRaw !== p && fsPathAllowed(fsReal(parentRaw), roots) ? fsReal(parentRaw) : '';
+  let ents = [];
+  try {
+    ents = fs.readdirSync(p, { withFileTypes: true });
+  } catch (e) {
+    return sendJson(res, 200, {
+      ok: false,
+      error: '读不了这个目录：' + e.message,
+      path: p,
+      parent,
+      dirs: [],
+      roots,
+      startDir
+    });
+  }
+  const dirs = [];
+  for (const d of ents) {
+    if (d.name.startsWith('.') || d.isSymbolicLink()) continue;
+    if (!d.isDirectory()) continue;
+    const full = path.join(p, d.name);
+    const realFull = fsReal(full);
+    if (!fsPathAllowed(realFull, roots)) continue;
+    dirs.push({ name: d.name, path: full, server: false });
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true, sensitivity: 'base' }));
+  for (const d of dirs.slice(0, 120)) {
+    try {
+      const names = fs.readdirSync(d.path);
+      d.server = names.some(
+        (n) =>
+          /^TShock\.Server\.(exe|dll|bin|sh)$/i.test(n) ||
+          /^TerrariaServer(\.bin\.x86_64|\.exe)?$/i.test(n) ||
+          n === 'tshock'
+      );
+    } catch {
+      d.server = false;
+    }
+  }
+  const cap = 400;
+  sendJson(res, 200, {
+    ok: true,
+    path: p,
+    parent,
+    dirs: dirs.slice(0, cap),
+    total: dirs.length,
+    roots,
+    startDir
+  });
 });
 
 /* ---- 原版服（Terraria 1.4.6+ 官方跨平台）：TShock 跟不上版本时的第二条腿 ---- */
@@ -2695,16 +3179,17 @@ async function procStatusNow() {
     host: config.tshock.host || '127.0.0.1',
     restPort: Number(config.tshock.restPort || 7878),
     serverPort: Number(config.tshock.serverPort || 7777),
+    worldsDir: instanceWorldsDir(activeServerOf(config)) || config.paths.worlds || (dir ? path.join(dir, 'Worlds') : ''),
   });
 }
 
 /** 优雅停服 → 查进程 → 强杀。抽出来给路由和 AI 共用。 */
 async function stopServerProc(force) {
   if (!force && config.tshock.token) {
-    const r = await callTs('/v3/server/rawcmd', { cmd: 'exit' }).catch(() => ({ ok: false }));
+    const r = await callTs('/v3/server/rawcmd', { cmd: '/exit' }).catch(() => ({ ok: false }));
     if (r && r.ok) {
       let left = 0;
-      const waits = [400, 400, 400, 400, 400, 400, 500, 600, 800, 1000];
+      const waits = Array(25).fill(800);
       for (const w of waits) {
         await new Promise((done) => setTimeout(done, w));
         left = (await proc.listProcs()).length;
@@ -2900,10 +3385,14 @@ function agentTools() {
           if (worlds.length > 1) return { ok: false, error: '有多个世界，得指定一个：' + worlds.map((w) => w.name).join('、') };
           world = worlds[0].name;
         }
+        const act = activeServerOf(config);
+        const wdir = instanceWorldsDir(act) || worldsDirOf();
         const r = proc.launch(dir, {
           port: Number(config.tshock.serverPort || 7777),
           maxPlayers: 8,
-          worldPath: worldsDirOf(),
+          worldPath: wdir,
+          worldsDir: wdir,
+          savedir: path.dirname(wdir),
           world,
           debug: false,
         });
@@ -2940,10 +3429,14 @@ function agentTools() {
         const st = await procStatusNow();
         if (st.running) return { ok: false, error: '服务器在跑，先 server_stop 再建世界' };
         const name = String(a.name || 'Terraria').replace(/[\\/:*?"<>|]/g, '').trim() || 'Terraria';
+        const act = activeServerOf(config);
+        const wdir = instanceWorldsDir(act) || worldsDirOf();
         const r = proc.launch(dir, {
           port: Number(config.tshock.serverPort || 7777),
           maxPlayers: 8,
-          worldPath: worldsDirOf(),
+          worldPath: wdir,
+          worldsDir: wdir,
+          savedir: path.dirname(wdir),
           createWorld: true,
           size: Number(a.size || 2),
           diff: Number(a.difficulty || 1),
@@ -3945,7 +4438,7 @@ route('GET', '/api/diag/export', async (req, res) => {
 /* ---- 更新检查（静默，不弹窗） ---- */
 
 route('GET', '/api/update/check', async (req, res) => {
-  const force = qs(req, 'force') === '1';
+  const force = new URL(req.url, 'http://localhost').searchParams.get('force') === '1';
   const r = await updater.check(config.update.feed, VERSION, { force });
   sendJson(res, 200, Object.assign({ ok: true }, r));
 });
@@ -4557,10 +5050,14 @@ function serveStatic(req, res, pathname) {
       return;
     }
     const ext = path.extname(full).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-store, no-cache, must-revalidate'
-    });
+    const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=86400' };
+    if ((req.headers['accept-encoding']||'').includes('gzip') && data.length > 1024) {
+      headers['Content-Encoding'] = 'gzip';
+      res.writeHead(200, headers);
+      return res.end(require('zlib').gzipSync(data));
+    }
+    res.writeHead(200, headers);
     res.end(data);
   });
 }

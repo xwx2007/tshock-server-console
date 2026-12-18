@@ -111,6 +111,7 @@
   }
 
   function place(el) {
+    if (!tip) return;
     const pad = 6;
     const r = el.getBoundingClientRect();
     const top = Math.max(0, r.top - pad);
@@ -170,6 +171,7 @@
   }
 
   function go(i, dir) {
+    if (!tip || !steps.length) return;
     const step = dir === -1 ? -1 : 1;
     if (i < 0) i = 0;
     if (i > steps.length - 1) i = steps.length - 1;
@@ -188,6 +190,7 @@
     tip.querySelector('#tourPrev').style.visibility = idx === 0 ? 'hidden' : 'visible';
     tip.querySelector('#tourNext').textContent = idx === steps.length - 1 ? '开始用' : '下一步';
     maybeOpenNav(el, () => {
+      if (!tip) return;
       const r = el.getBoundingClientRect();
       if (r.top < 40 || r.bottom > window.innerHeight - 40) {
         try {
@@ -197,7 +200,7 @@
         }
       }
       // 等滚动/重排落地再定位
-      setTimeout(() => place(el), 60);
+      setTimeout(() => { if (tip) place(el); }, 60);
     });
   }
 
@@ -274,7 +277,7 @@
     document.addEventListener('keydown', onKey);
     go(0, 1);
     // 页面懒加载的元素（体检条）晚一点到位，重算两次
-    setTimeout(() => go(idx, 1), 800);
+    setTimeout(() => { if (tip) go(idx, 1); }, 800);
   }
 
   window.PlazaTour = {
