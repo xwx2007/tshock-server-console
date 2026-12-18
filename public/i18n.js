@@ -26,6 +26,36 @@
   var DICT = window.PlazaI18N_DICT || {};
   window.PlazaI18N_DICT = DICT;
 
+  /* 语言包懒加载：简中是原文，不需要任何字典；切到其他语言时才按序加载。
+     以前 index.html 一次性 defer 全部 14 个语言包（约 1.15MB），简中用户全浪费。 */
+  var DICT_FILES = [
+    '/i18n-a.js?v=1','/i18n-b.js?v=1','/i18n-c.js?v=1','/i18n-d.js?v=1',
+    '/i18n-e.js?v=1','/i18n-f.js?v=1','/i18n-g.js?v=1','/i18n-h.js?v=1',
+    '/i18n-i.js?v=1','/i18n-j.js?v=2','/i18n-k.js?v=4','/i18n-l.js?v=2',
+    '/i18n-m.js?v=2','/i18n-n.js?v=3'
+  ];
+  var dictsLoaded = false;
+  var dictsLoading = null;
+  function loadDicts() {
+    if (dictsLoaded) return Promise.resolve();
+    if (dictsLoading) return dictsLoading;
+    dictsLoading = DICT_FILES.reduce(function (chain, src) {
+      return chain.then(function () {
+        return new Promise(function (resolve) {
+          var sc = document.createElement('script');
+          sc.src = src;
+          sc.onload = resolve;
+          sc.onerror = resolve;
+          document.head.appendChild(sc);
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      dictsLoaded = true;
+      EFFECTIVE = null; EFFECTIVE_FOR = '';
+    });
+    return dictsLoading;
+  }
+
   var lang = 'zh-CN';
   try { lang = localStorage.getItem(STORE_KEY) || 'zh-CN'; } catch (e) { lang = 'zh-CN'; }
   if (!LANGS.some(function (l) { return l.code === lang; })) lang = 'zh-CN';
@@ -395,6 +425,10 @@
 
   function setLang(code) {
     if (!LANGS.some(function (l) { return l.code === code; })) return;
+    if (code !== 'zh-CN' && !dictsLoaded) {
+      loadDicts().then(function () { setLang(code); });
+      return;
+    }
     if (mo) mo.disconnect();
     /* 先把 DOM 还原成中文原文，再按新语言扫一遍。
        顺序不能反：反了就是拿旧语言的文本去查新语言的字典，什么都查不到。 */
@@ -420,8 +454,16 @@
   function boot() {
     document.documentElement.lang = lang;
     buildUI();
-    compileRules();
-    if (lang !== 'zh-CN') scan(document.body);
+    if (lang !== 'zh-CN' && !dictsLoaded) {
+      loadDicts().then(function () {
+        compileRules();
+        scan(document.body);
+        refreshUI();
+      });
+    } else {
+      compileRules();
+      if (lang !== 'zh-CN') scan(document.body);
+    }
     startObserver();
   }
 

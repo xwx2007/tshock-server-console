@@ -7,7 +7,7 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const S = {
   info: null,
   state: null,
-  route: 'plaza',
+  route: 'console',
   timer: null,
   invPlayer: null,
   groupSelected: null,
@@ -21,10 +21,9 @@ const S = {
 /* 导航分 6 组：一级入口数控制在 7 以内，14 个页面全部下沉进组，
    路由 id 一个没改，所以老书签和内部跳转都还能用。 */
 const NAV = [
-  { id: 'plaza', title: '开服台', sub: '服务器状态与快捷操作', ico: 'home' },
+  { id: 'console', title: '总控制台', sub: '多服切换 · 状态 / 命令 / 进程 / 世界', ico: 'console' },
   { group: '服务器' },
   { id: 'world', title: '世界', sub: '时间 / 事件 / 存档', ico: 'world' },
-  { id: 'console', title: '总控制台', sub: '多服切换 · 命令 / 进程 / 世界', ico: 'console' },
   { id: 'library', title: '服务器库', sub: '多版本服务端文件 · 扫描 / 导入 / 下载', ico: 'files' },
   { group: '玩家' },
   { id: 'players', title: '在线玩家', sub: '在线状态与操作', ico: 'players' },
@@ -286,19 +285,28 @@ async function api(path, opts = {}) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
-  let res;
-  try {
-    res = await fetch(path, init);
-  } catch (err) {
-    // 面板自己没起来 / 被关了，是 fetch 直接挂，不是服务器的问题
-    return { ok: false, error: '连不上面板后端（127.0.0.1:8791） —— 可能面板被关掉了，双击 start.bat 重新打开' };
+  // GET 瞬时 502/503/504（面板重启时反代回 HTML）自动重试，写操作不重试
+  const attempts = init.method === 'GET' ? 3 : 1;
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 700 * i));
+    let res;
+    try {
+      res = await fetch(path, init);
+    } catch (err) {
+      lastErr = { ok: false, error: '连不上面板后端（127.0.0.1:8791），可能面板被关掉了' };
+      continue;
+    }
+    if (res.status === 401) {
+      showLogin();
+      return { ok: false, error: '登录已过期，请重新输入面板密码', needLogin: true };
+    }
+    const data = await res.json().catch(() => null);
+    if (data) return data;
+    lastErr = { ok: false, error: `返回内容解析失败（HTTP ${res.status}）` };
+    if (![502, 503, 504].includes(res.status)) return lastErr;
   }
-  if (res.status === 401) {
-    showLogin();
-    return { ok: false, error: '登录已过期，请重新输入面板密码', needLogin: true };
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `返回内容解析失败（HTTP ${res.status}）` }));
-  return data;
+  return lastErr || { ok: false, error: '请求失败' };
 }
 
 /* ------------------------------ 骨架 ------------------------------ */
@@ -351,7 +359,7 @@ async function boot() {
       last = '';
     }
     const valid = !!last && NAV.some((n) => n.id === last);
-    location.hash = '#/' + (valid && !(S.edition === 'lite' && last === 'chat') ? last : 'plaza');
+    location.hash = '#/' + (valid && !(S.edition === 'lite' && last === 'chat') ? last : 'console');
   }
   render();
   startPolling();
@@ -421,8 +429,8 @@ function renderNav() {
         ? '<div class="nav-sep"></div>'
         : `<a class="nav-item" data-route="${n.id}" href="#/${n.id}" title="${esc(n.title)}"><span class="ico">${icon(n.ico)}</span><span>${n.title}</span></a>`
     ).join('');
-  const active = (location.hash || '#/plaza').replace('#/', '').split('?')[0] || 'plaza';
-  S.route = nav.some((n) => n.id === active) ? active : 'plaza';
+  const active = (location.hash || '#/console').replace('#/', '').split('?')[0] || 'console';
+  S.route = nav.some((n) => n.id === active) ? active : 'console';
   $$('.nav-item').forEach((a) => a.classList.toggle('active', a.dataset.route === S.route));
   const meta = nav.find((n) => n.id === S.route) || nav[0];
   $('#pageTitle').textContent = meta.title;
@@ -440,9 +448,14 @@ function renderNav() {
       scope.classList.remove('gold');
     }
     scope.style.cursor = 'pointer';
-    scope.title = '点一下去总控制台挑服务器';
+    scope.title = '点一下直接切换服务器（不跳转）';
     scope.onclick = () => {
-      location.hash = '#/console';
+      if(scope.querySelector('select'))return;
+      const cur=scope.textContent; scope.innerHTML='';
+      const sel=document.createElement('select'); sel.className='srv-select';
+      list.forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=`${x.name||x.id} · ${x.type==='vanilla'?'原版':'TShock'} ${x.port||''}`;if(act&&x.id===act.id)o.selected=true;sel.appendChild(o);});
+      sel.onclick=(ev)=>ev.stopPropagation(); sel.onblur=()=>{scope.textContent=cur;};
+      scope.appendChild(sel); sel.focus();
     };
   }
   $('#pageSub').textContent = meta.sub;
@@ -452,6 +465,7 @@ async function loadState() {
   const r = await api('/api/state');
   if (!r.ok) {
     toast('读取状态失败', r.error, 'err');
+    updateBadges();
     return;
   }
   S.state = r;
@@ -497,7 +511,7 @@ function startPolling() {
     if (document.hidden) return;
     // 只刷新总览页的“活数据”。以前这里对所有页面调用 render()，
     // 等于每 5 秒把整页 DOM 拆了重建一次，看起来就是页面在闪。
-    if (S.route !== 'plaza') return;
+    if (S.route !== 'console') return;
     const tag = document.activeElement && document.activeElement.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     await loadState();
@@ -601,9 +615,21 @@ function cmdTargetBar(label) {
   return `<div class="cmd-target">
     <span class="ct-k">${esc(label || '命令发往')}</span>
     <span class="ct-srv"><span class="ct-dot${a.running ? ' on' : ''}"></span><b>${esc(a.name)}</b><span class="ct-kind">${kind}</span><span class="ct-port mono">端口 ${esc(String(a.port))}</span></span>
-    <button class="btn small ghost ct-switch" type="button" data-goto-console title="去总控制台点另一台服务器">换服务器</button>
+    <select class="srv-select" title="直接切换服务器，不跳转">${((S.info&&S.info.servers)||[]).map(x=>`<option value="${esc(x.id)}" ${x.id===a.id?'selected':''}>${esc(x.name||x.id)} · ${x.type==='vanilla'?'原版':'TShock'} ${esc(String(x.type==='vanilla'?x.port:x.port))}</option>`).join('')}</select>
   </div>`;
 }
+
+
+function serverSelectorBar(label){
+  const list=(S.info&&S.info.servers)||[]; const act=activeServerInfo();
+  return `<div class="cmd-target" style="margin-bottom:12px"><span class="ct-k">${esc(label||'服务器')}</span><select class="srv-select" style="min-width:220px">${list.map(x=>`<option value="${esc(x.id)}" ${x.id===act.id?'selected':''}>${esc(x.name||x.id)} · ${x.type==='vanilla'?'原版':'TShock'} ${esc(String(x.port))}</option>`).join('')}</select></div>`;
+}
+document.addEventListener('change', async (e)=>{
+  if(!e.target.classList||!e.target.classList.contains('srv-select')) return;
+  const r=await api('/api/servers/active',{body:{id:e.target.value}});
+  if(!r.ok) return toast('切不过去',r.error,'err');
+  if(S.info)S.info.activeServer=e.target.value; S.state=null; S.invPlayer=null; S.groupSelected=null; await loadState(); render(true);
+});
 
 document.addEventListener('click', (e) => {
   const sw = e.target.closest && e.target.closest('[data-goto-console]');
@@ -613,37 +639,78 @@ document.addEventListener('click', (e) => {
   }
 });
 
+function snapshotViewState() {
+  const view = $('#view');
+  const inputs = {};
+  if (view) view.querySelectorAll('input[id],select[id],textarea[id]').forEach((el) => {
+    if (el.type === 'password' || el.type === 'file') return;
+    inputs[el.id] = { value: el.value, checked: !!el.checked };
+  });
+  const ae = document.activeElement;
+  return {
+    scrollY: window.scrollY || 0,
+    inputs,
+    focusId: ae && ae.id && view && view.contains(ae) ? ae.id : '',
+    selStart: ae && typeof ae.selectionStart === 'number' ? ae.selectionStart : null,
+    selEnd: ae && typeof ae.selectionEnd === 'number' ? ae.selectionEnd : null
+  };
+}
+function restoreViewState(snap) {
+  if (!snap) return;
+  const view = $('#view');
+  if (view) Object.keys(snap.inputs).forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el || !view.contains(el)) return;
+    const saved = snap.inputs[id];
+    if (el.type === 'checkbox' || el.type === 'radio') el.checked = saved.checked;
+    else if (el.value !== saved.value && saved.value !== '') el.value = saved.value;
+  });
+  if (snap.focusId) {
+    const el = document.getElementById(snap.focusId);
+    if (el) {
+      el.focus({ preventScroll: true });
+      try { if (snap.selStart !== null && el.setSelectionRange) el.setSelectionRange(snap.selStart, snap.selEnd); } catch {}
+    }
+  }
+  window.scrollTo(0, snap.scrollY);
+}
+
 async function render(silent) {
   renderNav();
   // 每次渲染换一个新的 view 节点，顺手把上一页绑定的事件监听全部丢掉，
   // 避免反复渲染后同一个按钮被触发好几次。
   const old = $('#view');
+  const snap = silent ? snapshotViewState() : null;
   const fresh = old.cloneNode(false);
   old.replaceWith(fresh);
   const view = fresh;
-  if (!silent) view.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
+  // 静默刷新：旧内容先留着当占位，新数据回来再整块换掉，不闪「加载中」、不跳滚动位置
+  if (silent) view.innerHTML = old.innerHTML;
+  else view.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
   try {
-    switch (S.route) {
-      case 'plaza': return renderPlaza(view);
-      case 'store': return renderStore(view);
-      case 'plugins': return renderPlugins(view);
-      case 'diagnose': return renderDiagnose(view);
-      case 'world': return renderWorld(view);
-      case 'players': return renderPlayers(view);
-      case 'inventory': return renderInventory(view);
-      case 'accounts': return renderAccounts(view);
-      case 'groups': return renderGroups(view);
-      case 'bans': return renderBans(view);
-      case 'files': return renderFiles(view);
-      case 'console': return renderConsole(view);
-      case 'library': return renderLibrary(view);
-      case 'chat': return renderChat(view);
+    const done = await (async () => { switch (S.route) {
+      case 'plaza': return await renderConsole(view); // 开服台已并入总控制台，老书签照样能开
+      case 'store': return await renderStore(view);
+      case 'plugins': return await renderPlugins(view);
+      case 'diagnose': return await renderDiagnose(view);
+      case 'world': return await renderWorld(view);
+      case 'players': return await renderPlayers(view);
+      case 'inventory': return await renderInventory(view);
+      case 'accounts': return await renderAccounts(view);
+      case 'groups': return await renderGroups(view);
+      case 'bans': return await renderBans(view);
+      case 'files': return await renderFiles(view);
+      case 'console': return await renderConsole(view);
+      case 'library': return await renderLibrary(view);
+      case 'chat': return await renderChat(view);
       // 老书签 #/vanilla ：原版服务器已经并进「总控制台」，照样能打开
-      case 'vanilla': return renderConsole(view);
-      case 'commands': return renderCommands(view);
-      case 'settings': return renderSettings(view);
-      default: return renderPlaza(view);
-    }
+      case 'vanilla': return await renderConsole(view);
+      case 'commands': return await renderCommands(view);
+      case 'settings': return await renderSettings(view);
+      default: return await renderConsole(view);
+    } })();
+    if (snap) restoreViewState(snap);
+    return done;
   } catch (err) {
     view.innerHTML = `<div class="empty">页面渲染出错：${esc(err.message)}</div>`;
   }
@@ -735,10 +802,27 @@ if (typeof MutationObserver === 'function') {
 }
 scheduleCardCollapse();
 
-$('#refreshBtn').addEventListener('click', async () => {
-  await loadState();
-  render();
-  toast('已刷新', '状态已重新拉取');
+let _softRefreshing = false;
+async function softRefresh() {
+  if (_softRefreshing) return;
+  _softRefreshing = true;
+  const btn = $('#refreshBtn');
+  if (btn) { btn.disabled = true; btn.classList.add('refreshing'); }
+  try {
+    await refreshInfo();
+    await loadState();
+    await render(true);
+    toast('已刷新', '状态已重新拉取');
+  } finally {
+    _softRefreshing = false;
+    if (btn) { btn.disabled = false; btn.classList.remove('refreshing'); }
+  }
+}
+$('#refreshBtn').addEventListener('click', softRefresh);
+// 切语言后装备名等要跟着换：只静默重绘当前页，不整页刷新
+document.addEventListener('plaza:lang', async () => {
+  await ensureItemNames();
+  if (S.route === 'inventory' || S.route === 'players') render(true);
 });
 
 /* 字号调节：屏幕小/坐得远的时候按 A+ 放大，存 localStorage 下次还记得
@@ -1142,7 +1226,7 @@ async function loadLan() {
     fw = { allowed: true, port: r.panelPort };
   }
   const state = r.gameUp
-    ? `<span class="tag green">7777 正在监听 · 现在就能连</span>`
+    ? `<span class="tag green">${r.gamePort || 7777} 正在监听 · 现在就能连</span>`
     : `<span class="tag gold">服务器没开 · 先把上面的服务器启动起来</span>`;
 
   // 首页那张大字地址用同一个来源：局域网地址才是朋友能填的，127.0.0.1 只对本机有效
@@ -1636,10 +1720,11 @@ async function doBackup(kinds) {
 /* ------------------------------ 玩家详情 ------------------------------ */
 
 async function openPlayerDetail(name) {
+  await ensureItemNames();
   const r = await api('/api/player?name=' + encodeURIComponent(name));
   if (!r.ok) return toast('读取失败', r.error, 'err');
   const p = r.data || {};
-  const items = normalizeInventory(p.inventory);
+  const items = [...normalizeInventory(p.inventory), ...normalizeInventory(p.armor)];
   const body = `
     <div class="kv">
       <dt>昵称</dt><dd>${esc(p.nickname || name)}</dd>
@@ -1662,6 +1747,12 @@ async function openPlayerDetail(name) {
 
 function normalizeInventory(inv) {
   if (!inv) return [];
+  if (typeof inv === 'string') {
+    return inv.split(',').map((x) => x.trim()).filter(Boolean).map((x, idx) => {
+      const m = x.match(/^(.*):(\d+)$/);
+      return { netID: idx + 1, name: m ? m[1].trim() : x, stack: m ? Number(m[2]) : 1, prefix: 0, index: idx };
+    });
+  }
   let list = inv;
   if (!Array.isArray(list)) {
     if (Array.isArray(inv.inventory)) list = inv.inventory;
@@ -1689,10 +1780,51 @@ function normalizeInventory(inv) {
   return arr;
 }
 
+
+/* 装备/物品名跟随面板语言：数据按语言懒加载（data/item-names-<lang>.js，
+   英文名 -> 该语言名，6184 件）。en/vi 无官方译名，直接显示英文。 */
+const ITEM_NAME_LANGS = { 'zh-CN':1, 'zh-TW':1, ru:1, es:1, fr:1, de:1, pt:1, ko:1 };
+const _itemNameLoading = {};
+function panelLang() {
+  try { return (window.PlazaI18N && window.PlazaI18N.lang) || localStorage.getItem('plazaLang') || 'zh-CN'; }
+  catch { return 'zh-CN'; }
+}
+function ensureItemNames() {
+  const lang = panelLang();
+  if (!ITEM_NAME_LANGS[lang]) return Promise.resolve();
+  const varName = 'ITEM_NAMES_' + lang.replace('-', '_');
+  if (window[varName]) return Promise.resolve();
+  if (_itemNameLoading[lang]) return _itemNameLoading[lang];
+  _itemNameLoading[lang] = new Promise((resolve) => {
+    const sc = document.createElement('script');
+    sc.src = '/data/item-names-' + lang + '.js?v=1';
+    sc.onload = () => resolve();
+    sc.onerror = () => { delete _itemNameLoading[lang]; resolve(); };
+    document.head.appendChild(sc);
+    setTimeout(resolve, 4000);
+  });
+  return _itemNameLoading[lang];
+}
+function itemDisplayName(enName) {
+  if (!enName) return enName;
+  const lang = panelLang();
+  if (ITEM_NAME_LANGS[lang]) {
+    const map = window['ITEM_NAMES_' + lang.replace('-', '_')];
+    if (map && map[enName]) return map[enName];
+  }
+  if (lang === 'zh-CN') {
+    const hit = (window.TSHOCK_ITEMS || []).find((i) => i.en === enName);
+    if (hit) return hit.zh;
+  }
+  return enName;
+}
+
 function invSlot(it) {
   const empty = !it;
-  return `<div class="slot ${empty ? 'empty' : 'has'}" title="${empty ? '空格' : esc(it.name) + ' ×' + esc(it.stack)}">
-    ${empty ? '' : `<div class="nm">${esc(it.name)}</div><div class="ct">×${esc(it.stack)}</div>${it.prefix ? `<div class="pfx">+${esc(it.prefix)}</div>` : ''}`}
+  const disp = empty ? '' : itemDisplayName(it.name);
+  const title = empty ? '空格' : disp + (disp !== it.name ? ` (${it.name})` : '') + ' ×' + it.stack;
+  return `<div class="slot ${empty ? 'empty' : 'has'}" title="${esc(title)}">
+    ${empty ? '' : `<div class="nm">${esc(disp)}</div><img class="ic" loading="lazy" alt="" src="/api/item-icon?name=${encodeURIComponent(it.name)}" onerror="this.remove()"><div class="ct">×${esc(it.stack)}</div>${it.prefix ? `<div class="pfx">+${esc(it.prefix)}</div>` : ''}`}
   </div>`;
 }
 
@@ -2501,7 +2633,7 @@ function copyText(text, okMsg) {
 
 async function renderWorld(view) {
   if (!S.state) await loadState();
-  const world = S.state.world || {};
+  const world = (S.state && S.state.world) || {};
   const files = await api('/api/files?kind=worlds');
   const worldFiles = files.ok ? files.files : [];
   let instData = { active: '', items: [] };
@@ -2718,10 +2850,10 @@ async function deleteArchiveFile(kind, name) {
 
 async function renderPlayers(view) {
   if (!S.state) await loadState();
-  const status = S.state.status || {};
+  const status = (S.state && S.state.status) || {};
   const players = normalizePlayers(status.players);
 
-  view.innerHTML = `
+  view.innerHTML = `${serverSelectorBar('查看服务器')}
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>在线玩家 <span class="sub">${players.length} 人 · 每 ${(S.info && S.info.pollMs) / 1000 || 5} 秒自动刷新</span></h3>
     ${
@@ -2748,7 +2880,7 @@ async function renderPlayers(view) {
         )
         .join('')}
       </tbody></table>`
-        : '<div class="empty">现在没有人在线</div>'
+        : `<div class="empty">${activeServerInfo().type==='vanilla'?'原版服现在没有人在线（或未运行）':'现在没有人在线'}</div>`
     }
   </div>
 
@@ -2800,18 +2932,20 @@ async function renderPlayers(view) {
 /* ------------------------------ 背包页 ------------------------------ */
 
 async function renderInventory(view) {
+  await ensureItemNames();
   if (!S.state) await loadState();
-  const players = normalizePlayers((S.state.status || {}).players);
-  if (!S.invPlayer && players[0]) S.invPlayer = players[0].nickname || players[0].name;
+  const players = normalizePlayers(((S.state && S.state.status) || {}).players);
+  if ((!S.invPlayer || !players.some((p)=>(p.nickname||p.name)===S.invPlayer)) && players[0]) S.invPlayer = players[0].nickname || players[0].name;
+  if (!players.length) S.invPlayer = null;
 
   let detail = null;
   if (S.invPlayer) {
     const r = await api('/api/player?name=' + encodeURIComponent(S.invPlayer));
     if (r.ok) detail = r.data;
   }
-  const items = detail ? normalizeInventory(detail.inventory) : [];
+  const items = detail ? [...normalizeInventory(detail.inventory), ...normalizeInventory(detail.armor)] : [];
 
-  view.innerHTML = `
+  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有背包读取接口，切到 TShock 服务器查看。</div>':''}
   <div class="card" style="margin-bottom:16px">
     <div class="search-row" style="align-items:center">
       <select id="invPlayer">
@@ -2832,7 +2966,7 @@ async function renderInventory(view) {
         <input id="giveItem" list="itemList" placeholder="例如 Zenith / Terra Blade / 757" />
       </label>
       <datalist id="itemList">
-        ${(window.TSHOCK_ITEMS || []).map((i) => `<option value="${esc(i.en)}">${esc(i.zh)}</option>`).join('')}
+        ${(window.TSHOCK_ITEMS || []).map((i) => `<option value="${esc(i.en)}">${esc(itemDisplayName(i.en))}</option>`).join('')}
       </datalist>
       <div class="grid g2" style="gap:10px">
         <label class="field"><span>数量</span><input id="giveCount" type="number" value="1" min="1" max="9999" /></label>
@@ -2847,7 +2981,7 @@ async function renderInventory(view) {
     </div>
 
     <div class="card">
-      <h3><span class="dot"></span>角色存档 <span class="sub">.plr 文件</span></h3>
+      <h3><span class="dot"></span>角色文件 (.plr) <span class="sub">.plr 文件</span></h3>
       <div id="plrBox">加载中…</div>
       <div class="btn-row" style="margin-top:12px">
         <button class="btn" id="backupPlr">备份全部角色</button>
@@ -2864,7 +2998,7 @@ async function renderInventory(view) {
     if (e.target.id === 'invRefresh') {
       const sel = $('#invPlayer');
       if (sel) S.invPlayer = sel.value;
-      return render();
+      return render(true);
     }
     if (e.target.id === 'giveBtn') {
       const item = $('#giveItem').value.trim();
@@ -2883,7 +3017,7 @@ async function renderInventory(view) {
   view.addEventListener('change', (e) => {
     if (e.target.id === 'invPlayer') {
       S.invPlayer = e.target.value;
-      render();
+      render(true);
     }
   });
 
@@ -3168,7 +3302,7 @@ async function renderAccounts(view) {
   const users = r.ok ? normalizeUsers(r.data) : [];
   const groups = await loadGroupNames();
 
-  view.innerHTML = `
+  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有账号系统，账号只在 TShock 服务器里有。切到 TShock 服务器查看。</div>':''}
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>注册账号 <span class="sub">${users.length} 个</span></h3>
     ${r.ok ? `
@@ -3268,7 +3402,7 @@ async function renderGroups(view) {
     if (g.ok) detail = g.data;
   }
 
-  view.innerHTML = `
+  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有权限组系统，切到 TShock 服务器查看。</div>':''}
   <div class="grid split-260">
     <div class="card">
       <h3><span class="dot"></span>用户组</h3>
@@ -3332,6 +3466,11 @@ async function renderGroups(view) {
   });
 }
 
+let _permDescMap=null;
+function permDesc(node){
+  if(!_permDescMap){_permDescMap={};(window.TSHOCK_PERMISSIONS||[]).forEach(s=>(s.nodes||[]).forEach(n=>{_permDescMap[n.node]=n.desc;}));}
+  const d=_permDescMap[node]; return (d&&d!==node)?d:node;
+}
 function groupEditor(g) {
   const perms = (g.permissions || []).join(',');
   const neg = (g.negatedpermissions || []).map((p) => '!' + p);
@@ -3367,6 +3506,10 @@ function groupEditor(g) {
     <div class="card tight" style="background:#0d161c">
       <div class="mini muted" style="margin-bottom:6px">权限面板（点一行 = 勾选/取消，直接写进上面的输入框）</div>
       ${palette}
+    </div>
+    <div class="card tight" style="background:#0d161c;margin-top:12px">
+      <div class="mini muted" style="margin-bottom:6px">生效权限完整列表（直接权限 + 父组继承，共 ${total.length} 项${neg.length ? '；否决 ' + neg.length + ' 项' : ''}）</div>
+      <div class="mini" style="line-height:1.9">${total.map((p) => `<span title="${esc(p)}">${esc(permDesc(p))} <code class="mono muted">${esc(p)}</code></span>`).join('<br>') || '无'}${neg.length ? '<br>否决：' + neg.map((p) => esc(permDesc(p.replace(/^!/,''))) + ' <code class="mono muted">' + esc(p) + '</code>').join('<br>') : ''}</div>
     </div>`;
 }
 
@@ -3380,7 +3523,7 @@ async function renderBans(view) {
     bans = Array.isArray(raw) ? raw : [];
   }
 
-  view.innerHTML = `
+  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有 TShock 封禁系统，切到 TShock 服务器查看。</div>':''}
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>封禁列表 <span class="sub">${bans.length} 条</span></h3>
     ${bans.length ? `<table>
@@ -3466,19 +3609,24 @@ async function loadAutoBackup() {
 }
 
 async function renderFiles(view) {
-  const [w, p, b] = await Promise.all([api('/api/files?kind=worlds'), api('/api/files?kind=players'), api('/api/backups')]);
+  const [w, p, b, ch] = await Promise.all([api('/api/files?kind=worlds'), api('/api/files?kind=players'), api('/api/backups'), api('/api/characters')]);
+  const chars = ch.ok ? (ch.characters||[]) : [];
   const worlds = w.ok ? w.files : [];
   const players = p.ok ? p.files : [];
   const backups = b.ok ? b.backups : [];
 
-  view.innerHTML = `
+  view.innerHTML = `${serverSelectorBar('查看服务器')}
+  <div class="card" style="margin-bottom:16px">
+    <h3><span class="dot"></span>人物存档 <span class="sub">SSC 服务器存档（账号绑定，不在 .plr 文件里）· ${chars.length} 个</span></h3>
+    ${chars.length?`<table><thead><tr><th>账号</th><th>用户组</th><th>生命</th><th>魔力</th><th>物品数</th><th>死亡</th><th>最后上线</th></tr></thead><tbody>${chars.map(c=>`<tr><td><b>${esc(c.name)}</b></td><td><span class="tag">${esc(c.group||'-')}</span></td><td>${esc(c.health)}/${esc(c.maxHealth)}</td><td>${esc(c.mana)}/${esc(c.maxMana)}</td><td>${esc(c.items)}</td><td>PVE ${esc(c.deathsPVE)} · PVP ${esc(c.deathsPVP)}</td><td class="muted mini">${esc(c.lastAccessed||'-')}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${esc(ch.error||ch.note||'还没有人物存档，进服注册后自动生成')}</div>`}
+  </div>
   <div class="grid g2">
     <div class="card">
       <h3><span class="dot"></span>世界存档 <span class="sub">${esc((w.ok && w.dir) || '未配置')}</span></h3>
       ${worlds.length ? fileTable(worlds, 'worlds') : '<div class="empty">没有 .wld 文件</div>'}
     </div>
     <div class="card">
-      <h3><span class="dot"></span>角色存档 <span class="sub">${esc((p.ok && p.dir) || '未配置')}</span></h3>
+      <h3><span class="dot"></span>角色文件 (.plr) <span class="sub">${esc((p.ok && p.dir) || '未配置')}</span></h3>
       ${players.length ? fileTable(players, 'players') : '<div class="empty">没有 .plr 文件</div>'}
     </div>
   </div>
@@ -3573,7 +3721,7 @@ function procHint(d) {
     return `<div class="proc-hint">还没启动。先在上面下拉选世界，再点「启动选中世界」${d.worlds ? '' : '；还没有世界的话，用下面「新建世界」先生成一个'}。</div>`;
   }
   if (!d.serverPortOpen && !d.restPortOpen) {
-    return `<div class="proc-hint warn">进程在跑，但 7777 和 7878 都没在听 —— 多半是它还停在「选世界」菜单等你敲数字。在下面「服务器输出」的输入框里敲一个序号回车，或者点「停止」重来一次。</div>`;
+    return `<div class="proc-hint warn">进程在跑，但游戏端口和 REST 端口都没在听 —— 多半是它还停在「选世界」菜单等你敲数字。在下面「服务器输出」的输入框里敲一个序号回车，或者点「停止」重来一次。</div>`;
   }
   if (d.serverPortOpen && !d.restPortOpen) {
     return '<div class="proc-hint warn">游戏端口开了、REST 没开 —— 玩家能进，但面板读不到数据。去「设置」看 REST 开关是不是没开。</div>';
@@ -3610,7 +3758,24 @@ async function renderConsole(view) {
       <span class="srv-meta">${s.type === 'vanilla' ? '原版' : 'TShock'} · ${esc(String(s.port || ''))}${s.running ? ' · 运行中' : ''}</span>
     </button>`;
 
+  const _st = S.state || {};
+  const _status = _st.status || {};
+  const _world = _st.world || {};
+  const _on = !!(_st.conn && _st.conn.connected);
+  const _port = _status.port || (active && active.port) || '';
   view.innerHTML = `
+  <div class="card" id="consoleStatus">
+    <h3><span class="dot"></span><span id="heroTitle">${esc(_world.name || _status.name || (_on ? '服务器正在运行' : '服务器还没启动'))}</span>
+      <span class="sub" id="heroWorld">${_on ? `世界：${esc(_world.name || _status.world || '未知')} · 端口 ${esc(String(_port || '-'))}` : '启动后这里显示世界名与游戏地址'}</span></h3>
+    <div class="btn-row">
+      <span class="tag ${_on ? 'green' : 'red'}" id="liveConn">${_on ? '● 运行中' : '● 未连接'}</span>
+      <span class="tag" id="livePlayersTag">在线 ${esc(String(_status.playercount ?? 0))} / ${esc(String(_status.maxplayers || '?'))}</span>
+      ${_port ? `<b>${esc(location.hostname)}:${esc(String(_port))}</b><button class="btn small" id="copyGameAddr" type="button">复制游戏地址</button>` : ''}
+      <button class="btn small ghost" data-go="world" type="button">世界操作</button>
+      <button class="btn small ghost" data-go="players" type="button">在线玩家</button>
+      <button class="btn small ghost" data-go="files" type="button">存档与备份</button>
+    </div>
+  </div>
   <div class="card" id="srvPicker">
     <h3><span class="dot"></span>服务器 <span class="sub">点一台，下面的进程 / 世界 / 命令 / 准入就全是它的</span></h3>
     <div class="srv-chips" id="srvChips">
@@ -3678,6 +3843,14 @@ async function renderConsole(view) {
     </div>
   </div>
   <div id="consoleBody"></div>`;
+
+  const _copyBtn = $('#copyGameAddr', view);
+  if (_copyBtn) _copyBtn.addEventListener('click', async () => {
+    const addr = location.hostname + ':' + _port;
+    const ok = await copyText(addr);
+    toast(ok ? '已复制游戏地址' : '复制被浏览器挡了', addr, ok ? '' : 'err');
+  });
+  $$('[data-go]', view).forEach((b) => b.addEventListener('click', () => { location.hash = '#/' + b.dataset.go; }));
 
   const reloadInfo = async () => {
     try {
@@ -3958,7 +4131,7 @@ async function renderConsole(view) {
     }
     if (e.target.id === 'srvReload') {
       await reloadInfo();
-      render();
+      render(true);
       return;
     }
     if (e.target.id === 'srvDel') {
@@ -4015,27 +4188,33 @@ async function renderLibrary(view) {
     const d = new Date(n > 1e12 ? n : n * 1000);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
-  const rowOf = (x) => `
-    <div class="lib-row" data-lib="${esc(x.id)}" data-name="${esc(x.name || '')}">
-      <div class="lib-head">
-        <span class="lib-tag ${x.kind === 'vanilla' ? 'v' : 't'}">${x.kind === 'vanilla' ? '原版' : 'TShock'}</span>
-        <b class="lib-ver">${esc(x.name || x.version || '未命名')}</b>
-        ${x.name && x.version ? `<span class="lib-tag" title="识别出的版本号">v${esc(x.version)}</span>` : ''}
-        ${x.running ? '<span class="lib-tag run">运行中</span>' : ''}
-        ${x.refCount ? `<span class="lib-tag ref">${x.refCount} 个实例在用</span>` : '<span class="lib-tag free">没实例引用</span>'}
-        ${x.exists === false ? '<span class="lib-tag bad">目录不见了</span>' : ''}
-      </div>
+  const rowOf = (x) => {
+    const refs = x.refs || [];
+    const title = x.displayName || x.name || x.version || '未命名';
+    const inner = `
       <div class="lib-path" title="${esc(x.dir)}">${esc(x.dir)}</div>
-      <div class="lib-sub mini muted">${human(x.sizeBytes)} · ${esc(x.detectedBy || 'import')} · ${fmtDate(x.createdAt)}${
-        x.refNames && x.refNames.length ? ' · ' + esc(x.refNames.join('、')) : ''
-      }</div>
+      <div class="lib-sub mini muted">${human(x.sizeBytes)} · ${esc(x.detectedBy || 'import')} · ${fmtDate(x.createdAt)}</div>
       <div class="btn-row">
         <button class="btn small ghost" data-act="rename" type="button">改名</button>
         <button class="btn small ghost" data-act="redetect" type="button">重新识别</button>
         <button class="btn small ghost" data-act="reveal" type="button">打开目录</button>
         <button class="btn small ghost danger" data-act="remove" type="button" ${x.refCount ? 'disabled title="还有实例在用，先删实例"' : ''}>移出库</button>
+      </div>`;
+    return `
+    <div class="lib-row" data-lib="${esc(x.id)}" data-name="${esc(x.name || '')}">
+      <div class="lib-head">
+        <span class="lib-tag ${x.kind === 'vanilla' ? 'v' : 't'}">${x.kind === 'vanilla' ? '原版' : 'TShock'}</span>
+        <b class="lib-ver">${esc(title)}</b>
+        ${refs.length ? `<span class="lib-tag ref">${esc(refs.map((r) => r.name + ' · ' + r.port).join('、'))}</span>` : '<span class="lib-tag free">没实例引用</span>'}
+        ${x.version ? `<span class="lib-tag" title="识别出的版本号">v${esc(x.version)}</span>` : ''}
+        ${x.running ? '<span class="lib-tag run">运行中</span>' : ''}
+        ${x.exists === false ? '<span class="lib-tag bad">目录不见了</span>' : ''}
       </div>
+      ${refs.length
+        ? `<details class="lib-backend"><summary>后端文件（展开）</summary>${inner}</details>`
+        : inner}
     </div>`;
+  };
 
   view.innerHTML = `
   <div class="card">
@@ -4143,7 +4322,7 @@ async function renderLibrary(view) {
     }
 
     if (e.target.id === 'libReload') {
-      render();
+      render(true);
       return;
     }
 
@@ -5150,7 +5329,7 @@ async function renderVanilla(view, opts = {}) {
   view.addEventListener('click', async (e) => {
     const t = e.target;
     if (t.id === 'toTshock') {
-      location.hash = '#/plaza';
+      location.hash = '#/console';
       return;
     }
     if (t.id === 'vStart') {
@@ -6190,12 +6369,12 @@ function paintWizard() {
       ${WIZ.type !== 'vanilla' ? '' : '<div class="note">原版服务端目录等会儿在「设置」里选也一样，这里可以先跳过。</div>'}`;
   } else {
     body = `
-      <p class="muted">就这样。点完成后进开服台，那里有一个大按钮。</p>
+      <p class="muted">就这样。点完成后进总控制台，那里启动服务器。</p>
       <div class="wiz-sum">
         <div><span class="mini muted">管哪种服</span><b>${WIZ.type === 'tshock' ? 'TShock' : WIZ.type === 'vanilla' ? '原版' : '两个都要'}</b></div>
         <div><span class="mini muted">服务端目录</span><b class="mono mini">${esc(WIZ.tsDir || '（没选，之后在设置里选）')}</b></div>
       </div>
-      <div class="note">下一步：开服台 →「启动服务器」。还没有世界的话，会先让你新建一个（大小 / 难度 / 名字）。</div>`;
+      <div class="note">下一步：总控制台 →「启动服务器」。还没有世界的话，会先让你新建一个（大小 / 难度 / 名字）。</div>`;
   }
   box.innerHTML = `
   <div class="wiz-card">
@@ -6208,7 +6387,7 @@ function paintWizard() {
       <button class="btn ghost" data-wiz="skip">跳过，我自己配</button>
       <div class="row-actions">
         ${WIZ.step > 1 ? '<button class="btn ghost" data-wiz="back">上一步</button>' : ''}
-        <button class="btn primary" data-wiz="${WIZ.step === 3 ? 'finish' : 'next'}">${WIZ.step === 3 ? '完成，去开服台' : '下一步'}</button>
+        <button class="btn primary" data-wiz="${WIZ.step === 3 ? 'finish' : 'next'}">${WIZ.step === 3 ? '完成，去总控制台' : '下一步'}</button>
       </div>
     </div>
   </div>`;
@@ -6298,7 +6477,7 @@ function bindWizard() {
       closeWizard();
       S.info = await api('/api/info');
       await refreshInfo();
-      location.hash = '#/plaza';
+      location.hash = '#/console';
       toast('配好了', '去点「启动服务器」');
     }
   });

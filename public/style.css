@@ -458,6 +458,7 @@ td .mini { font-size: 13px; color: var(--muted); }
 }
 .slot.empty { opacity: .35; }
 .slot .nm { font-size: 11px; line-height: 1.2; color: #e8e6e1; word-break: break-all; max-height: 2.4em; overflow: hidden; }
+.slot .ic { width: 36px; height: 36px; object-fit: contain; image-rendering: pixelated; align-self: center; margin: 2px 0; }
 .slot .ct { font-size: 10px; color: var(--gold); text-align: right; }
 .slot.has { border-color: rgba(233, 161, 59, .28); }
 .slot .pfx { position: absolute; top: 3px; right: 4px; font-size: 9px; color: var(--purple); }
@@ -2211,3 +2212,8 @@ html[lang="vi"] .card.is-collapsed h3.c-toggle::after { content: "Mở rộng �
 .wmove-info { min-width: 0; flex: 1; }
 .wmove-info .mono { overflow-wrap: anywhere; }
 .wmove-row .btn { flex: none; }
+
+/* 控制台内静默刷新：按钮图标转圈，页面不整页重载 */
+#refreshBtn.refreshing .btn-ic { animation: spin .7s linear infinite; }
+#refreshBtn:disabled { opacity: .65; }
+.lib-backend{margin-top:8px}.lib-backend summary{cursor:pointer;color:var(--muted);font-size:13px}

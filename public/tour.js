@@ -230,7 +230,7 @@
   function start(opts) {
     if (mask) return;
     // 引导讲的是总控制台，先把页面切过去；切完等它渲染好再开始
-    const hash = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'plaza';
+    const hash = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'console';
     if (hash !== 'console') {
       location.hash = '#/console';
       waitThenRun();

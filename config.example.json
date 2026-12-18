@@ -37,5 +37,6 @@
   "update": {
     "feed": ""
   },
-  "onboarded": false
+  "onboarded": false,
+  "publicHost": ""
 }

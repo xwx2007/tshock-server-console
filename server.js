@@ -43,13 +43,14 @@ const diag = require('./lib/diag');
 const updater = require('./lib/update');
 const { createManager } = require('./lib/panelplugins');
 const library = require('./lib/library');
+const ownerAccount = require('./lib/owner');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.2.5';
+const VERSION = '1.2.6';
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
@@ -316,6 +317,8 @@ function applyActiveServer(cfg) {
 
 let config = loadConfig();
 library.init(DATA_DIR);
+// 固定服主：已有实例先各补一次（新实例在新增/启动时再补）
+try { ownerAccount.ensureOwnerForServers(config.servers, DATA_DIR, logLine); } catch {}
 /* 首次启动：把已经配好的 TShock / 原版目录自动登记进服务器库（按目录幂等，不会重复登记） */
 (async () => {
   for (const s of config.servers || []) {
@@ -533,6 +536,16 @@ function readAudit(limit = 200) {
 
 const conn = { connected: false, checkedAt: 0, error: '', latency: null, mode: 'live' };
 
+
+function activeIsVanilla(){ const a=activeServerOf(config); return !!(a && a.type==='vanilla'); }
+function vanillaPlayerStatus(){
+  const port=Number(config.vanilla.port||7778);
+  const st=vanilla.status({port});
+  const players=(st.players||[]).map(x=>({nickname:x.name,name:x.name,username:'',group:'原版',since:x.since}));
+  let maxplayers=8;
+  try{ const t=fs.readFileSync(path.join(config.vanilla.dir||'',config.vanilla.configFile||'serverconfig.txt'),'utf8'); const m=t.match(/^maxplayers=(\d+)/m); if(m) maxplayers=Number(m[1]); }catch{}
+  return {running:!!st.running,players,playercount:players.length,maxplayers,port,servername:'原版服',vanilla:true};
+}
 function currentMode() {
   if (config.tshock.mode === 'demo') return 'demo';
   if (!config.tshock.token) return 'live';
@@ -675,6 +688,7 @@ route('GET', '/api/info', async (req, res) => {
     mode: currentMode(),
     tshock: {
       host: config.tshock.host,
+      serverPort: Number(config.tshock.serverPort || 7777),
       restPort: config.tshock.restPort,
       hasToken: !!config.tshock.token,
       mode: config.tshock.mode,
@@ -856,6 +870,7 @@ route('POST', '/api/servers/add', async (req, res) => {
         };
   config.servers.push(item);
   saveConfig();
+  if (type !== 'vanilla') { try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine); } catch {} }
   audit(req, 'servers.add', { id, type, dir, port, lib: lib ? lib.id : '' }, 'ok');
   sendJson(res, 200, { ok: true, data: { id, type, port, item } });
 });
@@ -917,13 +932,37 @@ async function busyDirs() {
   return set;
 }
 
+function worldNameFor(ref, item) {
+  // 世界名优先：后端 tshock/config.json 的 ServerName（已同步为世界名），
+  // 其次实例 worldsDir 里的 .wld 文件名，最后实例名。
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(item.dir, 'tshock', 'config.json'), 'utf8'));
+    const n = cfg && cfg.Settings && cfg.Settings.ServerName;
+    if (n) return String(n);
+  } catch {}
+  try {
+    const w = fs.readdirSync(ref.worldsDir || '').find((f) => f.endsWith('.wld'));
+    if (w) return w.replace(/\.wld$/, '');
+  } catch {}
+  return ref.name || ref.id;
+}
+
 route('GET', '/api/library', async (req, res) => {
   const items = library.list();
   const busy = await busyDirs();
   const out = items.map((it) => {
     const refs = libRefs(it);
+    const refInfo = refs.map((r) => ({
+      id: r.id,
+      name: r.name || r.id,
+      port: r.type === 'vanilla' ? Number(r.port || 7778) : Number(r.serverPort || 7777),
+      worldName: worldNameFor(r, it),
+    }));
     return {
       ...it,
+      // 有实例引用时按世界名命名（如 Terraria / 测试），后端文件折叠在实例下展开
+      displayName: refInfo.length ? refInfo[0].worldName : (it.name || it.version || ''),
+      refs: refInfo,
       refCount: refs.length,
       refNames: refs.map((r) => r.name || r.id),
       running: busy.has(path.resolve(it.dir)),
@@ -1302,7 +1341,11 @@ route('GET', '/api/state', async (req, res) => {
   const mode = currentMode();
   let status = null;
   let world = null;
-  if (mode === 'demo') {
+  if (activeIsVanilla()) {
+    status = vanillaPlayerStatus();
+    conn.connected = !!status.running;
+    conn.error = status.running ? '' : '原版服未运行';
+  } else if (mode === 'demo') {
     status = demo.status().data;
     world = demo.world().data;
     conn.connected = true;
@@ -1353,7 +1396,77 @@ route('GET', '/api/world', async (req, res) => {
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
 });
 
+
+/* ---- 物品图标代理 ----
+ * 背包格子以前根本没渲染图片。图源 terraria.wiki.gg 直连会 403（防盗链），
+ * 带浏览器 UA + Referer 由服务端取图并落盘缓存，前端只请求同源 /api/item-icon。
+ */
+const ITEM_ICON_DIR = path.join(DATA_DIR, 'item-icons');
+function fetchItemIcon(file) {
+  return new Promise((resolve) => {
+    const go = (u, hops) => {
+      if (hops > 4) return resolve(null);
+      const req = require('https').get(u, {
+        timeout: 15000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+          Referer: 'https://terraria.wiki.gg/wiki/' + file.replace(/\.png$/i, ''),
+          Accept: 'image/png,image/*',
+        },
+      }, (r) => {
+        if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {
+          r.resume();
+          return go(new URL(r.headers.location, u).toString(), hops + 1);
+        }
+        if (r.statusCode !== 200 || !/^image\//i.test(r.headers['content-type'] || '')) {
+          r.resume();
+          return resolve(null);
+        }
+        const chunks = [];
+        let size = 0;
+        r.on('data', (d) => { size += d.length; if (size > 2 * 1024 * 1024) req.destroy(); else chunks.push(d); });
+        r.on('end', () => resolve(size && size <= 2 * 1024 * 1024 ? Buffer.concat(chunks) : null));
+        r.on('error', () => resolve(null));
+      });
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+    };
+    go('https://terraria.wiki.gg/images/' + encodeURIComponent(file), 0);
+  });
+}
+route('GET', '/api/item-icon', async (req, res, url) => {
+  const name = String(url.searchParams.get('name') || '').trim().slice(0, 80);
+  // 只允许物品名常见字符，防路径穿越/SSRF 拼 URL
+  if (!name || !/^[A-Za-z0-9][A-Za-z0-9 '\-\.()&]*$/.test(name)) {
+    res.writeHead(404); return res.end();
+  }
+  const ICON_ALIAS = { 'Fallen Star': 'Star.png' };
+  const file = ICON_ALIAS[name] || name.replace(/\s+/g, '_') + '.png';
+  const key = crypto.createHash('sha1').update(file).digest('hex');
+  const cacheFile = path.join(ITEM_ICON_DIR, key + '.png');
+  const missFile = path.join(ITEM_ICON_DIR, key + '.miss');
+  const serve = (buf) => {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=604800', 'Content-Length': buf.length });
+    res.end(buf);
+  };
+  try {
+    if (fs.existsSync(cacheFile)) return serve(fs.readFileSync(cacheFile));
+    if (fs.existsSync(missFile) && Date.now() - fs.statSync(missFile).mtimeMs < 86400000) {
+      res.writeHead(404); return res.end();
+    }
+  } catch { /* 缓存读失败就重新取 */ }
+  const buf = await fetchItemIcon(file);
+  try {
+    fs.mkdirSync(ITEM_ICON_DIR, { recursive: true });
+    if (buf) fs.writeFileSync(cacheFile, buf);
+    else fs.writeFileSync(missFile, '');
+  } catch { /* 写缓存失败不影响出图 */ }
+  if (!buf) { res.writeHead(404); return res.end(); }
+  serve(buf);
+});
+
 route('GET', '/api/players', async (req, res) => {
+  if (activeIsVanilla()) { const st=vanillaPlayerStatus(); return sendJson(res,200,{ok:true,data:{players:st.players,playercount:st.playercount,vanilla:true,running:st.running}}); }
   const r = await callTs('/v2/players/list');
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
 });
@@ -1542,6 +1655,7 @@ route('POST', '/api/server/proc/launch', async (req, res) => {
   }
   try {
     const name = String(body.name || '').trim();
+    try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine); } catch {}
     syncTshockRestPort(dir, config.tshock.restPort || 7878);
     const wantMax = body.maxPlayers !== undefined ? Number(body.maxPlayers) : Number((act && act.maxPlayers) || 16);
     const maxPlayers = Number.isInteger(wantMax) && wantMax >= 1 && wantMax <= 255 ? wantMax : 16;
@@ -1746,6 +1860,7 @@ route('POST', '/api/player/action', async (req, res) => {
 
 /* ---- 账号 ---- */
 route('GET', '/api/users', async (req, res) => {
+  if (activeIsVanilla()) return sendJson(res,200,{ok:true,data:{users:[],vanilla:true},note:'原版服没有账号系统'});
   const r = await callTs('/v2/users/list');
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
 });
@@ -1782,6 +1897,7 @@ route('POST', '/api/users/destroy', async (req, res) => {
 
 /* ---- 权限组 ---- */
 route('GET', '/api/groups', async (req, res) => {
+  if (activeIsVanilla()) return sendJson(res,200,{ok:true,data:{groups:[],vanilla:true},note:'原版服没有权限组'});
   const r = await callTs('/v2/groups/list');
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
 });
@@ -1829,6 +1945,7 @@ route('POST', '/api/group/destroy', async (req, res) => {
 
 /* ---- 封禁 ---- */
 route('GET', '/api/bans', async (req, res) => {
+  if (activeIsVanilla()) return sendJson(res,200,{ok:true,data:{bans:[],vanilla:true},note:'原版服没有封禁系统'});
   const r = await callTs('/v2/bans/list');
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
 });
@@ -1852,6 +1969,27 @@ route('POST', '/api/bans/destroy', async (req, res) => {
       : await callTs('/v2/bans/destroy', { ban: body.ban, type: body.type || 'name', caseinsensitive: 'false' });
   audit(req, 'ban.destroy', { ban: body.ban, type: body.type }, r.ok ? 'ok' : r.error);
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
+});
+
+
+/* ---- 人物存档（SSC，存在 tshock.sqlite 的 tsCharacter 表） ---- */
+route('GET', '/api/characters', async (req, res) => {
+  if (activeIsVanilla()) return sendJson(res,200,{ok:true,characters:[],note:'原版服没有 SSC 人物存档'});
+  const act = activeServerOf(config);
+  const candidates = [
+    act && act.dir ? path.join(act.dir,'tshock','tshock.sqlite') : '',
+    config.tshock.dir ? path.join(config.tshock.dir,'tshock','tshock.sqlite') : ''
+  ].filter(Boolean);
+  const dbPath = candidates.find(p=>{try{return fs.existsSync(p)}catch{return false}});
+  if(!dbPath) return sendJson(res,200,{ok:true,characters:[],note:'没找到 tshock.sqlite'});
+  try{
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(dbPath,{readOnly:true});
+    const rows=db.prepare(`SELECT u.Username name,u.Usergroup grp,u.LastAccessed last,c.Health health,c.MaxHealth maxHealth,c.Mana mana,c.MaxMana maxMana,c.Inventory inv,c.deathsPVE deathsPVE,c.deathsPVP deathsPVP FROM Users u LEFT JOIN tsCharacter c ON c.Account=u.ID ORDER BY u.ID`).all();
+    db.close();
+    const characters=rows.map(r=>({name:r.name,group:r.grp,lastAccessed:r.last,health:r.health??'-',maxHealth:r.maxHealth??'-',mana:r.mana??'-',maxMana:r.maxMana??'-',deathsPVE:r.deathsPVE??0,deathsPVP:r.deathsPVP??0,items:r.inv?String(r.inv).split('~').filter(x=>x&&!x.startsWith('0,')).length:0}));
+    sendJson(res,200,{ok:true,characters});
+  }catch(e){ sendJson(res,200,{ok:true,characters:[],note:'读取人物存档失败：'+e.message}); }
 });
 
 /* ---- 存档文件 ---- */
@@ -2705,7 +2843,7 @@ route('GET', '/api/vanilla/status', async (req, res) => {
   if (st.adopted) {
     st.connCount = await vanilla.countConns(port).catch(() => 0);
   }
-  const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791) });
+  const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791), publicHost: config.publicHost || '' });
   sendJson(res, 200, {
     ok: true,
     data: Object.assign(st, {
@@ -3310,7 +3448,7 @@ function agentTools() {
         } catch {
           portOpen = false;
         }
-        const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791) });
+        const lan = netlan.collect({ gamePort: port, panelPort: Number(config.panelPort || 8791), publicHost: config.publicHost || '' });
         const tail = String(st.terminal || '')
           .split('\n')
           .filter(Boolean)
@@ -3354,7 +3492,7 @@ function agentTools() {
       desc: '拿局域网联机地址：手机/同网段电脑连哪个 IP 和端口',
       args: {},
       run: async () => {
-        const lan = netlan.collect({ gamePort: Number(config.tshock.serverPort || 7777), panelPort: Number(config.panelPort || 8791) });
+        const lan = netlan.collect({ gamePort: Number(config.tshock.serverPort || 7777), panelPort: Number(config.panelPort || 8791), publicHost: config.publicHost || '' });
         const best = lan.best || {};
         const vPort = Number(config.vanilla.port || 7778);
         return {
@@ -4670,7 +4808,7 @@ route('GET', '/api/stats/online', async (req, res) => {
 route('GET', '/api/net/lan', async (req, res) => {
   const gamePort = Number(config.tshock.serverPort || 7777);
   const panelPort = Number(config.panelPort || 8791);
-  const lan = netlan.collect({ gamePort, panelPort });
+  const lan = netlan.collect({ gamePort, panelPort, publicHost: config.publicHost || '' });
 
   // 游戏端口有没有在听，决定界面上是「现在就能连」还是「先把服务器开起来」
   let gameUp = false;
@@ -4729,7 +4867,7 @@ route('GET', '/api/net/check', async (req, res, url) => {
     // 顺手把内网地址也带上：界面上「填给朋友」要用
     const lan = netlan.collect({
       gamePort: (data.ports.find((p) => p.kind === 'game') || {}).port || Number(config.tshock.serverPort || 7777),
-      panelPort: Number(config.panelPort || 8791)
+      panelPort: Number(config.panelPort || 8791), publicHost: config.publicHost || ''
     });
     sendJson(res, 200, { ok: true, data: { ...data, lan } });
   } catch (err) {
@@ -5028,6 +5166,7 @@ const MIME = {
   '.woff2': 'font/woff2'
 };
 
+const _staticCache=new Map();
 function serveStatic(req, res, pathname) {
   let rel = decodeURIComponent(pathname);
   if (rel === '/' || rel === '') rel = '/index.html';
@@ -5050,12 +5189,16 @@ function serveStatic(req, res, pathname) {
       return;
     }
     const ext = path.extname(full).toLowerCase();
+    const versioned = /[?&]v=/.test(req.url||'');
     const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=86400' };
+      'Cache-Control': ext === '.html' ? 'no-store' : versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=86400' };
     if ((req.headers['accept-encoding']||'').includes('gzip') && data.length > 1024) {
+      const key=full+':'+data.length;
+      let gz=_staticCache.get(key);
+      if(!gz){ gz=require('zlib').gzipSync(data,{level:6}); if(_staticCache.size>60)_staticCache.clear(); _staticCache.set(key,gz); }
       headers['Content-Encoding'] = 'gzip';
       res.writeHead(200, headers);
-      return res.end(require('zlib').gzipSync(data));
+      return res.end(gz);
     }
     res.writeHead(200, headers);
     res.end(data);
@@ -5110,7 +5253,7 @@ function listen(port, attempt = 0) {
       // 远程管理地址：手机 / 另一台电脑直接开这个
       let urls = [];
       try {
-        const lan = netlan.collect({ gamePort: config.tshock.serverPort, panelPort: port });
+        const lan = netlan.collect({ gamePort: config.tshock.serverPort, panelPort: port, publicHost: config.publicHost || '' });
         const real = (lan.list || []).filter((x) => !x.virtual && x.private);
         urls = (real.length ? real : lan.list || []).map((x) => `http://${x.ip}:${port}`);
       } catch {

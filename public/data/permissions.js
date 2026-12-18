@@ -1,130 +1,605 @@
-/*
- * TShock 常用权限节点（参考表）
- * 作用：权限组编辑页的“权限面板”，点一下就把节点加进输入框。
- * 节点名以 TShock 5.x 为准，个别插件可能自定义节点。
- */
+/* TShock 权限节点完整清单：由服务器 GroupList 实际节点生成，含插件节点。 */
 window.TSHOCK_PERMISSIONS = [
   {
-    group: "管理员基础",
-    nodes: [
-      { node: "tshock.admin", desc: "管理员总开关（多数管理命令的父节点）" },
-      { node: "tshock.admin.kick", desc: "踢人" },
-      { node: "tshock.admin.ban", desc: "封禁 / 解封 / 查看封禁列表" },
-      { node: "tshock.admin.mute", desc: "禁言 / 解除禁言" },
-      { node: "tshock.admin.muteall", desc: "全服禁言" },
-      { node: "tshock.admin.kill", desc: "杀死玩家" },
-      { node: "tshock.admin.heal", desc: "治疗玩家" },
-      { node: "tshock.admin.god", desc: "对自己开启无敌" },
-      { node: "tshock.admin.god.others", desc: "对他人开启无敌" },
-      { node: "tshock.admin.hp", desc: "修改玩家血量" },
-      { node: "tshock.admin.buff", desc: "给玩家加 buff" },
-      { node: "tshock.admin.item", desc: "查看他人背包物品信息" },
-      { node: "tshock.admin.user", desc: "账号增删改" },
-      { node: "tshock.admin.group", desc: "用户组增删改" },
-      { node: "tshock.admin.tempgroup", desc: "临时提权" },
-      { node: "tshock.admin.region", desc: "区域（领地）管理" },
-      { node: "tshock.admin.warp", desc: "传送点管理" },
-      { node: "tshock.admin.whitelist", desc: "白名单管理" }
+    "group": "超级管理员",
+    "nodes": [
+      {
+        "node": "*",
+        "desc": "全部权限（超级管理员）"
+      }
     ]
   },
   {
-    group: "世界操作",
-    nodes: [
-      { node: "tshock.world.save", desc: "保存世界" },
-      { node: "tshock.world.settle", desc: "液体沉降" },
-      { node: "tshock.world.time", desc: "修改世界时间" },
-      { node: "tshock.world.butcher", desc: "清理 NPC" },
-      { node: "tshock.world.meteor", desc: "召唤陨石" },
-      { node: "tshock.world.bloodmoon", desc: "切换血月" },
-      { node: "tshock.world.eclipse", desc: "触发日食" },
-      { node: "tshock.world.invasion", desc: "触发入侵事件" },
-      { node: "tshock.world.maxspawns", desc: "设置最大刷怪数" },
-      { node: "tshock.world.spawnrate", desc: "设置刷怪速率" }
+    "group": "插件（经济/家点/圈地/TPA/分队）",
+    "nodes": [
+      {
+        "node": "autoteam.toggle",
+        "desc": "开关自动分队"
+      },
+      {
+        "node": "economics.bank.pay",
+        "desc": "经济：转账"
+      },
+      {
+        "node": "economics.bank.query",
+        "desc": "经济：查余额"
+      },
+      {
+        "node": "economics.deal.use",
+        "desc": "经济：玩家交易"
+      },
+      {
+        "node": "economics.regain",
+        "desc": "经济：物品回收"
+      },
+      {
+        "node": "essentials.find",
+        "desc": "查找玩家"
+      },
+      {
+        "node": "essentials.home.delete",
+        "desc": "删除家点"
+      },
+      {
+        "node": "essentials.home.tp",
+        "desc": "传送回家点"
+      },
+      {
+        "node": "essentials.tp.back",
+        "desc": "返回上个位置"
+      },
+      {
+        "node": "essentials.tpallow",
+        "desc": "允许他人传送到自己"
+      },
+      {
+        "node": "house.use",
+        "desc": "私人领域圈地"
+      },
+      {
+        "node": "tprequest.gettpr",
+        "desc": "查看传送请求"
+      },
+      {
+        "node": "tprequest.tpat",
+        "desc": "接受传送请求"
+      },
+      {
+        "node": "tprequest.tpauto",
+        "desc": "自动接受传送请求"
+      }
     ]
   },
   {
-    group: "物品与建造",
-    nodes: [
-      { node: "tshock.item", desc: "生成物品（/item）" },
-      { node: "tshock.give", desc: "直接给玩家物品（/give）" },
-      { node: "tshock.clear", desc: "清理掉落物" },
-      { node: "tshock.itemban", desc: "物品禁用管理" },
-      { node: "tshock.projban", desc: "射弹禁用管理" },
-      { node: "tshock.tileban", desc: "方块禁用管理" },
-      { node: "tshock.antibuild", desc: "禁止建筑开关" },
-      { node: "tshock.protectspawn", desc: "出生点保护开关" }
+    "group": "账号",
+    "nodes": [
+      {
+        "node": "tshock.account.changepassword",
+        "desc": "修改自己密码"
+      },
+      {
+        "node": "tshock.account.login",
+        "desc": "登录账号"
+      },
+      {
+        "node": "tshock.account.logout",
+        "desc": "退出登录"
+      },
+      {
+        "node": "tshock.account.register",
+        "desc": "注册账号"
+      },
+      {
+        "node": "tshock.accountinfo.check",
+        "desc": "查看账号信息"
+      },
+      {
+        "node": "tshock.accountinfo.details",
+        "desc": "查看账号详情"
+      }
     ]
   },
   {
-    group: "传送",
-    nodes: [
-      { node: "tshock.tp", desc: "传送到他人" },
-      { node: "tshock.tp.others", desc: "把他人传送过来" },
-      { node: "tshock.spawn", desc: "回出生点" },
-      { node: "tshock.home", desc: "设置 / 使用自己的家" },
-      { node: "tshock.warp", desc: "使用传送点" },
-      { node: "tshock.pos", desc: "查看坐标" }
+    "group": "管理员",
+    "nodes": [
+      {
+        "node": "tshock.admin.antibuild",
+        "desc": "禁止建造管理"
+      },
+      {
+        "node": "tshock.admin.ban",
+        "desc": "封禁玩家"
+      },
+      {
+        "node": "tshock.admin.broadcast",
+        "desc": "全服广播"
+      },
+      {
+        "node": "tshock.admin.group",
+        "desc": "管理用户组"
+      },
+      {
+        "node": "tshock.admin.itemban",
+        "desc": "禁用物品管理"
+      },
+      {
+        "node": "tshock.admin.kick",
+        "desc": "踢出玩家"
+      },
+      {
+        "node": "tshock.admin.mute",
+        "desc": "禁言玩家"
+      },
+      {
+        "node": "tshock.admin.noban",
+        "desc": "免于被封禁"
+      },
+      {
+        "node": "tshock.admin.nokick",
+        "desc": "免于被踢出"
+      },
+      {
+        "node": "tshock.admin.projectileban",
+        "desc": "禁用弹幕管理"
+      },
+      {
+        "node": "tshock.admin.region",
+        "desc": "区域保护管理"
+      },
+      {
+        "node": "tshock.admin.savessi",
+        "desc": "保存 SSC 背包"
+      },
+      {
+        "node": "tshock.admin.seeplayerids",
+        "desc": "查看玩家 ID"
+      },
+      {
+        "node": "tshock.admin.tempgroup",
+        "desc": "临时用户组"
+      },
+      {
+        "node": "tshock.admin.tileban",
+        "desc": "禁用方块管理"
+      },
+      {
+        "node": "tshock.admin.userinfo",
+        "desc": "查看用户信息"
+      },
+      {
+        "node": "tshock.admin.viewlogs",
+        "desc": "查看日志"
+      },
+      {
+        "node": "tshock.admin.warp",
+        "desc": "管理传送点"
+      }
     ]
   },
   {
-    group: "服务器与聊天",
-    nodes: [
-      { node: "tshock.cfg", desc: "服务器配置级操作（reload / off / 关服）" },
-      { node: "tshock.broadcast", desc: "全服广播" },
-      { node: "tshock.info", desc: "查看服务器信息" },
-      { node: "tshock.playing", desc: "查看在线玩家" },
-      { node: "tshock.log", desc: "游戏内查看日志" },
-      { node: "tshock.pvp", desc: "切换 PVP" },
-      { node: "tshock.su", desc: "临时超级管理员（极高危）" },
-      { node: "tshock.sudo", desc: "以他人身份执行命令（高危）" }
+    "group": "聊天与杂项",
+    "nodes": [
+      {
+        "node": "tshock.annoy",
+        "desc": "整蛊玩家"
+      },
+      {
+        "node": "tshock.buff.others",
+        "desc": "给他人加增益"
+      },
+      {
+        "node": "tshock.buff.self",
+        "desc": "给自己加增益"
+      },
+      {
+        "node": "tshock.canchat",
+        "desc": "可以聊天"
+      },
+      {
+        "node": "tshock.clear",
+        "desc": "清理地面物品"
+      },
+      {
+        "node": "tshock.godmode",
+        "desc": "无敌模式"
+      },
+      {
+        "node": "tshock.godmode.other",
+        "desc": "给他人无敌"
+      },
+      {
+        "node": "tshock.heal",
+        "desc": "治疗"
+      },
+      {
+        "node": "tshock.info",
+        "desc": "查看服务器信息"
+      },
+      {
+        "node": "tshock.kill",
+        "desc": "击杀玩家"
+      },
+      {
+        "node": "tshock.partychat",
+        "desc": "队伍聊天"
+      },
+      {
+        "node": "tshock.projectiles.usebanned",
+        "desc": "使用被禁弹幕"
+      },
+      {
+        "node": "tshock.reservedslot",
+        "desc": "保留席位"
+      },
+      {
+        "node": "tshock.sendemoji",
+        "desc": "发送表情"
+      },
+      {
+        "node": "tshock.slap",
+        "desc": "拍打玩家"
+      },
+      {
+        "node": "tshock.su",
+        "desc": "切换超级管理员"
+      },
+      {
+        "node": "tshock.superadmin.*",
+        "desc": "超级管理员全部权限"
+      },
+      {
+        "node": "tshock.synclocalarea",
+        "desc": "同步周围区域"
+      },
+      {
+        "node": "tshock.thirdperson",
+        "desc": "第三人称视角"
+      },
+      {
+        "node": "tshock.tiles.usebanned",
+        "desc": "使用被禁方块"
+      },
+      {
+        "node": "tshock.warp",
+        "desc": "使用传送点"
+      },
+      {
+        "node": "tshock.whisper",
+        "desc": "私聊"
+      }
     ]
   },
   {
-    group: "反作弊豁免（谨慎授予）",
-    nodes: [
-      { node: "tshock.ignore.ssc", desc: "绕过 SSC 校验" },
-      { node: "tshock.ignore.damage", desc: "绕过伤害校验" },
-      { node: "tshock.ignore.projectile", desc: "绕过射弹校验" },
-      { node: "tshock.ignore.itemstack", desc: "绕过物品堆叠校验" },
-      { node: "tshock.ignore.banneditem", desc: "可持有被禁物品" },
-      { node: "tshock.ignore.place", desc: "绕过放置校验" },
-      { node: "tshock.ignore.getitem", desc: "绕过拾取校验" },
-      { node: "tshock.ignore.noclip", desc: "允许穿墙（noclip）" },
-      { node: "tshock.ignore.hp", desc: "绕过血量校验" },
-      { node: "tshock.ignore.mana", desc: "绕过法力校验" },
-      { node: "tshock.ignore.buff", desc: "绕过 buff 校验" },
-      { node: "tshock.ignore.liquid", desc: "绕过液体校验" }
+    "group": "服务器配置",
+    "nodes": [
+      {
+        "node": "tshock.cfg.*",
+        "desc": "服务器配置全部"
+      },
+      {
+        "node": "tshock.cfg.createdumps",
+        "desc": "生成转储文件"
+      },
+      {
+        "node": "tshock.cfg.maintenance",
+        "desc": "维护/关服重启"
+      },
+      {
+        "node": "tshock.cfg.whitelist",
+        "desc": "白名单管理"
+      }
     ]
   },
   {
-    group: "SSC 服务器角色",
-    nodes: [
-      { node: "tshock.ssc.override", desc: "用服务器存档覆盖玩家角色" },
-      { node: "tshock.ssc.save", desc: "保存全部 SSC 数据" },
-      { node: "tshock.ssc.upload", desc: "上传玩家角色数据" }
+    "group": "反作弊豁免（谨慎授予）",
+    "nodes": [
+      {
+        "node": "tshock.ignore.damage",
+        "desc": "免伤害检测"
+      },
+      {
+        "node": "tshock.ignore.dropbanneditem",
+        "desc": "免禁物品掉落检测"
+      },
+      {
+        "node": "tshock.ignore.hp",
+        "desc": "免生命异常检测"
+      },
+      {
+        "node": "tshock.ignore.itemstack",
+        "desc": "免物品堆叠检测"
+      },
+      {
+        "node": "tshock.ignore.liquid",
+        "desc": "免液体检测"
+      },
+      {
+        "node": "tshock.ignore.mp",
+        "desc": "免魔力异常检测"
+      },
+      {
+        "node": "tshock.ignore.paint",
+        "desc": "免涂漆检测"
+      },
+      {
+        "node": "tshock.ignore.placetile",
+        "desc": "免放置检测"
+      },
+      {
+        "node": "tshock.ignore.projectile",
+        "desc": "免弹幕检测"
+      },
+      {
+        "node": "tshock.ignore.removetile",
+        "desc": "免挖掘检测"
+      },
+      {
+        "node": "tshock.ignore.sendtilesquare",
+        "desc": "免区域同步检测"
+      }
     ]
   },
   {
-    group: "REST 接口",
-    nodes: [
-      { node: "tshock.rest.users.view", desc: "REST：查看账号" },
-      { node: "tshock.rest.users.manage", desc: "REST：管理账号" },
-      { node: "tshock.rest.bans.view", desc: "REST：查看封禁" },
-      { node: "tshock.rest.bans.manage", desc: "REST：管理封禁" },
-      { node: "tshock.rest.groups.view", desc: "REST：查看用户组" },
-      { node: "tshock.rest.groups.manage", desc: "REST：管理用户组" },
-      { node: "tshock.rest.kick", desc: "REST：踢人" },
-      { node: "tshock.rest.mute", desc: "REST：禁言" },
-      { node: "tshock.rest.kill", desc: "REST：杀玩家" },
-      { node: "tshock.rest.cfg", desc: "REST：保存世界 / 配置类" },
-      { node: "tshock.rest.causeevents", desc: "REST：触发世界事件" }
+    "group": "物品",
+    "nodes": [
+      {
+        "node": "tshock.item.give",
+        "desc": "给予物品"
+      },
+      {
+        "node": "tshock.item.spawn",
+        "desc": "生成物品"
+      },
+      {
+        "node": "tshock.item.usebanned",
+        "desc": "使用被禁物品"
+      }
     ]
   },
   {
-    group: "账号（普通玩家）",
-    nodes: [
-      { node: "tshock.account.changepassword", desc: "修改自己的密码" },
-      { node: "tshock.account.info", desc: "查看账号信息" }
+    "group": "旅途模式",
+    "nodes": [
+      {
+        "node": "tshock.journey.biomespreadfreeze",
+        "desc": "旅途：冻结生态蔓延"
+      },
+      {
+        "node": "tshock.journey.godmode",
+        "desc": "旅途：无敌"
+      },
+      {
+        "node": "tshock.journey.placementrange",
+        "desc": "旅途：放置范围"
+      },
+      {
+        "node": "tshock.journey.rain.freeze",
+        "desc": "旅途：冻结雨"
+      },
+      {
+        "node": "tshock.journey.rain.strength",
+        "desc": "旅途：雨强度"
+      },
+      {
+        "node": "tshock.journey.research",
+        "desc": "旅途：研究复制"
+      },
+      {
+        "node": "tshock.journey.setdifficulty",
+        "desc": "旅途：设难度"
+      },
+      {
+        "node": "tshock.journey.setspawnrate",
+        "desc": "旅途：设刷怪率"
+      },
+      {
+        "node": "tshock.journey.time.freeze",
+        "desc": "旅途：冻结时间"
+      },
+      {
+        "node": "tshock.journey.time.set",
+        "desc": "旅途：设时间"
+      },
+      {
+        "node": "tshock.journey.time.setspeed",
+        "desc": "旅途：时间速度"
+      },
+      {
+        "node": "tshock.journey.wind.freeze",
+        "desc": "旅途：冻结风"
+      },
+      {
+        "node": "tshock.journey.wind.strength",
+        "desc": "旅途：风强度"
+      }
+    ]
+  },
+  {
+    "group": "NPC",
+    "nodes": [
+      {
+        "node": "tshock.npc.butcher",
+        "desc": "屠杀 NPC"
+      },
+      {
+        "node": "tshock.npc.clearanglerquests",
+        "desc": "清除渔夫任务"
+      },
+      {
+        "node": "tshock.npc.hurttown",
+        "desc": "伤害城镇 NPC"
+      },
+      {
+        "node": "tshock.npc.invade",
+        "desc": "触发入侵"
+      },
+      {
+        "node": "tshock.npc.maxspawns",
+        "desc": "设最大刷怪"
+      },
+      {
+        "node": "tshock.npc.rename",
+        "desc": "NPC 改名"
+      },
+      {
+        "node": "tshock.npc.spawnboss",
+        "desc": "生成 Boss"
+      },
+      {
+        "node": "tshock.npc.spawnmob",
+        "desc": "生成怪物"
+      },
+      {
+        "node": "tshock.npc.spawnpets",
+        "desc": "生成宠物"
+      },
+      {
+        "node": "tshock.npc.spawnrate",
+        "desc": "设刷怪率"
+      },
+      {
+        "node": "tshock.npc.startdd2",
+        "desc": "开启撒旦军队"
+      },
+      {
+        "node": "tshock.npc.startinvasion",
+        "desc": "开启入侵"
+      },
+      {
+        "node": "tshock.npc.summonboss",
+        "desc": "召唤 Boss"
+      }
+    ]
+  },
+  {
+    "group": "REST 接口",
+    "nodes": [
+      {
+        "node": "tshock.rest.*",
+        "desc": "REST 接口全部"
+      }
+    ]
+  },
+  {
+    "group": "SSC 服务器角色",
+    "nodes": [
+      {
+        "node": "tshock.ssc.upload",
+        "desc": "上传 SSC 人物"
+      },
+      {
+        "node": "tshock.ssc.upload.others",
+        "desc": "上传他人 SSC 人物"
+      }
+    ]
+  },
+  {
+    "group": "传送",
+    "nodes": [
+      {
+        "node": "tshock.tp.allothers",
+        "desc": "传送所有人"
+      },
+      {
+        "node": "tshock.tp.block",
+        "desc": "传送到方块"
+      },
+      {
+        "node": "tshock.tp.demonconch",
+        "desc": "恶魔海螺传送"
+      },
+      {
+        "node": "tshock.tp.getpos",
+        "desc": "查看坐标"
+      },
+      {
+        "node": "tshock.tp.home",
+        "desc": "传送回家"
+      },
+      {
+        "node": "tshock.tp.magicconch",
+        "desc": "魔法海螺传送"
+      },
+      {
+        "node": "tshock.tp.npc",
+        "desc": "传送到 NPC"
+      },
+      {
+        "node": "tshock.tp.others",
+        "desc": "传送他人"
+      },
+      {
+        "node": "tshock.tp.override",
+        "desc": "强制传送"
+      },
+      {
+        "node": "tshock.tp.pos",
+        "desc": "传送到坐标"
+      },
+      {
+        "node": "tshock.tp.pylon",
+        "desc": "晶塔传送"
+      },
+      {
+        "node": "tshock.tp.rod",
+        "desc": "混沌传送杖"
+      },
+      {
+        "node": "tshock.tp.self",
+        "desc": "传送自己"
+      },
+      {
+        "node": "tshock.tp.silent",
+        "desc": "静默传送"
+      },
+      {
+        "node": "tshock.tp.spawn",
+        "desc": "传送到出生点"
+      },
+      {
+        "node": "tshock.tp.tppotion",
+        "desc": "传送药水"
+      },
+      {
+        "node": "tshock.tp.wormhole",
+        "desc": "虫洞药水传送"
+      }
+    ]
+  },
+  {
+    "group": "世界",
+    "nodes": [
+      {
+        "node": "tshock.world.*",
+        "desc": "世界管理全部"
+      },
+      {
+        "node": "tshock.world.editspawn",
+        "desc": "编辑出生点保护"
+      },
+      {
+        "node": "tshock.world.modify",
+        "desc": "修改世界（挖/放）"
+      },
+      {
+        "node": "tshock.world.movenpc",
+        "desc": "移动 NPC"
+      },
+      {
+        "node": "tshock.world.paint",
+        "desc": "涂漆"
+      },
+      {
+        "node": "tshock.world.time.*",
+        "desc": "世界时间全部"
+      },
+      {
+        "node": "tshock.world.time.set",
+        "desc": "设置世界时间"
+      },
+      {
+        "node": "tshock.world.worldupgrades",
+        "desc": "世界升级（生命果等）"
+      }
     ]
   }
 ];
