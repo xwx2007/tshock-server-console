@@ -12,7 +12,7 @@ const S = {
   invPlayer: null,
   groupSelected: null,
   consoleLog: [],
-  // 参观模式（没登录、只看不改）：点了登录页的「先参观看看」就是 true，只用来决定横幅/按钮长相
+  // 参观模式（没登录、只看不改）：点了登录页的「参观模式」就是 true，只用来决定横幅/按钮长相
   guest: false,
   // dsh 引擎已移除，面板只有一个形态（保留字段是给老设置兼容）
   edition: 'full'
@@ -323,14 +323,14 @@ async function api(path, opts = {}) {
 
 /* ------------------------------ 骨架 ------------------------------ */
 
-const LOGIN_HINT_1 = '第一次用？启动面板的窗口里会打印访问密码，复制过来即可。没有密码也可以先点「先参观看看」，各个页面都能看，只是不能改。';
+const LOGIN_HINT_1 = '第一次用？启动面板的窗口里会打印访问密码，复制过来即可。没有密码也可以先点「参观模式」，各个页面都能看，只是不能改。';
 const LOGIN_HINT_2 = '输入面板密码登录（启动面板的窗口里会打印）。只是看看的话，点下面「继续参观」关掉这个框。';
 
 function showLogin() {
   $('#login').classList.remove('hide');
   $('#app').classList.add('hide');
   const gb = $('#loginGuestBtn');
-  if (gb) gb.textContent = '先参观看看（不用密码）';
+  if (gb) gb.textContent = '参观模式（不用密码）';
   const h = $('#loginHint');
   if (h) h.textContent = LOGIN_HINT_1;
   setTimeout(() => $('#loginPassword').focus(), 50);
@@ -368,7 +368,7 @@ function openLoginOverlay() {
 function closeLoginOverlay() {
   $('#login').classList.add('hide');
   const gb = $('#loginGuestBtn');
-  if (gb) gb.textContent = '先参观看看（不用密码）';
+  if (gb) gb.textContent = '参观模式（不用密码）';
   const h = $('#loginHint');
   if (h) h.textContent = LOGIN_HINT_1;
 }
@@ -5822,7 +5822,7 @@ async function renderSettings(view) {
         <button class="btn" id="savePass">修改密码</button>
       </div>
       <div class="note danger">面板默认对整个局域网开着（0.0.0.0），手机和另一台电脑能直接管这台服，所以密码要够强。只在自己这台机器用，就把下面「监听范围」改回「只有本机」。</div>
-      <div class="note">没输密码的人也可以点登录页的「先参观看看」进来：各个页面都能看，但启动/停止、改配置、删存档、发命令一律被拒，登录后才恢复。</div>
+      <div class="note">没输密码的人也可以点登录页的「参观模式」进来：各个页面都能看，但启动/停止、改配置、删存档、发命令一律被拒，登录后才恢复。</div>
       <label class="field" style="margin-top:12px"><span>监听范围 <span class="mini muted">（改完要重启面板；游戏服务器不受影响）</span></span>
         <select id="panelBind">
           <option value="lan" ${info.lanOpen ? 'selected' : ''}>整个局域网（手机 / 另一台电脑能远程开面板）</option>
@@ -6939,7 +6939,7 @@ $('#loginForm').addEventListener('submit', async (e) => {
   boot();
 });
 
-/* 登录页「先参观看看（不用密码）」：不输密码先看看各个页面，只看不改；
+/* 登录页「参观模式（不用密码）」：不输密码先看看各个页面，只看不改；
    参观中再点开登录框时，这颗按钮就变成「继续参观（先不登录）」，点它只是关掉登录框。 */
 $('#loginGuestBtn').addEventListener('click', async () => {
   if ($('#app').classList.contains('hide')) {
