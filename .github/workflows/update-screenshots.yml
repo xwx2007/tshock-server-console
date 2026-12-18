@@ -1,0 +1,102 @@
+name: update-screenshots
+on:
+  workflow_dispatch:
+  push:
+    branches: [tmp-update-screenshots]
+    paths: [.github/workflows/update-screenshots.yml]
+permissions:
+  contents: write
+jobs:
+  shots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: tmp-update-screenshots
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install playwright and CJK fonts
+        run: |
+          npm install --no-save playwright@1.49.1
+          npx playwright install --with-deps chromium
+          sudo apt-get install -y fonts-noto-cjk
+      - name: start panel in demo mode
+        run: |
+          nohup node server.js --demo --port 8793 > /tmp/panel.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8793/ > /dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:8793/ > /dev/null || { cat /tmp/panel.log; exit 1; }
+          echo started; cat /tmp/panel.log
+      - name: take screenshots
+        run: |
+          cat > /tmp/shots.js <<'JS'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const BASE = 'http://127.0.0.1:8793';
+          const pages = [
+            ['console', 'console.png', '总控制台', false],
+            ['console', 'plaza.png', '总控制台', true],
+            ['world', 'world.png', '世界管理', false],
+            ['players', 'players.png', '在线玩家', false],
+            ['store', 'store.png', '插件广场', false],
+            ['files', 'files.png', '存档备份', false],
+            ['groups', 'groups.png', '权限组', false],
+            ['commands', 'commands.png', '命令手册', false],
+          ];
+          async function settle(page, title) {
+            await page.waitForLoadState('networkidle').catch(() => {});
+            if (title) await page.getByText(title, { exact: false }).first().waitFor({ timeout: 10000 }).catch(() => console.log('title not found:', title));
+            for (const name of ['跳过', '知道了', '完成', '关闭']) {
+              const b = page.getByRole('button', { name, exact: true }).first();
+              if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); await page.waitForTimeout(500); break; }
+            }
+            await page.addStyleTag({ content: '*{animation:none!important;transition:none!important}' }).catch(() => {});
+            await page.evaluate(() => window.scrollTo(0, 0));
+            await page.waitForTimeout(1500);
+          }
+          (async () => {
+            const browser = await chromium.launch();
+            const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 }, locale: 'zh-CN', colorScheme: 'dark' });
+            const page = await ctx.newPage();
+            await page.goto(BASE + '/#/console', { waitUntil: 'domcontentloaded' });
+            await settle(page, '总控制台');
+            const bodyText = await page.evaluate(() => document.body.innerText.slice(0, 2000));
+            console.log('DEMO_TEXT_PRESENT:', bodyText.includes('演示'));
+            for (const [route, file, title, full] of pages) {
+              await page.goto(BASE + '/#/' + route, { waitUntil: 'domcontentloaded' });
+              await settle(page, title);
+              await page.screenshot({ path: 'docs/screenshots/' + file, fullPage: full });
+              console.log(file, fs.statSync('docs/screenshots/' + file).size);
+            }
+            await page.goto(BASE + '/#/console', { waitUntil: 'domcontentloaded' });
+            await settle(page, '总控制台');
+            const lightBtn = page.getByRole('button', { name: /白天/ }).first();
+            if (await lightBtn.isVisible().catch(() => false)) { await lightBtn.click(); await page.waitForTimeout(1200); }
+            else console.log('light toggle not found');
+            await page.evaluate(() => window.scrollTo(0, 0));
+            await page.screenshot({ path: 'docs/screenshots/light.png' });
+            console.log('light.png', fs.statSync('docs/screenshots/light.png').size);
+            const mctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'zh-CN', colorScheme: 'dark' });
+            const mpage = await mctx.newPage();
+            await mpage.goto(BASE + '/#/console', { waitUntil: 'domcontentloaded' });
+            await settle(mpage, '总控制台');
+            await mpage.screenshot({ path: 'docs/screenshots/mobile.png' });
+            console.log('mobile.png', fs.statSync('docs/screenshots/mobile.png').size);
+            await browser.close();
+          })().catch(e => { console.error(e); process.exit(1); });
+          JS
+          node /tmp/shots.js
+          ls -l docs/screenshots/
+          file docs/screenshots/*.png
+      - name: commit screenshots to temp branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add docs/screenshots/plaza.png docs/screenshots/console.png docs/screenshots/world.png docs/screenshots/players.png docs/screenshots/store.png docs/screenshots/files.png docs/screenshots/groups.png docs/screenshots/commands.png docs/screenshots/light.png docs/screenshots/mobile.png
+          git status --short
+          git diff --cached --stat
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m 'docs: 更新 README 界面截图为改版后界面'
+          git push origin HEAD:tmp-update-screenshots
