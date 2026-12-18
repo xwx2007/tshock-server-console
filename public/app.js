@@ -3890,11 +3890,14 @@ async function renderConsole(view) {
       <button class="btn small ghost" id="srvReload" type="button">刷新状态</button>
       <button class="btn small ghost" id="srvLibLink" type="button">服务器库 →</button>
     </div>
-    <div class="netbar" id="netBar">
+    <div class="netbar${netCollapsed() ? ' is-collapsed' : ''}" id="netBar">
       <div class="netbar-head">
         <b>能不能联机</b>
         <span class="netbar-sum" id="netSum">检查中…</span>
-        <button class="btn small ghost" id="netRefresh" type="button">重新检查</button>
+        <span class="netbar-acts">
+          <button class="btn small ghost" id="netRefresh" type="button">重新检查</button>
+          <button class="btn small ghost" id="netToggle" type="button" aria-expanded="${netCollapsed() ? 'false' : 'true'}">${netCollapsed() ? '展开' : '收起'}</button>
+        </span>
       </div>
       <div class="netbar-body" id="netBody"><div class="mini muted">正在看端口和防火墙…</div></div>
     </div>
@@ -3984,6 +3987,9 @@ async function renderConsole(view) {
      三件事一次说清：端口在不在听、防火墙放没放、是不是云服务器（安全组）。
      文案尽量说人话，别让人去猜「入站规则」「安全组」是什么意思。 */
   let netState = null;
+  function netCollapsed() {
+    try { return localStorage.getItem('plaza.netCollapsed') === '1'; } catch { return false; }
+  }
 
   const loadNet = async (afterStart) => {
     const body = $('#netBody');
@@ -4020,15 +4026,17 @@ async function renderConsole(view) {
       p.kind === 'panel' ? '面板网页（手机 / 别的电脑打开）' : p.kind === 'rest' ? 'REST（面板管服务器用，朋友不用管）' : '游戏（朋友进服）';
     const rows = ports
       .map((p) => {
+        const isRest = p.kind === 'rest';
         const fw = p.firewall || {};
-        const fwText =
-          fw.allowed === true
+        const fwText = isRest
+          ? '<span class="pill ok">本机自用，不用放行</span>'
+          : fw.allowed === true
             ? '<span class="pill ok">防火墙已放行</span>'
             : fw.allowed === false
               ? '<span class="pill bad">防火墙拦着</span>'
               : '<span class="pill warn">防火墙没放行</span>';
         const listenText = p.listening ? '<span class="pill ok">端口在听</span>' : '<span class="pill">端口没听</span>';
-        const needOpen = fw.allowed !== true;
+        const needOpen = !isRest && fw.allowed !== true;
         return `<div class="net-row">
           <span class="net-what">${esc(whatOf(p))}</span>
           <span class="net-port mono">${p.port}</span>
@@ -4053,7 +4061,6 @@ async function renderConsole(view) {
       )
       .join('');
 
-    const allPorts = ports.filter((p) => p.firewall && p.firewall.allowed !== true).map((p) => p.port);
     const manual = d.manual || [];
 
     body.innerHTML = `
@@ -4090,6 +4097,15 @@ async function renderConsole(view) {
   view.addEventListener('click', async (e) => {
     if (e.target.id === 'netRefresh') {
       loadNet(false);
+      return;
+    }
+    if (e.target.id === 'netToggle') {
+      const bar = $('#netBar');
+      if (!bar) return;
+      const col = bar.classList.toggle('is-collapsed');
+      e.target.textContent = col ? '展开' : '收起';
+      e.target.setAttribute('aria-expanded', col ? 'false' : 'true');
+      try { localStorage.setItem('plaza.netCollapsed', col ? '1' : '0'); } catch {}
       return;
     }
     const open = e.target.closest('[data-netopen]');

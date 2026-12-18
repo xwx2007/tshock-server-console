@@ -1892,7 +1892,10 @@ ul.chk li.warn { color: var(--warn, #f5c451); }
 .netbar-sum.ok { border-color: var(--ok); color: var(--ok); }
 .netbar-sum.warn { border-color: var(--warn); color: var(--warn); }
 .netbar-head .btn { margin-left: auto; }
+.netbar-acts { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.netbar-head .netbar-acts .btn { margin-left: 0; }
 .netbar-body { margin-top: 8px; display: grid; gap: 6px; }
+.netbar.is-collapsed .netbar-body { display: none; }
 .net-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px;
