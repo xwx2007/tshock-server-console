@@ -612,6 +612,14 @@ function startPolling() {
  * 总览页的“活数据”局部刷新：只改数字和标签，不重建 DOM。
  * 这样自动轮询不会再让页面一闪一闪。
  */
+/** 当前实例的对外端口（7777/7779 这种；TShock REST 自己报的 status.port 可能是内网后端端口 6777，不能直接给玩家看） */
+function activeGamePort() {
+  const info = S.info || {};
+  const list = info.servers || [];
+  const act = list.find((x) => x.id === info.activeServer) || list.find((x) => x.active) || null;
+  return act ? Number(act.port) || 0 : 0;
+}
+
 function updatePlazaLive(st) {
   const status = st.status || {};
   const world = st.world || {};
@@ -634,7 +642,7 @@ function updatePlazaLive(st) {
   const wrow = document.getElementById('heroWorld');
   if (wrow) {
     wrow.textContent = on
-      ? `世界：${world.name || status.world || '未知'} · 端口 ${status.port || '-'}`
+      ? `世界：${world.name || status.world || '未知'} · 端口 ${activeGamePort() || status.port || '-'}`
       : srvRunning
         ? '进程已经在跑了，正在等它把 REST 接口打开（一般要 20 秒左右）'
         : '服务器没跑，所以下面没有世界 / 时间 / 在线人数这些实时数据';
@@ -3849,7 +3857,8 @@ async function renderConsole(view) {
   const _status = _st.status || {};
   const _world = _st.world || {};
   const _on = !!(_st.conn && _st.conn.connected);
-  const _port = _status.port || (active && active.port) || '';
+  const _port = (active && active.port) || activeGamePort() || _status.port || '';
+  const _host = (S.info && S.info.publicHost) || location.hostname;
   view.innerHTML = `
   <div class="card" id="consoleStatus">
     <h3><span class="dot"></span><span id="heroTitle">${esc(_world.name || _status.name || (_on ? '服务器正在运行' : '服务器还没启动'))}</span>
@@ -3857,7 +3866,7 @@ async function renderConsole(view) {
     <div class="btn-row">
       <span class="tag ${_on ? 'green' : 'red'}" id="liveConn">${_on ? '● 运行中' : '● 未连接'}</span>
       <span class="tag" id="livePlayersTag">在线 ${esc(String(_status.playercount ?? 0))} / ${esc(String(_status.maxplayers || '?'))}</span>
-      ${_port ? `<b>${esc(location.hostname)}:${esc(String(_port))}</b><button class="btn small" id="copyGameAddr" type="button">复制游戏地址</button>` : ''}
+      ${_port ? `<b>${esc(_host)}:${esc(String(_port))}</b><button class="btn small" id="copyGameAddr" type="button">复制游戏地址</button>` : ''}
       <button class="btn small ghost" data-go="world" type="button">世界操作</button>
       <button class="btn small ghost" data-go="players" type="button">在线玩家</button>
       <button class="btn small ghost" data-go="files" type="button">存档与备份</button>
@@ -3933,7 +3942,7 @@ async function renderConsole(view) {
 
   const _copyBtn = $('#copyGameAddr', view);
   if (_copyBtn) _copyBtn.addEventListener('click', async () => {
-    const addr = location.hostname + ':' + _port;
+    const addr = _host + ':' + _port;
     const ok = await copyText(addr);
     toast(ok ? '已复制游戏地址' : '复制被浏览器挡了', addr, ok ? '' : 'err');
   });

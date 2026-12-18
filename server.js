@@ -700,6 +700,7 @@ route('GET', '/api/info', async (req, res) => {
     paths: config.paths,
     panelPort: config.panelPort,
     panelHost: config.panelHost,
+    publicHost: config.publicHost || '',
     lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
     pollMs: config.pollMs,
     activeServer: config.activeServer || '',
