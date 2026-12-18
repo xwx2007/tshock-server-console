@@ -31,7 +31,7 @@ jobs:
           echo started; cat /tmp/panel.log
       - name: take screenshots
         run: |
-          cat > /tmp/shots.js <<'JS'
+          cat > shots-tmp.js <<'JS'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const BASE = 'http://127.0.0.1:8793';
@@ -87,7 +87,8 @@ jobs:
             await browser.close();
           })().catch(e => { console.error(e); process.exit(1); });
           JS
-          node /tmp/shots.js
+          node shots-tmp.js
+          rm -f shots-tmp.js
           ls -l docs/screenshots/
           file docs/screenshots/*.png
       - name: commit screenshots to temp branch
