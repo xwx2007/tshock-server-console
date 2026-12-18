@@ -11,6 +11,8 @@
 [![node](https://img.shields.io/badge/Node.js-%E2%89%A518-3c873a?style=flat-square)](https://nodejs.org/)
 [![platform](https://img.shields.io/badge/Windows%20%7C%20Linux-10b981?style=flat-square)](#下载)
 
+**🌐 支持 10 种界面语言：简体中文、繁體中文、English、Русский、Español、Français、Deutsch、Português、한국어、Tiếng Việt，物品名随界面语言切换。**
+
 [下载安装包](#下载) · [界面预览](#界面预览) · [核心功能](#核心功能) · [快速开始](#快速开始) · [联机排错](#联机朋友进不来先看这里)
 
 </div>
