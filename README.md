@@ -6,7 +6,7 @@
 
 **开服、管世界、管玩家、装插件、备份存档、排查联机问题——打开浏览器，一个页面全搞定。**
 
-[![version](https://img.shields.io/badge/version-1.2.7-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
+[![version](https://img.shields.io/badge/version-1.2.8-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
 [![license](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 [![node](https://img.shields.io/badge/Node.js-%E2%89%A518-3c873a?style=flat-square)](https://nodejs.org/)
 [![platform](https://img.shields.io/badge/Windows%20%7C%20Linux-10b981?style=flat-square)](#下载)
@@ -39,6 +39,8 @@
 - 🛡️ **排错有依据**：联机体检条一次检查面板口 / 游戏口 / REST 口 / 防火墙 / 云安全组，90+ 条命令手册随查随用
 - 🌐 **10 种界面语言 + 深/浅主题 + 手机可用**：中文、繁體中文、English、Русский、Español、Français、Deutsch、Português、한국어、Tiếng Việt
 - 🔒 **本地优先 + 全量审计**：只代理 TShock 官方 REST 端点，不做任意内网代理；写操作记入 `data/audit.log`
+- 🌍 **全部服务器总览 + 远程机器**：总控制台一张卡看全部实例（所在机器、世界、在线玩家、状态，可收起）；世界在别的机器上时，在「设置 → 远程机器」填它的 SSH，面板就能远程启停和自动重启
+- 🔥 **自动放行端口三档可选**：不自动放行 / 只放行勾选的端口 / 放行全部游戏端口，没选过默认不放行，云安全组仍需自己开
 - 👀 **参观模式（不用密码先看界面）**：登录页一点「参观模式」就能进各页浏览，只看不改；没登录时服务端一律拒写请求，右上角随时登录
 - 🧪 **内置演示模式**：还没搭服务器？先切演示模式把全部界面点一遍，不碰真实存档
 
@@ -121,10 +123,11 @@
 
 - **启动菜单自动应答**：支持中文和 TShock 1.4.6.x 英文菜单（世界、大小、难度、邪恶、种子、人数上限、端口、UPnP、密码等），开服/新建世界不用手敲回车
 - **人数与密码在面板设置**：新建实例向导和 TShock 控制台设置栏可直接填「玩家上限」「进服密码」，开服时自动传给启动菜单
-- **开服自动放行端口**：开服成功后自动在面板本机系统防火墙放行游戏端口（Windows 防火墙 / Linux `ufw` / `firewalld`）
+- **全部服务器总览**：总控制台顶部一张卡列出全部实例——所在机器、世界名、运行状态、在线人数和玩家、账号；整卡和每台都可收起只留一行状态。能启停的给按钮（停前广播存档、有人在线再确认），不能启停的写清原因
+- **开服自动放行端口**：开服成功后自动在面板本机系统防火墙放行游戏端口（Windows 防火墙 / Linux `ufw` / `firewalld`）。放行范围在「设置 → 自动放行端口」三档选：不自动放行 / 只放行勾选的端口 / 放行全部游戏端口；没选过默认不放行。Linux 非 root 跑面板时走受限助手，安装见下方「自动放行端口（Linux 助手安装）」
 - **端口对账兜底（1.2.7）**：服务器是被 systemd / 计划任务拉起来的、面板没参与本次开服时，开服钩子不会触发，所以面板启动先对一次表、之后每 2 分钟核对：跑着的本机实例端口没放行就自动补上，规则带 `tshock-panel auto` 注释
 - **关服自动收回端口**：正常停服、控制台输入 `exit` 或进程异常退出，都会自动删除对应的放行规则——只删带自己注释的那几条（IPv4 + IPv6），你手动加的规则不动
-- **定时自动重启（1.2.7）**：设置页可开关、改间隔（默认每 6 小时）、勾「只空服重启」；到点走 REST `/exit` 优雅存档退出再拉起来，不用守着看 CPU 是不是又顶满了
+- **定时自动重启**：设置页可开关、改间隔（默认每 6 小时）、勾「只空服重启」；每台服务器逐台错峰重启，远程实例也真重启（保存 → 停 → SSH 拉起 → 确认恢复），拉起通道没配好的跳过并记录，绝不只停不拉
 - **优雅停服**：优先通过 TShock REST 或控制台 stdin 发送 `/exit`，最多等约 20 秒让世界落盘存档，超时再兜底强杀
 - **服务器名跟着世界名走**：启动前自动把 TShock `config.json` 的 `ServerName` 同步成所选世界名并打开 `UseServerName`，客户端服务器列表里显示世界名，不再是一串默认标题
 
@@ -181,11 +184,11 @@
 ### 👀 参观模式（不用密码，先看看界面）
 
 - 打开面板没输密码时，登录页多一个「参观模式（不用密码）」按钮：各大页面都能进去翻，世界、玩家、日志、命令手册照常看，但**改不了任何东西**
-- 不是把按钮变灰糊弄人：没登录时服务端只放行只读接口，所有写请求（`POST/PUT/DELETE`）一律返回 401，绕过前端直接发请求也改不动；环境诊断、审计日志、文件下载、目录浏览这类私密只读接口也不放行
+- 不是把按钮变灰糊弄人：没登录时服务端只放行参观所需的只读接口，所有写请求（`POST/PUT/DELETE`）一律返回 401，绕过前端直接发请求也改不动；真实实例、端口、路径、在线玩家、进服密码、环境诊断、审计日志、文件下载、目录浏览这类私密接口未登录一律不放行，参观看到的是演示数据
 - 参观中顶部有橙色横幅「参观模式 · 还没登录」，右上角和横幅上都有「登录」按钮，输入面板密码登录后立刻恢复全部功能；登录页上随时可以点「继续参观」回去
 - 前端也拦一道：写按钮和输入框点了只会弹提示「点右上角『登录』输入面板密码后就能操作」，不会发出请求
 
-> 💡 域名打不开时（如校园网拦截未备案域名），可用服务器 IP 加 80 端口访问主页，例如 http://47.93.225.162:80 ；面板则用 IP 加面板端口。
+> 💡 域名打不开时（如校园网拦截未备案域名），可用服务器 IP 访问主页；面板不要用 IP:8791 裸奔公网，走域名 443 反代（见「远程访问」）。
 
 ---
 
@@ -197,10 +200,13 @@
 | --- | --- | --- |
 | Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（约 46.8 MB） | 双击安装，装完自动打开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
 | Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 68.8 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
-| Linux / 云服务器 | [`ServerConsole-Linux-1.2.7.tar.gz`](https://github.com/xwx2007/tshock-server-console/releases/download/v1.2.7/ServerConsole-Linux-1.2.7.tar.gz)（3.4 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
+| Linux / 云服务器 | Releases 页 Assets 里的 `ServerConsole-Linux-<版本>.tar.gz`（约 2.6 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
 
+> **版本口径**：仓库源码与 Releases 现成包同为 1.2.8。想要装好即用下现成包，想改代码从源码跑。Linux 包文件名带版本号，所以上表不写死直链，去 Releases 页 Assets 里找对应版本。
+>
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体，也**不含** `config.json` 和 `data/`（首次运行自动生成）。
-> 想从源码跑：`git clone` 后执行 `node server.js`，Windows 也可以双击 `start.bat`。
+>
+> **从源码跑**（和现成包分开）：先装 Node.js 18+，`git clone` 后 Windows 双击仓库根目录 `start.bat`，Linux `./scripts/start-linux.sh`，或直接 `node server.js`。源码版不带 Node/.NET/winpty/桌面壳，TShock 服务端也要自己下载；现成包则全带、双击即用。
 
 ---
 
@@ -208,7 +214,7 @@
 
 ### Windows
 
-三个入口任选：
+**现成包**三个入口任选：
 
 | 入口 | 什么时候用 |
 | --- | --- |
@@ -217,6 +223,8 @@
 | `start.bat` | 想直接看日志，或桌面壳出问题时的兜底 |
 
 启动后浏览器打开 **`http://127.0.0.1:8791`**，输入启动窗口打印的访问密码（或 `config.json` 里的 `panelPassword`）。
+
+**源码版**：装 Node.js 18+ 后双击仓库根目录 `start.bat`（首次运行自动生成 `config.json`，第一次登录会要求设置面板密码）。没有桌面壳和 winpty，建世界/发命令的终端应答可能受限；要完整体验用现成包。
 
 ### Linux / 云服务器
 
@@ -279,12 +287,14 @@ sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反
 
 面板默认监听 `0.0.0.0`，同一 WiFi 的设备用顶栏右上角显示的「远程/本机 IP:8791」访问，点一下可复制。
 
+> ⚠️ **8791 不要公网裸奔**：8791 是明文 HTTP，云服务器上不要在安全组放行 8791。公网访问走域名 443 反代（Caddy 示例见 `config/Caddyfile.example`），面板只监听 `127.0.0.1:8791`。两个示例配置监听地址不同是有意的：`config.example.json`（本机/局域网用）是 `0.0.0.0`，`config/config.linux.example.json`（云服务器一键部署用）是 `127.0.0.1` 靠反代出公网。
+
 如果手机打不开：到「设置 → 面板安全 → 监听范围」确认选的是「所有网卡 0.0.0.0」，保存并重启面板；然后用手机浏览器打开 `http://<面板电脑局域网IP>:8791`。
 
 - Windows 防火墙没放行：首页「局域网联机」卡片或体检条点「放行这个端口」，按提示同意一次 UAC
 - 公网/4G 访问：用端口映射或内网穿透，别把 8791 直接裸奔；**只要不是只监听 127.0.0.1，面板就不允许关闭密码**
-- Linux 云服务器：系统防火墙用 `sudo ufw allow 8791/tcp`，云厂商安全组也要放行
-- 云服务器别给人看内网 IP：`config.json` 里填 `publicHost`（公网 IP 或域名），联机卡片、开服台、体检条显示的地址就都是 `publicHost:端口`，玩家复制过去能直接连
+- Linux 云服务器：不要放行 8791；安全组只放行 80/443（反代）和游戏端口，面板经域名 HTTPS 访问
+- 云服务器别给人看内网 IP：在面板「设置 → 游戏地址」填游戏域名（或 `config.json` 里填 `gameHost`，旧字段 `publicHost` 也认），联机卡片、开服台、体检条显示的地址就都是 `游戏域名:端口`，玩家复制过去能直接连。面板挂在 `panel.` 子域名上时游戏地址也不会跟着子域名走；没填时自动剥掉 `panel.` 前缀推导
 
 ---
 
@@ -311,6 +321,31 @@ sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反
 - **删东西的规矩**：删实例只删登记不动文件；删库记录时若仍被实例引用会拒绝；「移出库」不删除文件
 
 > 官方 1.4.6.2 只发了 Windows 服务端，Linux 最高到 1.4.6.1；Linux 上点 1.4.6.2 下载会明确提示无 Linux 服务端。
+
+### 远程机器（世界在别的机器上）
+
+世界不在面板本机时，「设置 → 远程机器」填那台机器的 SSH，面板就能远程启停、自动重启：
+
+1. 添加机器：名称、地址、端口、账号；地址可填公网 IP、域名或组网（如 Tailscale）内网 IP，经代理连时填「代理」`socks5://主机:端口`
+2. 密钥二选一：面板生成密钥对，把显示的公钥加到目标机 `~/.ssh/authorized_keys`；或粘贴已有私钥。私钥只存在面板数据目录单独文件（权限 600），永不回显
+3. 填启动/停止/状态命令（有 systemd 和启动脚本两种模板可改，占位符 `{service}` 服务名、`{world}` 世界标识）
+4. 把实例绑到这台机器，点「测试连接」验证
+
+> ⚠️ 面板存的私钥等于目标机的登录钥匙。强烈建议给目标机建专用低权限用户，并在 `authorized_keys` 那行加 `command="..."` 强制命令白名单，只放行启停这几条命令，不要直接给 root 钥匙。机器本身关机/暂停时 SSH 连不上，面板开不了机——那要靠云平台开机或内网穿透工具唤醒。
+
+### 自动放行端口（Linux 助手安装）
+
+面板以普通用户跑时改不了 `ufw`，用受限助手代劳：助手只认放行/删除/查询几个子命令，按你在设置页选的档位判放行，删除只删带 `tshock-panel auto` 注释的自家规则。一键部署脚本已把助手拷到面板 `scripts/` 下，手动装：
+
+```bash
+sudo install -o root -g root -m 755 scripts/tshock-panel-fw /usr/local/sbin/tshock-panel-fw
+# 助手默认读 /opt/tshock-panel/config.json 判档位；面板装在别处就改助手顶部的 PANEL_CONFIG
+echo 'tshock-panel ALL=(root) NOPASSWD: /usr/local/sbin/tshock-panel-fw' | sudo tee /etc/sudoers.d/tshock-panel-fw
+sudo chmod 440 /etc/sudoers.d/tshock-panel-fw
+sudo visudo -cf /etc/sudoers.d/tshock-panel-fw   # 校验通过再用
+```
+
+把 `tshock-panel` 换成面板实际运行用户。装好后在「设置 → 自动放行端口」选档位保存即可；云安全组仍需在云控制台放行游戏端口，助手管不了云防火墙。
 
 ### 进服密码与准入
 
@@ -361,7 +396,7 @@ node server.js --demo             # 演示模式
   "panelPort": 8791,
   "panelHost": "0.0.0.0",
   "panelPassword": "换成你自己的",
-  "publicHost": "（云服务器填公网 IP 或域名，联机卡片就显示它；留空自动用局域网 IP）",
+  "gameHost": "（游戏域名：云服务器填公网 IP 或域名，联机卡片就显示它；留空自动推导。旧字段 publicHost 同义）",
   "tshock": {
     "host": "127.0.0.1",
     "serverPort": 7777,
@@ -441,6 +476,7 @@ node server.js --demo             # 演示模式
 | [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | 每个版本改了什么、为什么改、验收记录 |
 | [`docs/BUILD.md`](docs/BUILD.md) | 打包安装包 / 绿色版 / Linux 包、桌面壳原理、发布流程 |
 | [`docs/README-LINUX.md`](docs/README-LINUX.md) | Linux 与云服务器部署详细说明 |
+| `docs/archive/` | 历史改动记录（内部记录，非使用文档） |
 
 ## 目录结构
 
@@ -453,10 +489,10 @@ tshock-server-console/
 ├─ lib/                   # 后端模块：rest / files / zip / store / library / access / online / netlan / owner …
 ├─ public/                # 前端：index.html / style.css / app.js / tour.js / i18n-*.js / data/
 ├─ docs/                  # 文档：CHANGELOG、BUILD、README-LINUX、screenshots
-├─ scripts/               # build.ps1、build-linux.sh、deploy-linux.sh、start-linux.sh、start-demo.bat
+├─ scripts/               # build.ps1、build-linux.sh、deploy-linux.sh、start-linux.sh、start-demo.bat、tshock-panel-fw、smoke-test.js、check-i18n.js、check-syntax.js
 ├─ config/                # Linux 示例配置、Caddyfile 示例
-├─ launcher/              # 桌面壳源码（C#，build.ps1 用系统 csc 编译）
-├─ bin/                   # winpty 伪终端等随包组件
+├─ launcher/              # 桌面壳源码（C#，build.ps1 用系统 csc 编译；不在源码仓库里，见 docs/BUILD.md）
+├─ bin/                   # winpty 伪终端等随包组件（不在源码仓库里）
 └─ dist/                  # 打包输出（不进仓库）
 ```
 

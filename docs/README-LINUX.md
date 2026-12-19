@@ -11,11 +11,11 @@ Windows 和 Linux 用的是同一份代码，差异只在进程控制层：面�
 - Linux 没有能弹的命令行窗口，用面板的「启动服务器」按钮，输出实时打到控制台
 - 原版服在 Linux 上走「FIFO 管 stdin + 日志文件 + 独立会话」，面板重启/升级不会带走服务端；状态写到 `data/vanilla-state.json`，面板回来后按 PID 自动认领继续显示运行中。
 - 选文件夹走 `zenity` / `kdialog`，都没有就返回「手粘路径」
-- 防火墙按钮在 Linux 上只给提示（`sudo ufw allow 8791/tcp`），云服务器还要开安全组
+- 自动放行端口三档在设置页选；非 root 跑面板时装受限助手 `scripts/tshock-panel-fw` + sudoers（步骤见 README「自动放行端口（Linux 助手安装）」），云安全组还要自己开
 
 ## 一键部署（推荐，Ubuntu 22.04 / 24.04）
 
-把整包传上服务器（例如 `/root/ServerConsole-Linux-1.1.0`），然后：
+把整包传上服务器（例如 `/root/ServerConsole-Linux-<版本>`），然后：
 
 ```bash
 sudo bash scripts/deploy-linux.sh                    # 只装面板 + TShock
@@ -24,12 +24,14 @@ sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便用 Caddy 自动申
 
 脚本会依次完成：
 
-1. 安装 Node.js 22（npmmirror 国内镜像）
-2. 安装 .NET 9 运行时到 `/usr/share/dotnet`（TShock 6.2.1 需要）
-3. 下载并解包 TShock 6.2.1 Linux 服务端到 `/opt/tshock`
-4. 复制面板到 `/opt/tshock-panel`，生成随机面板密码（`/opt/tshock-panel/panel-password.txt`）并注册 systemd 服务 `tshock-panel`
+1. 安装 Node.js 22（默认先官方 nodejs.org，失败切 npmmirror 国内镜像；`NODE_MIRROR=npmmirror` 可优先国内源。下载后用官方 SHASUMS256 强制校验）
+2. 安装 .NET 9 运行时到 `/usr/share/dotnet`（TShock 需要）
+3. 下载并解包 TShock Linux 服务端到 `/opt/tshock`（默认官方 6.2.1 / Terraria 1.4.5.8 协议；有更新的服务端用 `TSHOCK_URL`/`TSHOCK_SHA256` 环境变量指定，客户端协议版本要和服务端一致）
+4. 复制面板到 `/opt/tshock-panel`，生成 24 字符随机面板密码（`/opt/tshock-panel/panel-password.txt`，权限 600），建专用系统用户 `tshock-panel` 并注册 systemd 服务（面板非 root 运行）
 5. 顺手把 TShock 的 REST API（7878）打开
 6. 传了域名的话装 Caddy，写 `/etc/caddy/Caddyfile` 并自动签 Let's Encrypt 证书
+
+**重跑脚本安全**：只更新程序文件，`config.json`、`data/`（远程机器私钥、备份、会话、审计）和密码文件全部保留。
 
 部署完，打开面板：先到「设置」用 TShock 管理员账号密码换一个 REST 令牌（`/api/token`），
 或者在游戏里按控制台提示输入 `/setup <认证码>` 成为服主后再换令牌。
@@ -38,8 +40,8 @@ sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便用 Caddy 自动申
 ## 不想用一键脚本
 
 ```bash
-tar -xzf ServerConsole-Linux-1.1.0.tar.gz
-cd ServerConsole-Linux-1.1.0
+tar -xzf ServerConsole-Linux-<版本>.tar.gz
+cd ServerConsole-Linux-<版本>
 ./start.sh
 ```
 
@@ -48,10 +50,10 @@ cd ServerConsole-Linux-1.1.0
 
 ## 云服务器注意
 
-- 安全组放行：`22`（SSH）、`80` / `443`（HTTPS）、`7777`（TShock 游戏端口）、`7778`（原版服端口，要开的话）
+- 安全组放行：`22`（SSH）、`80` / `443`（HTTPS）、`7777`（TShock 游戏端口）、`7778`（原版服端口，要开的话）；**8791 不要放行**，面板只监听 127.0.0.1 靠 Caddy 反代
 - 面板默认只监听 `127.0.0.1:8791`，靠 Caddy 反代出 HTTPS，不要把 8791 直接暴露公网
 - 域名要解析到服务器公网 IP；在中国内地节点用 80/443 需要域名备案
-- 服务器上归档/备份都在 `/opt/tshock` 内，重装面板不会动 TShock 目录
+- 面板以专用用户 `tshock-panel` 运行（非 root）；重跑部署脚本保留 `config.json` 与 `data/`，不会动 TShock 目录和世界存档
 
 ## 没有 systemd 的环境（WSL / 容器）
 

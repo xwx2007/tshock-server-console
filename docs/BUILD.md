@@ -6,6 +6,20 @@
 
 ## 打包成 exe 发布
 
+> ⚠️ **光 clone 仓库打不出 exe。** 打包需要的随包组件不在仓库里（体积大 + 第三方二进制），
+> 缺任何一个 `build.ps1` 都会明确报错停下，不会产出残包。组件来源见下表，凑齐放回对应
+> 路径后才能打包；凑不齐就只能从源码跑（根目录 `start.bat`，需自装 Node 18+），
+> 或用 Releases 的现成包。维护者本机有全套组件，所以正式包从维护者机器出。
+
+| 组件 | 放哪 | 来源 |
+| --- | --- | --- |
+| Node 运行时 | `runtime/node.exe` | nodejs.org 下 Windows x64 免安装包，取 `node.exe`（版本与面板开发一致即可，18+） |
+| .NET 9 运行时 | `runtime/dotnet/` | 微软官方 .NET 9 运行时 Windows x64 压缩包解压（兜底用，TShock 官方包自带一份） |
+| winpty | `bin/winpty/winpty.exe` + `winpty-agent.exe` | winpty 项目 Release（rprichard/winpty），取 x64 构建 |
+| 桌面壳源码 | `launcher/Program.cs` + `launcher/app.manifest` | 维护者本地源码，未进仓库；没有它就没有原生窗口，`build.ps1` 会在编译步报错 |
+| WebView2 DLL | 仓库根目录三个 `Microsoft.Web.WebView2.*.dll` / `WebView2Loader.dll` | Microsoft.Web.WebView2 NuGet 包里取对应架构 DLL |
+| 7-Zip | 本机安装 | 7-zip.org 完整版（要 `7z.sfx` 做自解压） |
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
@@ -66,7 +80,7 @@ TShock 和泰拉瑞亚服务端是第三方作品，各有各的发布渠道，�
 - 单实例：重复双击不会开第二份面板，直接复用已在跑的那份
 - WebView2 不可用（很老的 Win10）会自动退回系统浏览器，至少进得去
 
-壳源码在 `launcher/Program.cs`，`scripts/build.ps1` 会用系统自带的 `csc.exe` 自动编译，改完直接重新打包。
+壳源码在 `launcher/Program.cs`（未进仓库，见上表），`scripts/build.ps1` 会用系统自带的 `csc.exe` 自动编译，改完直接重新打包。
 
 ## 发布包
 
@@ -74,7 +88,7 @@ TShock 和泰拉瑞亚服务端是第三方作品，各有各的发布渠道，�
 | --- | --- | --- |
 | Windows | `ServerConsole-Setup.exe` / `ServerConsole-Portable.zip` | 双击安装，或解压后双击 `start.bat` |
 | Linux | `ServerConsole-Linux-x.y.z.tar.gz` | 解压后 `./start.sh` |
-| 源码 | 仓库本身 | `node server.js`，零依赖 |
+| 源码 | 仓库本身 | Windows 双击根目录 `start.bat`（需自装 Node 18+），Linux `./scripts/start-linux.sh`，或 `node server.js`，零依赖 |
 
 Windows 包装好即用（自带 Node、.NET、winpty、桌面壳）；Linux 包只带面板，
 Node 和 dotnet 用系统自带的——服务器上本来就有，没必要塞进去。
@@ -94,3 +108,14 @@ AI 助手是可选的：面板不绑任何服务商，在「设置 → AI」里�
 | 桌面壳 | `bin/launcher/` | 原生窗口 + WebView2 |
 
 关于 .NET 有个容易搞错的地方：**TShock 要的是 .NET 9，不是 8**。好在 TShock 官方 win-x64 发布包自带 `dotnet-runtime-9.0.0-win-x64`，面板会优先用它；`runtime/dotnet` 只作为服务端不带运行时的兜底。实测把 `DOTNET_ROOT` 指到 8.0.x 会直接报 `You must install or update .NET`。
+
+## 发布前检查
+
+```bash
+npm run check    # 全文件语法检查 + i18n 键对齐
+npm run smoke    # 干净副本起面板走接口冒烟（首启/登录/未登录拦截/远程机器/自动放行校验）
+bash scripts/build-linux.sh   # Linux 包
+```
+
+版本号在 `package.json`，发版时同步 README 下载表与 CHANGELOG；Linux 包文件名带版本号，
+README 不写死直链。不要把 `config.json`、`data/` 打进任何包。

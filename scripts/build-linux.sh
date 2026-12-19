@@ -25,7 +25,7 @@ for item in server.js package.json README.md LICENSE config.example.json lib pub
   [ -e "$item" ] && cp -r "$item" "$STAGE/$SRC/"
 done
 # 本地数据、配置、旧打包产物一律不进包
-rm -rf "$STAGE/$SRC"/data "$STAGE/$SRC"/config.json "$STAGE/$SRC"/dist
+rm -rf "$STAGE/$SRC"/data "$STAGE/$SRC"/config.json "$STAGE/$SRC"/dist "$STAGE/$SRC"/docs/archive
 # Windows 专用脚本也别带进 Linux 包
 rm -f "$STAGE/$SRC"/scripts/build.ps1 "$STAGE/$SRC"/scripts/start-demo.bat
 

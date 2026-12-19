@@ -1,6 +1,6 @@
 {
   "name": "tshock-server-console",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "private": true,
   "description": "Terraria server console: TShock + vanilla dual-server management, web panel, and a built-in AI assistant running its own DeepSeek Harness (dsh) runtime, extensible with dsh plugins.",
   "main": "server.js",
@@ -9,8 +9,10 @@
   },
   "scripts": {
     "start": "node server.js --port 8791",
-    "check": "node --check server.js",
-    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build.ps1"
+    "check": "node scripts/check-syntax.js && node scripts/check-i18n.js",
+    "smoke": "node scripts/smoke-test.js",
+    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build.ps1",
+    "build:linux": "bash scripts/build-linux.sh"
   },
   "keywords": [
     "terraria",

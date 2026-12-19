@@ -1,7 +1,11 @@
 {
   "panelPort": 8791,
   "panelHost": "0.0.0.0",
-  "panelPassword": "换成你自己的密码",
+  "gameHost": "",
+  "publicHost": "",
+  "autoFirewallMode": "none",
+  "autoFirewallPorts": [],
+  "panelPassword": "",
   "tshock": {
     "host": "127.0.0.1",
     "serverPort": 7777,
@@ -38,5 +42,7 @@
     "feed": ""
   },
   "onboarded": false,
-  "publicHost": ""
+  "panelPasswordSet": false,
+  "homeUrl": "",
+  "trustedProxy": false
 }

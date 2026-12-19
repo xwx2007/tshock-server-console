@@ -44,5 +44,9 @@
     "exe": "TerrariaServer.bin.x86_64",
     "configFile": "serverconfig.txt",
     "port": 7778
-  }
+  },
+  "gameHost": "",
+  "publicHost": "",
+  "autoFirewallMode": "none",
+  "autoFirewallPorts": []
 }

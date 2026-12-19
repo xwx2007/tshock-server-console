@@ -1,0 +1,86 @@
+#!/bin/sh
+# tshock-panel 受限防火墙助手：面板不用 root 跑，只给它这一条路改 ufw。
+# 配合 /etc/sudoers.d/tshock-panel-fw 的 NOPASSWD 使用。
+# 只认下面几个子命令，不透传任意 ufw 参数，不用 eval。
+# 放行与否读面板配置里使用者选的档位（设置页「自动放行端口」）：
+#   autoFirewallMode=none     不自动放行，allow 全拒
+#   autoFirewallMode=selected 只允许 autoFirewallPorts 名单里的端口
+#   autoFirewallMode=all      允许任意合法游戏端口
+# 没选过（配置里没有模式）默认 none；旧配置只有名单时按 selected。
+# 删除只允许删带 'tshock-panel auto' 注释的规则（面板自己加的），
+# 不受档位限制——取消选择/切到 none 后要能把自家规则收回，手动规则删不掉。
+# 注意 ufw 未启用时 status 不列规则，要用 show added 才能看到已加的规则。
+
+# 面板配置文件路径：默认一键部署的 /opt/tshock-panel；面板装在别处就改这里（安装步骤见 README「自动放行端口」）
+PANEL_CONFIG="${TSHOCK_PANEL_CONFIG:-/opt/tshock-panel/config.json}"
+
+check_port() {
+  case "$1" in
+    ''|*[!0-9]*|0*) echo "端口不合法: $1" >&2; exit 2 ;;
+  esac
+  if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
+    echo "端口超出范围: $1" >&2
+    exit 2
+  fi
+  # 读面板配置判档位；配置读不到/解析失败一律拒绝放行
+  python3 - "$PANEL_CONFIG" "$1" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception:
+    print("读不到面板配置，拒绝放行", file=sys.stderr); sys.exit(2)
+port = int(sys.argv[2])
+ports = cfg.get("autoFirewallPorts")
+ports = [p for p in ports if isinstance(p, int)] if isinstance(ports, list) else []
+mode = cfg.get("autoFirewallMode")
+if mode not in ("none", "selected", "all"):
+    mode = "selected" if ports else "none"
+if mode == "all":
+    sys.exit(0)
+if mode == "selected" and port in ports:
+    sys.exit(0)
+print(f"端口 {port} 不在自动放行选择里（当前档位 {mode}），拒绝", file=sys.stderr)
+sys.exit(2)
+PYEOF
+}
+
+case "$1" in
+  status)
+    [ "$#" -eq 1 ] || exit 2
+    ufw status
+    exec ufw show added
+    ;;
+  list)
+    [ "$#" -eq 1 ] || exit 2
+    exec ufw show added
+    ;;
+  status-numbered)
+    [ "$#" -eq 1 ] || exit 2
+    exec ufw status numbered
+    ;;
+  version)
+    [ "$#" -eq 1 ] || exit 2
+    exec ufw --version
+    ;;
+  allow)
+    [ "$#" -eq 2 ] || exit 2
+    check_port "$2" || exit $?
+    exec ufw allow "$2/tcp" comment 'tshock-panel auto'
+    ;;
+  delete-port)
+    [ "$#" -eq 2 ] || exit 2
+    case "$2" in
+      ''|*[!0-9]*|0*) echo "端口不合法: $2" >&2; exit 2 ;;
+    esac
+    if ! ufw show added | grep -E "allow $2/tcp( |$)" | grep -q 'tshock-panel auto'; then
+      echo "端口 $2 没有面板自动加的规则，拒绝删除" >&2
+      exit 1
+    fi
+    exec ufw delete allow "$2/tcp"
+    ;;
+  *)
+    echo "用法: $0 status|list|version|allow <port>|delete-port <port>" >&2
+    exit 2
+    ;;
+esac

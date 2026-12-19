@@ -32,7 +32,7 @@
     '/i18n-a.js?v=1','/i18n-b.js?v=1','/i18n-c.js?v=1','/i18n-d.js?v=1',
     '/i18n-e.js?v=1','/i18n-f.js?v=1','/i18n-g.js?v=1','/i18n-h.js?v=1',
     '/i18n-i.js?v=1','/i18n-j.js?v=2','/i18n-k.js?v=4','/i18n-l.js?v=2',
-    '/i18n-m.js?v=2','/i18n-n.js?v=3','/i18n-o.js?v=3','/i18n-p.js?v=1'
+    '/i18n-m.js?v=2','/i18n-n.js?v=3','/i18n-o.js?v=3','/i18n-p.js?v=1','/i18n-q.js?v=2','/i18n-r.js?v=1','/i18n-s.js?v=1','/i18n-t.js?v=1','/i18n-u.js?v=1','/i18n-v.js?v=2','/i18n-w.js?v=1'
   ];
   var dictsLoaded = false;
   var dictsLoading = null;
@@ -294,6 +294,8 @@
     var roots = pending ? Array.from(pending) : [];
     pending = null;
     if (!table() || !roots.length) return;
+    /* 扫描会改文本/属性，期间断开观察器，避免自己的改动又触发一轮扫描（自触发循环） */
+    if (mo) mo.disconnect();
     /* 去掉被其他待扫根节点包含的子节点，避免重复扫描 */
     var list = [];
     for (var i = 0; i < roots.length; i++) {
@@ -311,6 +313,7 @@
       scanAttrs(list[k]);
     }
     pruneTouched();
+    if (mo) startObserver();
   }
 
   function onMutations(muts) {

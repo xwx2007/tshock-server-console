@@ -293,7 +293,12 @@
     /** 没看过就自动弹一次；命令行 / 设置里想强制也可以传 true */
     maybeStart(force) {
       if (!force && localStorage.getItem(KEY)) return;
-      setTimeout(() => start(), 900);
+      setTimeout(() => {
+        // 用户已经点去别的栏目了就别把人拽回总控制台，下次打开再讲
+        const h = (location.hash || '').replace(/^#\/?/, '').split('?')[0];
+        if (!force && h && h !== 'console') return;
+        start();
+      }, 900);
     },
     seen() {
       return !!localStorage.getItem(KEY);
