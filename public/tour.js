@@ -8,64 +8,73 @@
 (function () {
   const KEY = 'plazaTourDone';
 
+  // 基础 4 步，每步目标元素在对应页面真实存在；有远程机器且 SSH 没测通时，中间插入 SSH 步（分流）
+  const SSH_STEP = {
+    route: 'settings/remote', sel: '#remoteMachinesCard', task: 'ssh',
+    title: '先配 SSH，才能管远程机器',
+    text: '你有别的云服务器要管：每台填地址、生成密钥对把公钥加到目标机，再点「测试连接」，标签变「SSH 已测通」才算配好（已填未测通还管不了）。只管面板这台不用 SSH、本机不用填私钥。测通后点「我做完了，检查」。'
+  };
   const STEPS = [
     {
-      sel: '#nav',
-      title: '左边这一列 = 全部功能',
-      text: '总览、世界、玩家、文件备份、服务器库……点哪个进哪个。点错了也不要紧，不会弄坏服务器。'
+      route: 'console', sel: '#nav',
+      title: '先认路：左边 = 全部功能',
+      text: '模型就三层：云服务器 → 它上面装的 TShock（一个 TShock 能同时跑多个世界）→ 世界。只管面板这台不用 SSH；要管别的云服务器，先配 SSH 并测通，没配只能管当前机器。接下来带你真做两件事：建一个世界、开启服务器。'
     },
     {
-      sel: '.nav-item[data-route="console"]',
-      title: '「总控制台」平时用得最多',
-      text: '启动 / 停止服务器、看输出、敲命令、管进服的人，都在这一页。'
+      route: 'createcmd', sel: '#createWorldCard', task: 'build',
+      title: '第 1 件：建一个世界',
+      text: '先在上面选云服务器，再选大小/难度、起个名（撞名会自动加序号），点「开始生成」就行，不用再确认。种子在「高级」里，不填就随机。生成要几分钟，建好后点「我做完了，检查」。'
     },
     {
-      sel: '.srv-chips',
-      title: '一张卡片 = 一台服务器',
-      text: '点一下卡片，下面所有东西（进程、世界、命令、名单）都会跟着切成这一台。绿灯亮着就是它在跑。'
+      route: 'console', sel: '#consoleStatus', task: 'start',
+      title: '第 2 件：开启服务器',
+      text: '回到总控制台，顶部大按钮就是开/停当前世界：没开时点「▶ 开启」，开着时它变成停止（停止才会弹确认）。旁边「复制地址」把游戏地址发给朋友。绿灯亮后点「我做完了，检查」。'
     },
     {
-      sel: '#srvAdd',
-      title: '想再开一台，点这里',
-      text: '三步：选类型（TShock / 原版）→ 选版本（从服务器库挑，或者现场下载）→ 起名字和端口。端口冲突会自动避开。'
-    },
-    {
-      sel: '#netBar',
-      title: '「能不能联机」——朋友连不上先看这里',
-      text: '它告诉你：端口在不在听、系统防火墙放没放、是不是云服务器（云的那台还得去控制台开安全组）。没放行的点「放行这个端口」，会弹一次系统授权，点「是」就行。'
-    },
-    {
-      sel: '#procCard',
-      title: '启动 / 停止 / 新建世界',
-      text: '选好世界点「启动选中世界」，服务端要回答的那串菜单面板替你答。想自己敲就点「开黑窗口」。'
-    },
-    {
-      sel: '#srvOut',
-      title: '服务器输出：它说的话都在这',
-      text: '谁进来了、谁被踢了、存档成功没有，全在这滚动。下面那行输入框可以直接给服务器敲命令，比如 save。'
-    },
-    {
-      sel: '#tAccCard',
-      title: '进服密码与准入',
-      text: '设密码、拉白名单 / 黑名单、自动踢人。点一下标题就展开，平时收起来不占地。这份名单只对当前这台生效。'
-    },
-    {
-      sel: '.nav-item[data-route="library"]',
-      title: '服务器库：一套服务端文件登记一次',
-      text: '同一个版本可以给好几台实例共用（世界各写各的）。扫描、手填路径、按版本号一键下载，三条路都能入库。'
-    },
-    {
-      sel: '#tourBtn',
+      route: 'console', sel: '#tourBtn',
       title: '忘了就点这里再看一遍',
-      text: '右上角这个「新手引导」随时能重开。现在开始用吧——先去「总控制台」把你的服务器点起来。'
+      text: '右上角「新手引导」随时重开。世界建好、服务器开起来，你已经会用了。发命令去「世界管理」页的命令框，先选世界再发。'
     }
   ];
+
+  // 切页必须走返回守卫的程序跳转入口：直接改 location.hash 会触发 popstate，
+  // 守卫误判成按返回键把引导关掉（第一步点「下一步」引导就消失）
+  function navHash(route) {
+    const h = '#/' + route;
+    if (window.__plazaNavTo) window.__plazaNavTo(h);
+    else location.hash = h;
+  }
 
   let steps = [];
   let idx = 0;
   let mask = null;
   let hole = null;
   let tip = null;
+
+  async function checkTask(kind) {
+    if (kind === 'owner') {
+      const r = await fetch('/api/owner/default').then((x) => x.json()).catch(() => null);
+      return !!(r && r.configured);
+    }
+    if (kind === 'build') {
+      try { if (localStorage.getItem('panelTourWorldBuilt')) return true; } catch {}
+      const out = document.querySelector('#ccOut');
+      return !!(out && /已建好|完成/.test(out.textContent || ''));
+    }
+    if (kind === 'ssh') {
+      const r = await fetch('/api/remote-machines').then((x) => x.json()).catch(() => null);
+      const remote = ((r && r.data && r.data.machines) || []).filter((m) => !m.local);
+      if (!remote.length) return true;
+      const stateOf = (m) => (['none', 'untested', 'ok'].includes(m.sshState) ? m.sshState : (m.host && m.hasKey ? 'untested' : 'none'));
+      return remote.some((m) => stateOf(m) === 'ok');
+    }
+    if (kind === 'start') {
+      const r = await fetch('/api/servers').then((x) => x.json()).catch(() => null);
+      const list = (r && r.data && r.data.servers) || [];
+      return list.some((x) => x.running);
+    }
+    return true;
+  }
 
   function build() {
     if (mask) return;
@@ -95,8 +104,19 @@
     mask.addEventListener('click', (e) => e.stopPropagation());
     tip.querySelector('#tourClose').addEventListener('click', close);
     tip.querySelector('#tourSkip').addEventListener('click', close);
-    tip.querySelector('#tourPrev').addEventListener('click', () => go(idx - 1));
-    tip.querySelector('#tourNext').addEventListener('click', () => {
+    tip.querySelector('#tourPrev').addEventListener('click', () => go(idx - 1, -1));
+    tip.querySelector('#tourNext').addEventListener('click', async () => {
+      const st = steps[idx];
+      if (st && st.task && !st._passed) {
+        const ok = await checkTask(st.task).catch(() => false);
+        if (ok) { st._passed = true; }
+        else if (!st._tried) {
+          st._tried = true;
+          tip.querySelector('#tourText').textContent = st.text + '（还没检测到完成：做完再点一次检查；暂时不想做就再点一次跳过这一步。）';
+          tip.querySelector('#tourNext').textContent = '跳过这一步';
+          return;
+        }
+      }
       if (idx >= steps.length - 1) close();
       else go(idx + 1);
     });
@@ -177,9 +197,21 @@
     if (i > steps.length - 1) i = steps.length - 1;
     idx = i;
     const st = steps[idx];
-    const el = document.querySelector(st.sel);
+    const hash = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'console';
+    if (st.route && hash !== st.route) {
+      navHash(st.route);
+      let tries = 0;
+      const waitEl = () => {
+        if (!tip) return;
+        if (document.querySelector(st.sel) || tries++ > 25) return go(idx, dir);
+        setTimeout(waitEl, 200);
+      };
+      return setTimeout(waitEl, 250);
+    }
+    let el = document.querySelector(st.sel);
+    if (el && !visible(el)) el = document.querySelector('#tourBtnSide') && visible(document.querySelector('#tourBtnSide')) ? document.querySelector('#tourBtnSide') : null;
+    if (mask) mask.style.pointerEvents = st.task ? 'none' : '';
     if (!el) {
-      // 这一步要讲的东西这页没有（比如当前是原版服、没有 TShock 准入卡），直接跳过去
       const next = i + step;
       if (next < 0 || next > steps.length - 1) return close();
       return go(next, dir);
@@ -188,7 +220,7 @@
     tip.querySelector('#tourText').textContent = st.text;
     tip.querySelector('#tourStep').textContent = idx + 1 + ' / ' + steps.length;
     tip.querySelector('#tourPrev').style.visibility = idx === 0 ? 'hidden' : 'visible';
-    tip.querySelector('#tourNext').textContent = idx === steps.length - 1 ? '开始用' : '下一步';
+    tip.querySelector('#tourNext').textContent = idx === steps.length - 1 ? '开始用' : (st.task && !st._passed ? '我做完了，检查' : '下一步');
     maybeOpenNav(el, () => {
       if (!tip) return;
       const r = el.getBoundingClientRect();
@@ -232,7 +264,7 @@
     // 引导讲的是总控制台，先把页面切过去；切完等它渲染好再开始
     const hash = (location.hash || '').replace(/^#\/?/, '').split('?')[0] || 'console';
     if (hash !== 'console') {
-      location.hash = '#/console';
+      navHash('console');
       waitThenRun();
       return;
     }
@@ -241,20 +273,32 @@
 
   function waitThenRun(tries) {
     const n = tries == null ? 0 : tries;
-    if (document.querySelector('#srvChips')) return run();
+    if (document.querySelector('#consoleStatus')) return run();
     if (n > 25) return run(); // 5 秒还没出来就带着现有的东西讲
     setTimeout(() => waitThenRun(n + 1), 200);
   }
 
-  function run() {
+  async function run() {
     // 侧栏收成图标条时先展开，不然第 1 步是「指着一条 68px 的窄边讲全部功能」
     const appEl = document.querySelector('#app');
     const cbtn = document.querySelector('#navCollapse');
     if (appEl && appEl.classList.contains('nav-collapsed') && cbtn && getComputedStyle(cbtn).display !== 'none') {
       cbtn.click();
     }
+    steps = STEPS.slice();
+    // SSH 分流：已经加了远程机器但还没一台测通，就在建世界之前先带去配 SSH；
+    // 没加远程机器（只管本机）不插这步，不拿 SSH 打扰单机用户
+    try {
+      const r = await Promise.race([
+        fetch('/api/remote-machines').then((x) => x.json()),
+        new Promise((res) => setTimeout(() => res(null), 2500))
+      ]);
+      const remote = ((r && r.data && r.data.machines) || []).filter((m) => !m.local);
+      const stateOf = (m) => (['none', 'untested', 'ok'].includes(m.sshState) ? m.sshState : (m.host && m.hasKey ? 'untested' : 'none'));
+      if (remote.length && !remote.some((m) => stateOf(m) === 'ok')) steps.splice(1, 0, { ...SSH_STEP });
+      else if (remote.length) steps[1] = { ...steps[1], text: steps[1].text + '（你的远程机器 SSH 已测通，可以直接选那台建。）' };
+    } catch {}
     build();
-    steps = STEPS.filter((s) => document.querySelector(s.sel));
     // 绝不让用户「看着屏幕外框」：侧栏收起时，第一步改讲左上角的 ☰
     const nav = document.querySelector('#nav');
     const toggle = document.querySelector('#navToggle');

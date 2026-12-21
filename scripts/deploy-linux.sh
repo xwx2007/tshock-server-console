@@ -30,6 +30,35 @@ NODE_VER="v22.23.2"
 TSHOCK_URL="${TSHOCK_URL:-https://github.com/Pryaxis/TShock/releases/download/v6.2.1/TShock-6.2.1-for-Terraria-1.4.5.8-linux-x64-Release.zip}"
 TSHOCK_SHA256="${TSHOCK_SHA256:-}"
 
+# ---- 参数校验（先校验再动手，免得装一半才发现域名写错）----
+if [ -n "$DOMAIN" ]; then
+  DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
+  if ! printf '%s' "$DOMAIN" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+     || [ "${#DOMAIN}" -gt 253 ] \
+     || printf '%s' "$DOMAIN" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "域名格式不对：$DOMAIN（只填域名本身，如 panel.example.com，不要带 https://、端口或路径；Let's Encrypt 不能给 IP/本地名签证书）" >&2
+    exit 1
+  fi
+fi
+if ! printf '%s' "$PANEL_USER" | grep -Eq '^[a-z_][a-z0-9_-]*$'; then
+  echo "PANEL_USER 格式不对：$PANEL_USER" >&2; exit 1
+fi
+case "$TSHOCK_URL" in
+  https://*) ;;
+  *) echo "TSHOCK_URL 只许 https 直链：$TSHOCK_URL" >&2; exit 1 ;;
+esac
+# 架构：Node 包按架构选；TShock 官方包只有 linux-x64，arm64 要自备 TSHOCK_URL
+case "$(uname -m)" in
+  x86_64|amd64) NODE_ARCH="x64" ;;
+  aarch64|arm64)
+    NODE_ARCH="arm64"
+    case "$TSHOCK_URL" in
+      *linux-x64*) echo "这台是 arm64，但 TSHOCK_URL 是 x64 包，装了也跑不起来。设 TSHOCK_URL 指向 arm64 的 TShock 包再跑。" >&2; exit 1 ;;
+    esac
+    ;;
+  *) echo "不支持的架构：$(uname -m)（只支持 x86_64 / arm64）" >&2; exit 1 ;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
   echo "请用 sudo 运行：sudo bash $0 ${DOMAIN}"
   exit 1
@@ -41,7 +70,22 @@ apt-get update -y
 apt-get install -y curl unzip tar ca-certificates xz-utils gnupg python3
 
 echo "==> [2/6] 安装 Node.js 22"
-if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -lt 18 ]; then
+# 先探测已有 Node（PATH、/usr/local、/opt、nvm、用户目录），够新就用它，不重复装；
+# systemd 的 ExecStart 用探测到的真实路径，不写死 /usr/local/bin/node。
+NODE_BIN=""
+for c in "$(command -v node 2>/dev/null || true)" /usr/local/bin/node /usr/local/lib/nodejs/bin/node \
+         /opt/nodejs/*/bin/node "$HOME"/.nvm/versions/node/*/bin/node "$HOME"/local/bin/node; do
+  if [ -n "$c" ] && [ -x "$c" ] && [ "$("$c" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 18 ]; then
+    NODE_BIN="$c"; break
+  fi
+done
+if [ -n "$NODE_BIN" ]; then
+  echo "用已有 Node：$NODE_BIN（$("$NODE_BIN" -v)）"
+  if [ "$("$NODE_BIN" -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+    echo "提示：Node < 22 没有内置 sqlite，角色页会走 python3 兜底；建议升到 22+。"
+  fi
+fi
+if [ -z "$NODE_BIN" ]; then
   cd /tmp
   # 官方源海外可达；npmmirror 是国内镜像。按 NODE_MIRROR 决定顺序，失败自动换下一个。
   # 两个源都提供官方 SHASUMS256.txt，下载后强制校验，校验不过不安装。
@@ -53,9 +97,9 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.spli
   NODE_OK=""
   for BASE in $NODE_BASES; do
     echo "尝试从 $BASE 下载 Node $NODE_VER …"
-    if curl -fL --retry 3 -o node.tar.xz "$BASE/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" \
+    if curl -fL --retry 3 -o node.tar.xz "$BASE/${NODE_VER}/node-${NODE_VER}-linux-${NODE_ARCH}.tar.xz" \
        && curl -fsL --retry 3 -o node-SHASUMS256.txt "$BASE/${NODE_VER}/SHASUMS256.txt"; then
-      EXPECTED="$(grep " node-${NODE_VER}-linux-x64.tar.xz\$" node-SHASUMS256.txt | awk '{print $1}')"
+      EXPECTED="$(grep " node-${NODE_VER}-linux-${NODE_ARCH}.tar.xz\$" node-SHASUMS256.txt | awk '{print $1}')"
       ACTUAL="$(sha256sum node.tar.xz | awk '{print $1}')"
       if [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ]; then
         NODE_OK=1; echo "Node 校验和通过（$BASE）"; break
@@ -71,8 +115,9 @@ if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.spli
   tar -xJf node.tar.xz -C /usr/local/lib/nodejs --strip-components=1
   ln -sf /usr/local/lib/nodejs/bin/node /usr/local/bin/node
   ln -sf /usr/local/lib/nodejs/bin/npm /usr/local/bin/npm
+  NODE_BIN="/usr/local/lib/nodejs/bin/node"
 fi
-echo "node $(node -v)"
+echo "node $("$NODE_BIN" -v)（$NODE_BIN）"
 
 echo "==> [3/6] 安装 .NET 9 运行时（TShock 需要）"
 if ! command -v dotnet >/dev/null 2>&1 || ! dotnet --list-runtimes 2>/dev/null | grep -q "Microsoft.NETCore.App 9\."; then
@@ -113,7 +158,10 @@ fi
 mkdir -p "$PANEL_DIR" "$PANEL_DIR/config" "$PANEL_DIR/scripts" "$PANEL_DIR/data"
 cd "$SRC_DIR"
 # 只覆盖程序文件；config.json、data/、panel-password.txt 不在这里动，重跑不丢数据
-cp -a server.js lib public docs package.json config.example.json README.md LICENSE "$PANEL_DIR"/
+cp -a server.js lib public package.json config.example.json README.md LICENSE .gitignore "$PANEL_DIR"/
+mkdir -p "$PANEL_DIR/docs/screenshots"
+cp -a docs/BUILD.md docs/CHANGELOG.md docs/README-LINUX.md docs/design-review-checklist.md docs/release-checklist.md docs/visual-brief.md "$PANEL_DIR"/docs/ 2>/dev/null || true
+cp -a docs/screenshots/*.png "$PANEL_DIR"/docs/screenshots/ 2>/dev/null || true
 cp -a config/config.linux.example.json "$PANEL_DIR"/config/ 2>/dev/null || true
 cp -a scripts/start-linux.sh scripts/build-linux.sh scripts/deploy-linux.sh scripts/tshock-panel-fw "$PANEL_DIR"/scripts/ 2>/dev/null || true
 cp -a config/Caddyfile.example "$PANEL_DIR"/config/ 2>/dev/null || true
@@ -125,12 +173,16 @@ chmod +x "$PANEL_DIR"/scripts/tshock-panel-fw 2>/dev/null || true
 if [ -f "$PANEL_DIR/config.json" ]; then
   echo "沿用已有 config.json 与 data/（重跑不覆盖）"
 else
-  PW=$(python3 -c "import secrets;print(secrets.token_urlsafe(18))")
-  python3 - "$PANEL_DIR" "$PW" "$TSHOCK_DIR" <<'PY'
-import json, os, sys
-d, pw, t = sys.argv[1], sys.argv[2], sys.argv[3]
+  # 密码在 python 里生成并直接落盘：不经 argv（ps 看得到）、不 echo 到终端/日志
+  python3 - "$PANEL_DIR" "$TSHOCK_DIR" <<'PY'
+import json, os, secrets, sys
+d, t = sys.argv[1], sys.argv[2]
+pw = secrets.token_urlsafe(18)
 c = json.load(open(d + '/config/config.linux.example.json', encoding='utf-8'))
 c['panelPassword'] = pw
+c['panelPasswordSet'] = True
+c['panelPasswordEnabled'] = True
+c['panelHost'] = '127.0.0.1'
 c['tshock']['dir'] = t
 c['paths']['worlds'] = t + '/Worlds'
 c['paths']['plugins'] = t + '/ServerPlugins'
@@ -168,7 +220,7 @@ Type=simple
 User=$PANEL_USER
 Group=$PANEL_USER
 WorkingDirectory=$PANEL_DIR
-ExecStart=/usr/local/bin/node server.js --port 8791
+ExecStart=$NODE_BIN server.js --port 8791
 Restart=always
 RestartSec=3
 # 注意：不能加 NoNewPrivileges，自动放行端口的 sudo 受限助手会被它挡掉
@@ -207,7 +259,7 @@ echo "=============================================="
 echo " 部署完成"
 echo " 面板本机地址 : http://127.0.0.1:8791"
 [ -n "$DOMAIN" ] && echo " 面板外网地址 : https://$DOMAIN"
-echo " 面板密码     : $(cat "$PANEL_DIR/panel-password.txt" 2>/dev/null || echo 沿用原 config.json 里的 panelPassword)"
+echo " 面板密码     : 见 $PANEL_DIR/panel-password.txt（权限 600；重跑部署沿用原 config.json 里的密码）"
 echo " 运行用户     : $PANEL_USER（非 root）"
 echo " TShock 目录  : $TSHOCK_DIR"
 echo " 安全组放行   : 22 / 80 / 443（HTTPS 时）/ 7777（游戏端口）/ 7778（原版服）"

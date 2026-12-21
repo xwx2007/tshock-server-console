@@ -4,11 +4,11 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>服务器控制台 · 泰拉瑞亚 TShock 管理面板</title>
-<link rel="stylesheet" href="/style.css?v=156" />
+<link rel="stylesheet" href="/style.css?v=178" />
 </head>
 <body class="theme-dark">
 
-<!-- 登录遮罩 -->
+
 <div id="login" class="login hide">
   <form class="login-card" id="loginForm">
     <div class="logo-mark">TS</div>
@@ -25,14 +25,14 @@
   </form>
 </div>
 
-<!-- 主框架 -->
+
 <div id="app" class="app hide">
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-mark">TS</div>
       <div class="brand-text">
         <b>服务器控制台</b>
-        <small>v1.2.8 · TShock 管理</small>
+        <small>v1.2.10 · TShock 管理</small>
       </div>
     </div>
     <button class="nav-collapse" id="navCollapse" title="收起左侧栏目，给内容腾地方" aria-label="收起或展开左侧栏目">
@@ -42,6 +42,7 @@
     <nav id="nav" class="nav"></nav>
     <div class="sidebar-foot">
       <div id="modeBadge" class="mode-badge">检测中…</div>
+      <button class="btn ghost small" id="tourBtnSide" type="button" title="新手引导" aria-label="新手引导"><span class="btn-ic" data-ic="sparkle"></span><span>新手引导</span></button>
       <button class="btn ghost small" id="logoutBtn"><span class="btn-ic" data-ic="logout"></span><span>退出面板</span></button>
     </div>
   </aside>
@@ -49,7 +50,7 @@
   <main class="main">
     <header class="topbar">
       <div class="topbar-left">
-        <button class="nav-toggle" id="navToggle" title="菜单" aria-label="打开菜单"><span class="btn-ic" data-ic="menu"></span></button>
+        <button class="nav-toggle" id="navToggle" title="菜单" aria-label="打开菜单" aria-expanded="false" aria-controls="nav"><span class="btn-ic" data-ic="menu"></span></button>
         <h2 id="pageTitle">总览</h2>
         <span id="pageSub" class="muted"></span>
         <span id="scopePill" class="pill" title="点一下在原版服务器和 TShock 之间切换视图（只切视图，不会启停进程）">TShock · 7777</span>
@@ -57,7 +58,6 @@
       <div class="topbar-right">
         <button id="remoteAddr" class="pill ok addr-pill" hidden title="手机 / 另一台电脑用这个地址打开面板，点一下复制">远程 …</button>
         <a id="updateBadge" class="pill warn" href="#" hidden>有新版本</a>
-        <span id="connPill" class="pill">连接中…</span>
         <button class="btn ghost small" id="themeBtn" title="切换到夜间模式（灰底白字）"><span class="btn-ic" data-ic="moon"></span><span id="themeLabel">夜间</span></button>
         <button class="btn ghost small" id="zoomOut" title="字小一点">A−</button>
         <button class="btn ghost small" id="zoomIn" title="字大一点">A＋</button>
@@ -78,6 +78,13 @@
 
 <div id="wizard" class="wizard hide"></div>
 <div id="toasts" class="toasts"></div>
+<nav class="tabbar" aria-label="常用栏目">
+  <a class="tabbar-item" data-route="console" href="#/console"><span class="btn-ic" data-ic="console"></span><span>总览</span></a>
+  <a class="tabbar-item" data-route="createcmd" href="#/createcmd"><span class="btn-ic" data-ic="commands"></span><span>创造</span></a>
+  <a class="tabbar-item" data-route="world" href="#/world"><span class="btn-ic" data-ic="world"></span><span>世界</span></a>
+  <a class="tabbar-item" data-route="players" href="#/players"><span class="btn-ic" data-ic="players"></span><span>玩家</span></a>
+  <button class="tabbar-item" id="tabMore" type="button"><span class="btn-ic" data-ic="menu"></span><span>更多</span></button>
+</nav>
 <div id="navMask" class="nav-mask"></div>
 <div id="modal" class="modal hide">
   <div class="modal-card">
@@ -90,14 +97,11 @@
   </div>
 </div>
 
-<script defer src="/data/commands.js?v=69"></script>
-<script defer src="/data/permissions.js?v=71"></script>
-<script defer src="/data/items.js?v=69"></script>
 <script defer src="/icons.js?v=71"></script>
-<script defer src="/app.js?v=176"></script>
-<script defer src="/tour.js?v=9"></script>
-<script defer src="/i18n.js?v=23"></script>
-<script defer src="/builtin-plugins.js?v=6"></script>
+<script defer src="/sentry-lite.js?v=1"></script>
+<script defer src="/select-menu.js?v=2"></script>
+<script defer src="/app.js?v=227"></script>
+<script defer src="/i18n.js?v=27"></script>
 </body>
 </html>
 

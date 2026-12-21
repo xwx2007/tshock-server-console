@@ -6,7 +6,7 @@
 
 **开服、管世界、管玩家、装插件、备份存档、排查联机问题——打开浏览器，一个页面全搞定。**
 
-[![version](https://img.shields.io/badge/version-1.2.8-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
+[![version](https://img.shields.io/badge/version-1.2.10-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
 [![license](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 [![node](https://img.shields.io/badge/Node.js-%E2%89%A518-3c873a?style=flat-square)](https://nodejs.org/)
 [![platform](https://img.shields.io/badge/Windows%20%7C%20Linux-10b981?style=flat-square)](#下载)
@@ -39,7 +39,7 @@
 - 🛡️ **排错有依据**：联机体检条一次检查面板口 / 游戏口 / REST 口 / 防火墙 / 云安全组，90+ 条命令手册随查随用
 - 🌐 **10 种界面语言 + 深/浅主题 + 手机可用**：中文、繁體中文、English、Русский、Español、Français、Deutsch、Português、한국어、Tiếng Việt
 - 🔒 **本地优先 + 全量审计**：只代理 TShock 官方 REST 端点，不做任意内网代理；写操作记入 `data/audit.log`
-- 🌍 **全部服务器总览 + 远程机器**：总控制台一张卡看全部实例（所在机器、世界、在线玩家、状态，可收起）；世界在别的机器上时，在「设置 → 远程机器」填它的 SSH，面板就能远程启停和自动重启
+- 🌍 **全部服务器总览 + 远程机器**：总控制台一张卡看全部实例（所在机器、世界、在线玩家、状态，可收起）；在「设置 → 远程机器」填 SSH 就能远程启停、建世界和自动重启。**面板可以单独部署在一台没有世界的机器上**，世界全在别的云服务器也行，本机目录不用填
 - 🔥 **自动放行端口三档可选**：不自动放行 / 只放行勾选的端口 / 放行全部游戏端口，没选过默认不放行，云安全组仍需自己开
 - 👀 **参观模式（不用密码先看界面）**：登录页一点「参观模式」就能进各页浏览，只看不改；没登录时服务端一律拒写请求，右上角随时登录
 - 🧪 **内置演示模式**：还没搭服务器？先切演示模式把全部界面点一遍，不碰真实存档
@@ -198,11 +198,11 @@
 
 | 你的系统 | 下载哪个 | 怎么用 |
 | --- | --- | --- |
-| Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（约 46.8 MB） | 双击安装，装完自动打开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
-| Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 68.8 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
-| Linux / 云服务器 | Releases 页 Assets 里的 `ServerConsole-Linux-<版本>.tar.gz`（约 2.6 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
+| Windows（推荐） | [`ServerConsole-Setup.exe`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Setup.exe)（约 50 MB） | 双击安装，装完自动打开面板。**不用装 Node、.NET、WebView2**，包里全带了 |
+| Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 71 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
+| Linux / 云服务器 | Releases 页 Assets 里的 `ServerConsole-Linux-<版本>.tar.gz`（约 3.7 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
 
-> **版本口径**：仓库源码与 Releases 现成包同为 1.2.8。想要装好即用下现成包，想改代码从源码跑。Linux 包文件名带版本号，所以上表不写死直链，去 Releases 页 Assets 里找对应版本。
+> **版本口径**：仓库源码与 Releases 现成包均为 1.2.10。想要装好即用下现成包，想改代码从源码跑。Linux 包文件名带版本号，所以上表不写死直链，去 Releases 页 Assets 里找对应版本。
 >
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体，也**不含** `config.json` 和 `data/`（首次运行自动生成）。
 >
@@ -296,6 +296,10 @@ sudo bash scripts/deploy-linux.sh panel.example.com  # 顺便签 HTTPS 证书反
 - Linux 云服务器：不要放行 8791；安全组只放行 80/443（反代）和游戏端口，面板经域名 HTTPS 访问
 - 云服务器别给人看内网 IP：在面板「设置 → 游戏地址」填游戏域名（或 `config.json` 里填 `gameHost`，旧字段 `publicHost` 也认），联机卡片、开服台、体检条显示的地址就都是 `游戏域名:端口`，玩家复制过去能直接连。面板挂在 `panel.` 子域名上时游戏地址也不会跟着子域名走；没填时自动剥掉 `panel.` 前缀推导
 
+### 报错上报（Sentry，可选）
+
+想把面板前端+后端的报错集中收集到 [Sentry](https://sentry.io)（有免费档）时，在 Sentry 建一个 JavaScript/Node 项目，把 DSN 填进 `config.json` 的 `sentryDsn`（或环境变量 `SENTRY_DSN`），重启面板即可。留空则完全不加载、不发任何请求。DSN 只写本机配置，不要提交进公开仓库。登录后 `POST /api/sentry/test` 可发一条测试错误验证通路。上报前会自动脱敏密码/令牌类字段，并做去重限流。
+
 ---
 
 ## 功能详解
@@ -385,7 +389,7 @@ TShock REST 只能**读**在线玩家背包（`/v3/players/read`），没有官�
 
 ```powershell
 node server.js --port 9000        # 换面板端口
-node server.js --password 123456  # 指定面板密码（会写进 config.json）
+node server.js --password '你的强密码至少10位'  # 指定面板密码（会写进 config.json；占位/弱密码会被拒并随机生成）
 node server.js --demo             # 演示模式
 ```
 
@@ -394,8 +398,11 @@ node server.js --demo             # 演示模式
 ```json
 {
   "panelPort": 8791,
-  "panelHost": "0.0.0.0",
-  "panelPassword": "换成你自己的",
+  "panelHost": "127.0.0.1",
+  "panelPassword": "",
+  "panelPasswordSet": false,
+  "allowedHosts": [],
+  "classesRestPath": "",
   "gameHost": "（游戏域名：云服务器填公网 IP 或域名，联机卡片就显示它；留空自动推导。旧字段 publicHost 同义）",
   "tshock": {
     "host": "127.0.0.1",
@@ -415,6 +422,8 @@ node server.js --demo             # 演示模式
   "pollMs": 5000
 }
 ```
+
+`panelPassword` 留空 + `panelPasswordSet: false` 是首次使用状态：启动会随机生成临时密码（看启动窗口），登录后强制设置你自己的密码（至少 10 位；之后改密要验当前密码，并吊销其他会话）。`allowedHosts` 是写请求的 Host 白名单补充（自定义域名不在 `gameHost`/`homeUrl` 域名下时填）；`classesRestPath` 是职业插件的 REST 路径（留空自动探测通用路径，非通用路径的插件在这里填，如 `"/myplugin/classes"`）。
 
 `mode` 改成 `"demo"` 就是演示模式，改回 `"auto"` 是真实服务器。不想保存自动续令牌账号，把 `user` 和 `secret` 删掉即可（代价是每次重启服务器要手动换令牌）。
 
@@ -446,8 +455,9 @@ node server.js --demo             # 演示模式
 
 ## 安全提醒
 
-- 面板默认监听 `0.0.0.0`，方便手机/局域网访问；**一定要设强密码**。只在本机使用请把 `panelHost` 改回 `127.0.0.1`
-- 要通过公网访问：内网穿透 + 反向代理 HTTPS + 强密码，不要直接把 8791 裸奔到公网
+- 面板默认只监听 `127.0.0.1`；要手机/局域网访问再在设置里放开监听范围，并**一定要设强密码**（至少 10 位）
+- 要通过公网访问：内网穿透 + 反向代理 HTTPS + 强密码，不要直接把 8791 裸奔到公网；经反向代理（带转发头）进来的请求不许关面板密码，关了也会按开着算
+- 未登录参观只回演示数据（白名单外接口一律 401），未登录请求有速率限制；写请求校验 Origin/Sec-Fetch/Host，防跨站与 DNS rebinding
 - TShock 令牌等于管理员权限，不要截图发群、不要提交进 Git
 - `config.json` 里有面板密码、REST 令牌、自动续令牌账号（base64 只是编码）——等同钥匙串，别共享、别传云盘
 - 定期备份；重要世界出问题时备份就是救命稻草

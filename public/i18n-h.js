@@ -140,7 +140,7 @@
     '只备份世界': 'World only',
     '只备份角色': 'Characters only',
     '只放行 TShock 官方端点，面板不会变成任意内网代理': 'Only official TShock endpoints are allowed; the panel will not become an open intranet proxy',
-    '只有本机（最安全，远程打不开）': 'This machine only (safest, no remote access)',
+    '只有本机（外面直连打不开，只能走域名 443 转发打开，最安全）': 'This machine only (no direct access from outside; open via domain 443 forwarding, safest)',
     '只监听本机，外面进不来': 'Listening on localhost only; outside cannot connect',
     '只碰服务器和面板目录（推荐）': 'Server and panel folders only (recommended)',
     '只读 · 只看不动': "Read-only · look, don't touch",

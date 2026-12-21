@@ -124,7 +124,15 @@ $archive = Join-Path $OutDir 'ServerConsole.7z'
 if (Test-Path $archive) { Remove-Item $archive -Force }
 Step "压缩中（级别 $Level）..."
 
-$out = & $sevenZip a -t7z $archive @items "-mx=$Level" '-mmt=on' '-bso0' '-bsp0' 2>&1
+# 个人文件一律排除：真配置/数据/密钥/备份/日志/个人运维脚本/归档文档
+# 注意：根目录 WebView2 的 dll 是桌面壳组件要进包，所以只排除 ServerPlugins 里的插件 dll，
+# 不能用 -x!*.dll 一刀切。个人运维脚本逐个排除，新增个人脚本记得加进来（或改白名单暂存）。
+$excludes = @('-x!config.json', '-x!config.local.json', '-x!config.json.bak*', '-x!panel-password.txt',
+  '-x!data\*', '-x!docs\archive\*', '-x!ServerPlugins\*', '-x!*\ServerPlugins\*',
+  '-x!scripts\dup-guard.js', '-x!scripts\geo-welcome.js', '-x!scripts\world-name.js',
+  '-x!*.pem', '-x!*.key', '-x!.env*', '-x!*.bak*', '-x!*.log', '-x!*.credentials.*',
+  '-x!*.wld', '-x!*.plr', '-x!*.sqlite*', '-x!.claude\*', '-x!.vscode\*')
+$out = & $sevenZip a -t7z $archive @items @excludes "-mx=$Level" '-mmt=on' '-bso0' '-bsp0' 2>&1
 if ($LASTEXITCODE -ne 0) { Fail ("7z 压缩失败：`n" + ($out -join "`n")) }
 $archiveMb = [math]::Round((Get-Item $archive).Length / 1MB, 1)
 Ok "压缩完成：$archiveMb MB"
@@ -159,7 +167,7 @@ if (-not $NoPortable) {
   $portable = Join-Path $OutDir 'ServerConsole-Portable.zip'
   if (Test-Path $portable) { Remove-Item $portable -Force }
   Step '生成绿色版 zip…'
-  & $sevenZip a -tzip $portable @items "-mx=$([Math]::Min($Level,5))" '-bso0' '-bsp0' | Out-Null
+  & $sevenZip a -tzip $portable @items @excludes "-mx=$([Math]::Min($Level,5))" '-bso0' '-bsp0' | Out-Null
   $zipMb = [math]::Round((Get-Item $portable).Length / 1MB, 1)
   Ok "绿色版：$portable（$zipMb MB）"
 }

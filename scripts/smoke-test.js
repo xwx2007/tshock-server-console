@@ -24,10 +24,10 @@ function check(name, ok, extra) {
   if (!ok) failures++;
 }
 
-async function req(method, p, body, cookie) {
+async function req(method, p, body, cookie, extraHeaders) {
   const r = await fetch(BASE + p, {
     method,
-    headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+    headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(extraHeaders || {}) },
     body: body ? JSON.stringify(body) : undefined,
     redirect: 'manual',
   });
@@ -69,6 +69,13 @@ async function main() {
   child.stdout.on('data', (d) => { log += d; });
   child.stderr.on('data', (d) => { log += d; });
 
+  // 示例配置必须是空密码 + 未设置，防占位密码随包分发
+  for (const f of ['config.example.json', 'config/config.linux.example.json']) {
+    const ex = JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8'));
+    check('示例配置空密码 ' + f, ex.panelPassword === '' && ex.panelPasswordSet === false,
+      'panelPassword=' + JSON.stringify(ex.panelPassword) + ' set=' + ex.panelPasswordSet);
+  }
+
   try {
     await waitUp(child, 15000);
     check('面板能起来', true);
@@ -104,13 +111,91 @@ async function main() {
     const rm = await req('GET', '/api/remote-machines', null, cookie);
     check('远程机器列表接口通', rm.status === 200, 'status=' + rm.status);
     const rmAnon = await req('GET', '/api/remote-machines');
-    check('远程机器列表未登录 401', rmAnon.status === 401, 'status=' + rmAnon.status);
+    const rmAnonList = (rmAnon.json && rmAnon.json.data && rmAnon.json.data.machines) || [];
+    check('远程机器未登录只回演示机器',
+      rmAnon.status === 200 && rmAnonList.every((m) => String(m.id).startsWith('demo-')),
+      'status=' + rmAnon.status);
 
     check('已设置密码不触发强制设密', info2.json && info2.json.mustSetPassword === false);
     const guestServers = await req('GET', '/api/servers');
-    check('参观模式只回演示实例',
+    check('参观模式只回演示实例（7 个通用示例世界）',
       guestServers.status === 200 && guestServers.json && guestServers.json.data &&
-      guestServers.json.data.servers.length === 1 && guestServers.json.data.servers[0].id === 'demo-1');
+      guestServers.json.data.servers.length === 7 &&
+      guestServers.json.data.servers.every((x) => String(x.id).startsWith('demo-')) &&
+      guestServers.json.data.servers.every((x) => String(x.name).includes('示例世界')),
+      'count=' + (guestServers.json && guestServers.json.data && guestServers.json.data.servers.length));
+    const guestBackups = await req('GET', '/api/backups');
+    check('参观备份只回演示备份',
+      guestBackups.status === 200 && guestBackups.json &&
+      (guestBackups.json.backups || []).every((b) => String(b.name).includes('示例世界')));
+    check('未登录 info 不透露是否未设密码', info.json && info.json.mustSetPassword === false);
+    // 参观白名单：不在白名单的只读接口未登录一律 401（黑名单时代漏过这几个）
+    for (const p of ['/api/backups/files', '/api/backups/download?name=x', '/api/files/download',
+      '/api/remote-machines/deploy/status?id=dep_x', '/api/store/unpack/progress?id=x',
+      '/api/ai/probe-all/status', '/api/server/proc/log', '/api/fs/list', '/api/net/ip',
+      '/api/password/state', '/api/diag/export',
+      '/api/item-icon?name=Zenith', '/api/store',
+      '/api/tshock/versions', '/api/update/check', '/api/ai/status', '/api/diag', '/api/audit']) {
+      const r = await req('GET', p);
+      check('参观白名单外 ' + p + ' 401', r.status === 401, 'status=' + r.status);
+    }
+    // 占位/弱密码与短密码拒收（下限 10 位，示例文案全在占位集里）
+    for (const weak of ['password', '换成你自己的密码', '换成你自己的', '改成你自己的强密码',
+      'your-password', 'change-me-please', 'admin123', 'short', '123456789']) {
+      const r = await req('POST', '/api/password', { password: weak }, cookie);
+      check('弱密码拒收 ' + weak, r.status === 400, 'status=' + r.status);
+    }
+    // 改密必须验当前密码；改完吊销其他会话、保留当前会话
+    const login2 = await req('POST', '/api/login', { password: PASSWORD });
+    const cookie2 = (login2.setCookie || '').split(';')[0];
+    const noCurrent = await req('POST', '/api/password', { password: 'new-smoke-password-1' }, cookie);
+    check('改密不带当前密码被拒', noCurrent.status === 403, 'status=' + noCurrent.status);
+    const wrongCurrent = await req('POST', '/api/password',
+      { password: 'new-smoke-password-1', currentPassword: 'not-the-password' }, cookie);
+    check('改密当前密码错被拒', wrongCurrent.status === 403, 'status=' + wrongCurrent.status);
+    const changed = await req('POST', '/api/password',
+      { password: 'new-smoke-password-1', currentPassword: PASSWORD }, cookie);
+    check('改密验当前密码后成功', changed.status === 200, 'status=' + changed.status);
+    const kickedInfo = await req('GET', '/api/info', null, cookie2);
+    check('改密后其他会话被吊销', kickedInfo.json && kickedInfo.json.needsLogin === true);
+    const meInfo = await req('GET', '/api/info', null, cookie);
+    check('改密后当前会话保留', meInfo.json && !meInfo.json.needsLogin);
+    // 经反代不许关密码；跨站 Sec-Fetch 写请求被拒
+    const proxiedOff = await req('POST', '/api/password/enabled', { enabled: false }, cookie,
+      { 'x-forwarded-for': '203.0.113.7', 'x-forwarded-proto': 'https' });
+    check('带转发头禁止关密码', proxiedOff.status === 409, 'status=' + proxiedOff.status);
+    const crossSite = await req('POST', '/api/password/enabled', { enabled: true }, cookie,
+      { 'sec-fetch-site': 'cross-site' });
+    check('Sec-Fetch 跨站写请求被拒', crossSite.status === 403, 'status=' + crossSite.status);
+    // Host 白名单：伪造陌生域名 Host 的写请求被拒（DNS rebinding 防线）
+    const evilHostStatus = await new Promise((resolve) => {
+      const http = require('http');
+      const body = JSON.stringify({ enabled: true });
+      const r = http.request({ host: '127.0.0.1', port: PORT, path: '/api/password/enabled', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+          host: 'evil.example.com', cookie } }, (resp) => { resp.resume(); resp.on('end', () => resolve(resp.statusCode)); });
+      r.on('error', () => resolve(0));
+      r.end(body);
+    });
+    check('陌生 Host 写请求被拒', evilHostStatus === 403, 'status=' + evilHostStatus);
+    // 登录在途计数：同 IP 并行爆破应有 429（用转发头换一个测试 IP，不锁本机）
+    const parallel = await Promise.all(Array.from({ length: 6 }, () =>
+      req('POST', '/api/login', { password: 'wrong-password' }, null,
+        { 'x-forwarded-for': '203.0.113.9' })));
+    check('登录并行爆破被在途计数限流',
+      parallel.some((r) => r.status === 429), 'statuses=' + parallel.map((r) => r.status).join(','));
+    // 未登录限流：同一测试 IP 刷 320 次应触发 429
+    let saw429 = false;
+    for (let i = 0; i < 320 && !saw429; i += 40) {
+      const batch = await Promise.all(Array.from({ length: 40 }, () =>
+        req('GET', '/api/info', null, null, { 'x-forwarded-for': '203.0.113.10' })));
+      saw429 = batch.some((r) => r.status === 429);
+    }
+    check('未登录请求限流触发 429', saw429);
+    // 版本单源：/api/info 与 package.json、首页页脚一致
+    const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+    check('版本一致 info=' + pkgVer, info.json && info.json.version === pkgVer);
+    check('版本一致页脚 v' + pkgVer, home.text.includes('v' + pkgVer));
     for (const f of ['commands.js', 'permissions.js', 'items.js']) {
       const r = await req('GET', '/data/' + f);
       check('数据文件 /data/' + f + ' 200', r.status === 200 && r.text.length > 1000, 'status=' + r.status);

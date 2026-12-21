@@ -23,26 +23,26 @@ const S = {
 /* 导航分 6 组：一级入口数控制在 7 以内，14 个页面全部下沉进组，
    路由 id 一个没改，所以老书签和内部跳转都还能用。 */
 const NAV = [
-  { id: 'console', title: '总控制台', sub: '多服切换 · 状态 / 命令 / 进程 / 世界', ico: 'console' },
-  { group: '服务器' },
-  { id: 'world', title: '世界', sub: '时间 / 事件 / 存档', ico: 'world' },
-  { id: 'library', title: '服务器库', sub: '多版本服务端文件 · 扫描 / 导入 / 下载', ico: 'files' },
-  { group: '玩家' },
+  { group: '总览' },
+  { id: 'console', title: '总控制台', sub: '按云服务器分组 · 状态 / 对应关系', ico: 'console' },
+  { id: 'allworlds', title: '全部世界', sub: '按云服务器分组 · 状态 / 启停', ico: 'world' },
+  { id: 'createcmd', title: '创造世界', sub: '选云服务器 · 看 TShock 版本 · 建世界', ico: 'commands' },
+  { group: '世界服' },
+  { id: 'world', title: '世界管理', sub: '时间 / 天气 / 难度 / 事件 / 命令框', ico: 'world' },
   { id: 'players', title: '在线玩家', sub: '在线状态与操作', ico: 'players' },
-  { id: 'accounts', title: '账号', sub: '注册账号与密码', ico: 'account' },
+  { id: 'accounts', title: '账号', sub: '腐竹 / 注册账号与密码', ico: 'account' },
   { id: 'groups', title: '权限', sub: '组继承与权限节点', ico: 'shield' },
   { id: 'bans', title: '封禁', sub: '按名称 / IP 封禁', ico: 'ban' },
   { id: 'inventory', title: '背包', sub: '角色装备与物品发放', ico: 'bag' },
-  { group: '存档' },
-  { id: 'files', title: '存档与备份', sub: '世界 / 角色存档', ico: 'files' },
-  { group: '扩展' },
-  { id: 'store', title: 'TShock 插件', sub: '服务端 .dll 市场', ico: 'puzzle' },
-  { id: 'plugins', title: '插件', sub: '面板插件 · TShock 插件', ico: 'bolt' },
-  { id: 'chat', title: 'AI 助手', sub: '说人话 → 它自己查、自己改', ico: 'sparkle' },
+  { id: 'charadmin', title: '经济与区域', sub: '经济 / 区域 / 传送点 / 角色数值', ico: 'players' },
+  { group: '资源' },
+  { id: 'library', title: 'TShock 版本', sub: '各云服务器的服务端版本 · 扫描 / 导入 / 下载', ico: 'files' },
+  { id: 'files', title: '存档与备份', sub: '世界 / 角色存档与备份', ico: 'files' },
+  { id: 'plugins', title: '插件', sub: 'TShock 插件 / 面板插件', ico: 'puzzle' },
   { id: 'commands', title: '命令手册', sub: '命令 / 权限 / 示例', ico: 'commands' },
-  { group: '设置' },
-  { id: 'diagnose', title: '诊断', sub: '环境检查 · 诊断包', ico: 'warn' },
-  { id: 'settings', title: '设置', sub: '连接与目录', ico: 'settings' }
+  { group: '系统' },
+  { id: 'chat', title: 'AI 助手', sub: '说人话 → 它自己查、自己改', ico: 'sparkle' },
+  { id: 'settings', title: '设置', sub: '连接 / 远程机器 / 诊断 / 安全', ico: 'settings' }
 ];
 
 /** 内联 Phosphor 图标（统一 regular 字重，颜色吃 currentColor） */
@@ -154,7 +154,30 @@ window.addEventListener('error', (ev) => {
   reportPageError(ev.message);
 });
 
-function confirmDialog({ title = '确认操作', body = '', okText = '确认', danger = true }) {
+function resetModalButtons() {
+  const c = $('#modalCancel');
+  if (c) { c.style.display = ''; c.hidden = false; c.textContent = '取消'; }
+}
+/* 表格手机卡片带字段名：把表头文字抄到每个 td 的 data-label，CSS 在窄屏显示。
+桌面恢复真表头（见 style.css），字段名只在手机出现。 */
+function labelTableCells(root) {
+  (root || document).querySelectorAll('table').forEach((tb) => {
+    const heads = [...tb.querySelectorAll('thead th')].map((th) => th.textContent.trim());
+    if (!heads.length) return;
+    tb.querySelectorAll('tbody tr').forEach((tr) => {
+      [...tr.children].forEach((td, i) => { if (heads[i] && td.dataset.label!== heads[i]) td.dataset.label = heads[i];});
+    });
+  });
+}
+if (typeof MutationObserver!== 'undefined') {
+  let _labelTimer = null;
+  new MutationObserver(() => { clearTimeout(_labelTimer); _labelTimer = setTimeout(() => labelTableCells(document), 60);})
+  .observe(document.documentElement, { childList: true, subtree: true});
+}
+
+function confirmDialog({ title = '确认操作', body = '', okText = '确认', danger = true}) {
+  if (modalResolver) closeModal(false); // 上一个弹窗还没关就开新的：先按取消结算，别丢 resolver
+  resetModalButtons();
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = body;
   const ok = $('#modalOk');
@@ -167,6 +190,7 @@ function confirmDialog({ title = '确认操作', body = '', okText = '确认', d
 }
 function closeModal(result) {
   $('#modal').classList.add('hide');
+  resetModalButtons();
   if (modalResolver) {
     const r = modalResolver;
     modalResolver = null;
@@ -181,6 +205,8 @@ function closeModal(result) {
  * 返回：用户输入的非空字符串，或 null（取消）。
  */
 function promptDialog({ title = '请输入', label = '', value = '', placeholder = '', okText = '确定', multiline = false, password = false } = {}) {
+  if (modalResolver) closeModal(false);
+  resetModalButtons();
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = multiline
     ? `<label class="field"><span>${esc(label)}</span><textarea id="promptInput" rows="3" placeholder="${esc(placeholder)}">${esc(value)}</textarea></label>`
@@ -198,6 +224,23 @@ function promptDialog({ title = '请输入', label = '', value = '', placeholder
       const i = $('#promptInput');
       const v = i ? String(i.value || '').trim() : '';
       resolve(yes && v ? v : null);
+    };
+  });
+}
+
+function selectDialog({ title = '请选择', label = '', options = [], value = '', okText = '确定' } = {}) {
+  if (modalResolver) closeModal(false);
+  resetModalButtons();
+  $('#modalTitle').textContent = title;
+  $('#modalBody').innerHTML = `<label class="field"><span>${esc(label)}</span><select id="promptInput" style="width:100%;box-sizing:border-box">${options.map((o) => { const v = typeof o === 'string' ? o : o.value; const t = typeof o === 'string' ? o : o.label; return `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(t)}</option>`; }).join('')}</select></label>`;
+  const ok = $('#modalOk');
+  ok.textContent = okText;
+  ok.className = 'btn primary';
+  $('#modal').classList.remove('hide');
+  return new Promise((resolve) => {
+    modalResolver = (yes) => {
+      const i = $('#promptInput');
+      resolve(yes && i ? i.value : null);
     };
   });
 }
@@ -318,7 +361,25 @@ function browserPickFolder(start, scope) {
   });
 }
 
+/* 非首屏脚本懒加载：charadmin/数据表/教程/内置插件用到才下，首屏少下约150KB */
+const _scriptCache = {};
+function ensureScript(src) {
+  if (!_scriptCache[src]) _scriptCache[src] = new Promise((resolve) => {
+    const sc = document.createElement('script'); sc.src = src;
+    sc.onload = () => resolve(true); sc.onerror = () => resolve(false);
+    document.head.appendChild(sc);
+  });
+  return _scriptCache[src];
+}
+const _apiInflight = new Map();
 async function api(path, opts = {}) {
+  const _isGet = !opts.body && (!opts.method || opts.method === 'GET');
+  if (_isGet && _apiInflight.has(path)) return _apiInflight.get(path);
+  const _p = apiRaw(path, opts);
+  if (_isGet) { _apiInflight.set(path, _p); _p.finally(() => { if (_apiInflight.get(path) === _p) _apiInflight.delete(path); }); }
+  return _p;
+}
+async function apiRaw(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {} };
   if (opts.body) {
     init.method = 'POST';
@@ -339,7 +400,7 @@ async function api(path, opts = {}) {
     try {
       res = await fetch(path, init);
     } catch (err) {
-      lastErr = { ok: false, error: '连不上面板后端（127.0.0.1:8791），可能面板被关掉了' };
+      lastErr = { ok: false, error: '连不上面板后端，可能面板被关掉了' + (err && err.message ? '（' + err.message + '）' : '') };
       continue;
     }
     if (res.status === 401) {
@@ -353,6 +414,8 @@ async function api(path, opts = {}) {
     }
     const data = await res.json().catch(() => null);
     if (data) {
+      if (!data.ok && !data.error) data.error = data.message || data.note || ('请求失败（HTTP ' + res.status + '）');
+      if (!res.ok && data.ok === undefined) data.ok = false;
       // 保存类请求成功后清掉当前页面的输入草稿（草稿模块在文件末尾定义）
       if (init.method === 'POST' && data.ok && window.__plazaClearDraftsFor) window.__plazaClearDraftsFor(path);
       return data;
@@ -368,16 +431,14 @@ async function api(path, opts = {}) {
 const LOGIN_HINT_1 = '第一次用？启动面板的窗口里会打印临时密码，登录后会强制弹出设置你自己的密码，之后正常登录不再弹。没有密码也可以先点「参观模式」，各个页面都能看，只是不能改。';
 const LOGIN_HINT_2 = '输入面板密码登录（启动面板的窗口里会打印）。只是看看的话，点下面「继续参观」关掉这个框。';
 
-/* 返回主页地址：域名访问回主域名，IP 访问回同 IP 的 80 主页（校园网拦域名时也能退） */
+/* 返回主页地址：只用配置里明确填的 homeUrl；没填就不猜（猜错会把人带到不存在的主页），
+   登录页的「返回主页」按钮也随之隐藏。 */
 function homeUrl() {
-  const cfg = S.info && String(S.info.homeUrl || '').trim();
-  if (cfg) return cfg;
-  const h = location.hostname;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return 'http://' + h + ':80/';
-  for (const pre of ['panel.', 'admin.', 'console.']) {
-    if (h.startsWith(pre)) return location.protocol + '//' + h.slice(pre.length) + '/';
-  }
-  return location.origin + '/';
+  return (S.info && String(S.info.homeUrl || '').trim()) || '';
+}
+function syncHomeBtn() {
+  const b = $('#loginHomeBtn');
+  if (b) b.hidden = !homeUrl();
 }
 
 /* 第一次使用强制设置密码：只在还没设置过时弹，设完 panelPasswordSet=true，之后登录不再弹。
@@ -392,7 +453,7 @@ async function forceSetPasswordIfNeeded() {
       <h3>第一次使用，先设置你自己的密码</h3>
       <div class="modal-body">
         <p style="margin:0 0 12px">这是第一次使用面板。设置好你自己的密码后才能用其他功能；之后正常登录不会再弹。</p>
-        <label class="field"><span>新密码（至少 4 位）</span><input id="forcePw1" type="password" autocomplete="new-password" /></label>
+        <label class="field"><span>新密码（至少 10 位）</span><input id="forcePw1" type="password" autocomplete="new-password" /></label>
         <label class="field"><span>再输一次新密码</span><input id="forcePw2" type="password" autocomplete="new-password" /></label>
         <div class="mini err" id="forcePwErr" style="min-height:18px"></div>
       </div>
@@ -403,11 +464,11 @@ async function forceSetPasswordIfNeeded() {
     const submit = async () => {
       const a = wrap.querySelector('#forcePw1').value;
       const b = wrap.querySelector('#forcePw2').value;
-      if (a.length < 4) { err.textContent = '新密码至少 4 位'; return; }
+      if (a.length < 10) { err.textContent = '新密码至少 10 位'; return; }
       if (a !== b) { err.textContent = '两次输入的密码不一样'; return; }
       const btn = wrap.querySelector('#forcePwOk');
       btn.disabled = true;
-      const r = await api('/api/password', { body: { password: a } });
+      const r = await api('/api/password', { body: { password: a } }); // 首次设密豁免当前密码
       btn.disabled = false;
       if (!r.ok) { err.textContent = r.error || '没设置成功，再试一次'; return; }
       S.info.mustSetPassword = false;
@@ -420,7 +481,7 @@ async function forceSetPasswordIfNeeded() {
   });
   await refreshInfo();
 }
-function goHome() { location.href = homeUrl(); }
+function goHome() { const u = homeUrl(); if (u) location.href = u; }
 
 function showLogin() {
   $('#login').classList.remove('hide');
@@ -432,6 +493,7 @@ function showLogin() {
   if (gb) gb.textContent = '参观模式（不用密码）';
   const h = $('#loginHint');
   if (h) h.textContent = LOGIN_HINT_1;
+  syncHomeBtn();
   setTimeout(() => $('#loginPassword').focus(), 50);
   if (window.__plazaArmBack) window.__plazaArmBack();
 }
@@ -476,15 +538,45 @@ function closeLoginOverlay() {
   if (h) h.textContent = LOGIN_HINT_1;
 }
 
-/* 参观模式下，页面里会改东西的控件先挡一下（纯看的按钮不挡） */
+/* 参观模式下，页面里会改东西的控件先挡一下（纯看的按钮不挡）。
+ * 放行：搜索 / 筛选输入（只过滤眼前列表，不改服务器）、展开收起、页签、复制、详情、跳转。
+ * 拦截：主/危险按钮、普通按钮里带写操作动词的、上传 label（点它会弹文件选择）、其余输入框。 */
+const GUEST_WRITE_WORDS = /保存|删除|删掉|启动|停止|关闭这|重启|执行|发送|创建|新建|添加|移除|加入|上传|安装|卸载|启用|禁用|开启|应用|广播|踢出|封禁|解封|传送|发放|备份|还原|连接|生成|部署|放行|清屏|清理|召唤|发起|设置|修改|改名|移动|移入|导入|下载|导出|测试连接|一键|开始|确定|确认|提交|清空|回满|无敌|增益|转账|扣除|增加|设为|开关|拉取|扫描|检测|选择文件夹|选文件夹/;
+const GUEST_VIEW_WORDS = /展开|收起|刷新|查看|详情|复制|返回|搜索|筛选|上一|下一|原文|翻译|全部|总览|手册|列表|状态|日志|世界操作|在线玩家|存档与备份|服务器库|去设置|去新建|打开控制台|看日志/;
+function guestSearchInput(el) {
+  if (!el || el.tagName !== 'INPUT') return false;
+  if ((el.type || '').toLowerCase() === 'search') return true;
+  if (el.hasAttribute('data-ca-query') || el.hasAttribute('data-ca-economy-query')) return true;
+  if (/search|query|filter/i.test(el.id || '')) return true;
+  return /搜索|搜|筛选/.test(el.placeholder || '');
+}
 document.addEventListener('click', (e) => {
   if (!S.guest) return;
   const t = e.target;
   if (!t || !t.closest) return;
   if (t.closest('#visitBar, #login, .topbar, .sidebar, #toasts')) return;
   if (t.closest('[data-visit-allow]')) return;
-  const hit = t.closest('.btn.danger, .btn.primary, input, select, textarea, a[href^="/api/"], [data-visit-deny]');
-  if (!hit || !hit.closest('#view, #modal')) return;
+  if (!t.closest('#view, #modal')) return;
+  if (t.closest('.tab, .store-tab, summary, .srv-chip, [data-ov-toggle], .rm-toggle, .rm-group-toggle, h3.c-toggle, .ca-toggle, .netbar-head')) return;
+  // 搜索 / 筛选框与只看在线这类过滤开关：只影响眼前列表，放行
+  const inp = t.closest('input, select, textarea');
+  if (inp && (guestSearchInput(inp) || inp.hasAttribute('data-ca-online-only'))) return;
+  // 上传 label：内部藏着 file input，点 label 就弹文件选择，必须拦在 label 上
+  const lab = t.closest('label');
+  if (lab && lab.querySelector('input[type="file"]')) {
+    e.preventDefault(); e.stopPropagation();
+    toast('参观模式', '现在只能看，不能改。点右上角「登录」输入面板密码后就能操作。', 'warn');
+    return;
+  }
+  let hit = t.closest('.btn.danger, .btn.primary, input, select, textarea, a[href^="/api/"], [data-visit-deny]');
+  if (!hit) {
+    const btn = t.closest('button, .btn, label.btn');
+    if (btn && btn.id !== 'modalCancel') {
+      const text = (btn.textContent || '').replace(/\s+/g, '');
+      if (GUEST_WRITE_WORDS.test(text) && !GUEST_VIEW_WORDS.test(text)) hit = btn;
+    }
+  }
+  if (!hit) return;
   // 确认框的「取消」永远能用，别把人卡死在弹窗里
   if (hit.id === 'modalCancel') return;
   e.preventDefault();
@@ -494,8 +586,18 @@ document.addEventListener('click', (e) => {
 
 
 async function boot() {
-  const info = await api('/api/info');
+  /* 启动并行预取：info/edition/state/servers 一起发，不再串行等四轮 */
+  const _pre = Promise.all([
+    api('/api/info').catch(() => null),
+    api('/api/edition').catch(() => null),
+    api('/api/state').catch(() => null),
+    api('/api/servers').catch(() => null),
+  ]);
+  const [info, _ed, _st, _sv] = await _pre;
+  if (!info) { showLogin(); return; }
+  S._pre = { edition: _ed, state: _st, servers: _sv, at: Date.now() };
   S.info = info;
+  syncHomeBtn();
   if (info.needsLogin) {
     // 上次是参观模式：挂后台/重开页面直接续参观，不再弹登录页
     let wasGuest = false;
@@ -513,7 +615,7 @@ async function enterApp(guest) {
   applyGuest(!!guest);
   // 先问清是轻量版还是完整版，轻量版没有 AI 引擎，就别把 AI 入口摆出来让人点了报错
   try {
-    const ed = await api('/api/edition');
+    const ed = (S._pre && S._pre.edition) || await api('/api/edition');
     S.edition = ed.edition === 'lite' ? 'lite' : 'full';
   } catch {
     S.edition = 'full';
@@ -533,13 +635,13 @@ async function enterApp(guest) {
     });
   }
   // 右上角「新手引导」：随时重开，不再问
-  const tourBtn = $('#tourBtn');
-  if (tourBtn && !tourBtn.dataset.bound) {
-    tourBtn.dataset.bound = '1';
-    tourBtn.addEventListener('click', () => {
-      if (window.PlazaTour) window.PlazaTour.start();
-    });
-  }
+  ['#tourBtn', '#tourBtnSide'].forEach((sel) => {
+    const b = $(sel);
+    if (b && !b.dataset.bound) {
+      b.dataset.bound = '1';
+      b.addEventListener('click', async () => { setDrawer(false); if (!window.PlazaTour) await ensureScript('/tour.js?v=16'); if (window.PlazaTour) window.PlazaTour.start(); });
+    }
+  });
   // 右上角「登录」/ 横幅「登录」：参观中随时可以输入密码登录
   const guestLogin = $('#guestLoginBtn');
   if (guestLogin && !guestLogin.dataset.bound) { guestLogin.dataset.bound='1'; guestLogin.addEventListener('click', () => openLoginOverlay()); }
@@ -564,14 +666,14 @@ async function enterApp(guest) {
   loadPanelAddr();
   maybeWizard();
   warnIfLanOpen();
-  if (window.PlazaTour) window.PlazaTour.maybeStart();
+  (window.requestIdleCallback || ((f) => setTimeout(f, 800)))(async () => { if (!window.PlazaTour) await ensureScript('/tour.js?v=16'); if (window.PlazaTour) window.PlazaTour.maybeStart(); });
   if (guest) {
     setTimeout(() => toast('参观模式', '现在没登录，各个页面都能先看看，但不能改。想动手点右上角「登录」。'), 700);
   }
 }
 
 /**
- * 顶栏那颗「远程 192.168.x.x:8791」—— 手机 / 另一台电脑就靠这个地址开面板。
+ * 顶栏那颗远程地址—— 手机 / 另一台电脑就靠这个地址开面板。
  * 面板只绑 127.0.0.1 时如实说「本机」，点一下直接带到设置页去放开，不假装能远程。
  */
 async function loadPanelAddr() {
@@ -594,13 +696,24 @@ async function loadPanelAddr() {
     return;
   }
   const hostPort = best.replace(/^https?:\/\//, '');
+  // 顶栏只写一级域名（如 panel.example.me 显示 example.me），复制仍复制完整面板地址
+  let displayHost = hostPort;
+  try {
+    const u = new URL(best);
+    const parts = u.hostname.split('.');
+    if (parts.length > 2 && !/^\d+$/.test(parts[parts.length - 1])) {
+      const twoLevel = ['co.uk', 'com.cn', 'net.cn', 'org.cn', 'com.au', 'co.jp', 'co.kr'].includes(parts.slice(-2).join('.'));
+      displayHost = parts.slice(twoLevel && parts.length > 3 ? -3 : -2).join('.') + (u.port ? ':' + u.port : '');
+    }
+  } catch {}
+  const reachable = !!r.panelLan || !viaLoopback; // 经域名反代进来时面板本机监听也能远程打开
   btn.hidden = false;
   btn.dataset.url = best;
-  btn.dataset.lan = r.panelLan ? '1' : '';
-  btn.textContent = (r.panelLan ? '远程 ' : '本机 ') + hostPort;
-  btn.classList.toggle('ok', !!r.panelLan);
-  btn.classList.toggle('warn', !r.panelLan);
-  btn.title = r.panelLan
+  btn.dataset.lan = reachable ? '1' : '';
+  btn.textContent = (r.panelLan ? '远程 ' : '本机 ') + displayHost;
+  btn.classList.toggle('ok', reachable);
+  btn.classList.toggle('warn', !reachable);
+  btn.title = reachable
     ? `手机 / 另一台电脑打开：${best}（点一下复制）`
     : `面板只绑在 127.0.0.1，别的设备打不开。点一下去设置里放开到局域网。`;
   if (!btn.dataset.bound) {
@@ -619,9 +732,11 @@ async function loadPanelAddr() {
 }
 
 function visibleNav() {
-  // 分组标题和分隔符本身也要渲染，其余照原样
-  return NAV.filter((n) => n.group || n.sep || true);
+  // 轻量版没有 AI 引擎，AI 助手入口直接隐藏，别让人点了报错
+  return NAV.filter((n) => !(S.edition === 'lite' && n.id === 'chat'));
 }
+/* 老书签路由 → 现在归哪一页（导航高亮与标题用）：插件市场并入插件页，诊断并入设置 */
+const ROUTE_ALIAS = { store: 'plugins', diagnose: 'settings', plaza: 'console', vanilla: 'console' };
 
 function renderNav() {
   const nav = visibleNav();
@@ -634,9 +749,11 @@ function renderNav() {
         : `<a class="nav-item" data-route="${n.id}" href="#/${n.id}" title="${esc(n.title)}"><span class="ico">${icon(n.ico)}</span><span>${n.title}</span></a>`
     ).join('');
   const active = ((location.hash || '#/console').replace('#/', '').split('?')[0] || 'console').split('/')[0];
-  S.route = nav.some((n) => n.id === active) ? active : 'console';
-  $$('.nav-item').forEach((a) => a.classList.toggle('active', a.dataset.route === S.route));
-  const meta = nav.find((n) => n.id === S.route) || nav[0];
+  const known = NAV.some((n) => n.id === active) || ROUTE_ALIAS[active];
+  S.route = known ? active : 'console';
+  const navId = ROUTE_ALIAS[S.route] || S.route;
+  $$('.nav-item').forEach((a) => a.classList.toggle('active', a.dataset.route === navId));
+  const meta = nav.find((n) => n.id === navId) || nav.find((n) => n.id) || { title: '总控制台', sub: '' };
   $('#pageTitle').textContent = meta.title;
   // P3-1/P3-3：任何一页都要能立刻回答「我现在管的是哪台」，点一下跳总控制台
   const scope = $('#scopePill');
@@ -658,15 +775,18 @@ function renderNav() {
       const cur=scope.textContent; scope.innerHTML='';
       const sel=document.createElement('select'); sel.className='srv-select';
       list.forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=`${x.name||x.id} · ${x.type==='vanilla'?'原版':'TShock'} ${x.port||''}`;if(act&&x.id===act.id)o.selected=true;sel.appendChild(o);});
-      sel.onclick=(ev)=>ev.stopPropagation(); sel.onblur=()=>{scope.textContent=cur;};
+      sel.onclick=(ev)=>ev.stopPropagation(); let picked=false; sel.onchange=()=>{picked=true;}; sel.onblur=()=>{if(!picked)scope.textContent=cur;};
       scope.appendChild(sel); sel.focus();
     };
   }
   $('#pageSub').textContent = meta.sub;
+  $$('.tabbar-item').forEach((a) => a.classList.toggle('active', a.dataset.route === navId));
 }
 
 async function loadState() {
-  const r = await api('/api/state');
+  let r = null;
+  if (S._pre && S._pre.state && Date.now() - S._pre.at < 15000) { r = S._pre.state; S._pre.state = null; }
+  if (!r) r = await api('/api/state');
   if (!r.ok) {
     toast('读取状态失败', r.error, 'err');
     updateBadges();
@@ -691,21 +811,6 @@ function updateBadges() {
     badge.textContent = '未连接服务器';
   }
 
-  const pill = $('#connPill');
-  if (mode === 'demo') {
-    pill.className = 'pill warn';
-    pill.textContent = '演示数据';
-  } else if (st.conn && st.conn.connected) {
-    pill.className = 'pill ok';
-    pill.textContent = `TShock ${(S.info && S.info.tshock && S.info.tshock.host) || ''}:${(S.info && S.info.tshock && S.info.tshock.restPort) || ''}`;
-  } else {
-    pill.className = 'pill bad';
-    pill.textContent = 'TShock 未连接';
-    const rawErr = (st.conn && st.conn.error) || '';
-    pill.title = /fetch failed|ECONNREFUSED/i.test(rawErr)
-      ? '服务器没开，或者 REST 端口（7878）没开。去「控制台」点启动服务器。'
-      : rawErr || '服务器没开，或者 REST 端口没开';
-  }
 }
 
 function startPolling() {
@@ -900,21 +1005,30 @@ async function render(silent) {
   const view = fresh;
   // 静默刷新：旧内容先留着当占位，新数据回来再整块换掉，不闪「加载中」、不跳滚动位置
   if (silent) view.innerHTML = old.innerHTML;
-  else view.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
+  else view.innerHTML = '<div class="skel" aria-label="加载中"><div class="skel-kpis"><i></i><i></i><i></i><i></i><i></i></div><div class="skel-card"><i class="w40"></i><i class="w70"></i><i class="w55"></i></div><div class="skel-card"><i class="w40"></i><i class="w85"></i><i class="w85"></i><i class="w60"></i></div></div>';
   try {
     const done = await (async () => { switch (S.route) {
       case 'plaza': return await renderConsole(view); // 开服台已并入总控制台，老书签照样能开
-      case 'store': return await renderStore(view);
+      case 'store': return await renderPlugins(view, 'tshock'); // 老书签：插件市场已并入插件页的 TShock 页签
       case 'plugins': return await renderPlugins(view);
-      case 'diagnose': return await renderDiagnose(view);
+      case 'diagnose': location.hash = '#/settings/diagnose'; return; // 诊断已并入设置子页
       case 'world': return await renderWorld(view);
       case 'players': return await renderPlayers(view);
       case 'inventory': return await renderInventory(view);
+      case 'charadmin':
+        if (!window.CharAdmin) await ensureScript('/charadmin.js?v=6');
+        if (window.CharAdmin && window.CharAdmin.render) {
+          try { return await window.CharAdmin.render(view); } catch (err) { /* 落到下面兜底 */ }
+        }
+        view.innerHTML = '<div class="card"><h3><span class="dot"></span>经济与区域</h3><div class="empty">这一页的模块没加载出来，刷新页面再试；还不行就检查网络，或先去「在线玩家 / 背包 / 封禁」页操作，那几页不受影响。</div><div class="btn-row"><button class="btn" type="button" onclick="location.reload()">刷新页面</button><a class="btn ghost" href="#/players">去在线玩家</a></div></div>';
+        return;
       case 'accounts': return await renderAccounts(view);
       case 'groups': return await renderGroups(view);
       case 'bans': return await renderBans(view);
       case 'files': return await renderFiles(view);
       case 'console': return await renderConsole(view);
+      case 'allworlds': return await renderConsole(view, true);
+      case 'createcmd': return await renderCreateCmd(view);
       case 'library': return await renderLibrary(view);
       case 'chat': return await renderChat(view);
       // 老书签 #/vanilla ：原版服务器已经并进「总控制台」，照样能打开
@@ -941,8 +1055,15 @@ window.addEventListener('hashchange', () => {
   }
   render();
 });
-/* ---------- 卡片折叠：点卡片标题收起/展开，状态记在 localStorage ---------- */
-const CARD_COLLAPSE_KEY = 'plaza.collapsedCards';
+/* ---------- 卡片折叠：点卡片标题收起/展开，状态记在 localStorage ----------
+ * 统一规则：内容多的整卡默认收起，卡内每项用 <details> 默认收起；
+ * 例外展开：主功能状态卡（总控制台状态 / 选实例 / 服务器进程）、世界控制（charadmin 内）、
+ * 带搜索框的主卡（收起会把搜索藏掉）、每页第一张卡（除明确列入默认收起的）。
+ * 用户手动展开/收起后记 0/1，下次按用户选择，不再套默认。
+ * 没有 h3 的卡也能收起：内容够多时自动补一个标题行。 */
+const CARD_COLLAPSE_KEY = 'plaza.collapsedCards.v2';
+const CARD_ALWAYS_OPEN = new Set(['consoleStatus', 'srvOverviewCard', 'procCard', 'diagList', 'createWorldCard', 'cmdBoxCard', 'ccPicker']);
+const CARD_DEFAULT_COLLAPSED = new Set(['worldClassifyCard', 'onlineCard', 'lanCard']);
 function cardCollapseMap() {
   try {
     const m = JSON.parse(localStorage.getItem(CARD_COLLAPSE_KEY) || '{}');
@@ -961,25 +1082,55 @@ function cardHeaderEl(card) {
   }
   return null;
 }
+function cardTitleOf(card, h3) {
+  if (h3) {
+    const clone = h3.cloneNode(true);
+    clone.querySelectorAll('.sub,button').forEach((x) => x.remove());
+    const t = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (t) return t;
+  }
+  if (card.id) return card.id;
+  const b = card.querySelector(':scope > b, :scope > .note b, :scope > div > b');
+  return ((b && b.textContent) || '详情').replace(/\s+/g, ' ').trim().slice(0, 40) || '详情';
+}
 function applyCardCollapse() {
   const map = cardCollapseMap();
   const route = (typeof S !== 'undefined' && S && S.route) || '';
-  document.querySelectorAll('.card').forEach((card) => {
+  const view = document.getElementById('view');
+  const cards = Array.from(document.querySelectorAll('.card'));
+  cards.forEach((card) => {
     if (card.dataset.cColReady === '1') return;
-    const h3 = cardHeaderEl(card);
-    if (!h3) return;
-    const clone = h3.cloneNode(true);
-    clone.querySelectorAll('.sub,button').forEach((x) => x.remove());
-    const title = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-    if (!title) return;
-    const key = route + '|' + title;
+    if (card.tagName === 'DETAILS') return; // details 卡自带展开/收起，默认就是收起
+    if (card.classList.contains('hide') || card.hidden || card.closest('[hidden]')) return;
+    let h3 = cardHeaderEl(card);
+    if (h3 && h3.querySelector('button[id$="Toggle"]')) { card.dataset.cColReady = '1'; return; } // 自带收起按钮的卡不用再叠一个小药丸
+    const textLen = (card.textContent || '').replace(/\s+/g, '').length;
+    if (!h3) {
+      // 无标题的小卡（统计数字、搜索行、提示条）不折叠；内容多的补标题行再折叠
+      if (textLen < 220 || card.querySelector('.stat')) { card.dataset.cColReady = '1'; return; }
+      h3 = document.createElement('h3');
+      h3.innerHTML = '<span class="dot"></span>' + esc(cardTitleOf(card, null));
+      card.insertBefore(h3, card.firstChild);
+    }
+    const title = cardTitleOf(card, h3);
+    const key = route + '|' + (card.id || title);
     card.dataset.cColReady = '1';
     card.dataset.cKey = key;
     h3.classList.add('c-toggle');
     h3.setAttribute('role', 'button');
     h3.setAttribute('tabindex', '0');
     h3.setAttribute('title', '点一下收起 / 展开');
-    if (map[key]) card.classList.add('is-collapsed');
+    let collapsed;
+    if (CARD_ALWAYS_OPEN.has(card.id)) collapsed = false;
+    else if (key in map) collapsed = !!map[key];
+    else if (CARD_DEFAULT_COLLAPSED.has(card.id)) collapsed = true;
+    else if (card.querySelector('input[placeholder*="搜"], input[id*="Search"], [data-ca-query]')) collapsed = false;
+    else {
+      const firstInView = view && card === Array.from(view.querySelectorAll('.card')).find((c) => !c.hidden && !c.closest('[hidden]') && !c.classList.contains('hide'));
+      collapsed = !firstInView && textLen > 520;
+    }
+    card.classList.toggle('is-collapsed', collapsed);
+    h3.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   });
 }
 let cardColTimer = null;
@@ -997,13 +1148,49 @@ document.addEventListener('click', (e) => {
   const card = h3.closest('.card');
   if (!card || !card.dataset.cKey) return;
   const collapsed = card.classList.toggle('is-collapsed');
+  h3.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   const map = cardCollapseMap();
-  if (collapsed) map[card.dataset.cKey] = 1;
-  else delete map[card.dataset.cKey];
+  map[card.dataset.cKey] = collapsed ? 1 : 0;
   try { localStorage.setItem(CARD_COLLAPSE_KEY, JSON.stringify(map)); } catch {}
+});
+/* 服务器目录：每台机器一个可收起小节（默认收起，只留一行摘要），整卡按钮单独控制；
+ * 状态记 localStorage，用户展开过的下次保持展开。 */
+const PATHS_MACHINE_KEY = 'plaza.pathsMachineCollapsed';
+function pathsMachineMap() {
+  try { const m = JSON.parse(localStorage.getItem(PATHS_MACHINE_KEY) || '{}'); return m && typeof m === 'object' ? m : {}; } catch { return {}; }
+}
+function pathsMachineCollapsed(id) { return pathsMachineMap()[id] !== 0; } // 没记过默认收起
+document.addEventListener('click', (e) => {
+  const head = e.target && e.target.closest && e.target.closest('.mp-head');
+  if (head) {
+    const sec = head.closest('.mp-machine');
+    const body = sec && sec.querySelector('.mp-body');
+    if (!body) return;
+    const collapsed = !body.hidden;
+    body.hidden = collapsed;
+    head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    const st = head.querySelector('.mp-state');
+    if (st) st.textContent = collapsed ? '展开' : '收起';
+    const map = pathsMachineMap();
+    map[head.dataset.mpToggle || 'local'] = collapsed ? 1 : 0;
+    try { localStorage.setItem(PATHS_MACHINE_KEY, JSON.stringify(map)); } catch {}
+    return;
+  }
+  const tgl = e.target && e.target.closest && e.target.closest('#pathsCardToggle');
+  if (tgl) {
+    const body = document.getElementById('pathsCardBody');
+    if (!body) return;
+    const collapsed = !body.hidden;
+    body.hidden = collapsed;
+    tgl.textContent = collapsed ? '展开' : '收起';
+    tgl.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    try { localStorage.setItem('plaza.pathsCardCollapsed', collapsed ? '1' : '0'); } catch {}
+  }
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' && e.key !== ' ') return;
+  const ov = e.target && e.target.closest && e.target.closest('[data-ov-toggle]');
+  if (ov && e.target === ov) { e.preventDefault(); ov.click(); return; }
   const h3 = e.target && e.target.closest && e.target.closest('h3.c-toggle');
   if (!h3) return;
   e.preventDefault();
@@ -1141,7 +1328,8 @@ async function loadDetect(force) {
   renderDetect();
   let r;
   try {
-    r = await api('/api/detect/auto');
+    // 普通打开走后端 60 秒缓存（带 deadline）；点「重新检测」才强制重探
+    r = await api('/api/detect/auto' + (force ? '?force=1' : ''));
   } catch (err) {
     r = { ok: false, error: err.message };
   }
@@ -1163,7 +1351,7 @@ function renderDetect() {
 
   if (DETECT.loading && !d) {
     box.innerHTML = `<div class="card detect"><h3><span class="dot"></span>环境自检 <span class="sub">自动跑一遍</span></h3>
-      <div class="mini muted"><span class="spinner"></span> 正在检查服务器目录、REST、端口、存档…</div></div>`;
+      <div class="mini muted"><span class="spinner"></span> 正在扫描全部服务器：按机器逐台探（SSH 与版本每台只探一次），每个世界看运行状态、REST、端口…</div></div>`;
     return;
   }
   if (DETECT.error && !d) {
@@ -1174,35 +1362,65 @@ function renderDetect() {
   }
   if (!d) return;
 
-  const tone = d.counts.fail ? 'red' : d.counts.warn ? 'gold' : 'green';
-  const headline = d.counts.fail
-    ? `${d.counts.fail} 项需要处理`
-    : d.counts.warn
-    ? `${d.counts.warn} 项建议优化`
-    : '一切正常，可以开服';
+  const counts = d.counts || { ok: 0, warn: 0, fail: 0, skip: 0 };
+  const tone = counts.fail ? 'red' : counts.warn ? 'gold' : 'green';
+  const headline = (counts.fail
+    ? `${counts.fail} 项需要处理`
+    : counts.warn
+    ? `${counts.warn} 项建议优化`
+    : '一切正常，可以开服') + (counts.skip ? ` · ${counts.skip} 项暂停/故意停不计分` : '');
+  const fmtTime = (t) => t ? new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+  const cacheNote = d.deadline
+    ? `${d.cache && d.cache.hit ? '缓存结果' : '刚检测'} · ${fmtTime(d.at || DETECT.at)} 测的，缓存到 ${fmtTime(d.deadline)}`
+    : (DETECT.at ? fmtTime(DETECT.at) : '');
 
-  const rows = d.items
-    .map((it) => {
-      const fix = it.fix && DETECT_FIX[it.fix] ? DETECT_FIX[it.fix] : null;
-      return `<div class="drow ${esc(it.status)}">
-        <span class="dico">${DETECT_ICON[it.status] || '·'}</span>
-        <span class="dlabel">${esc(it.label)}</span>
-        <span class="ddetail">${esc(it.detail)}</span>
+  const rowOf = (it) => {
+    const fix = it.fix && DETECT_FIX[it.fix] ? DETECT_FIX[it.fix] : null;
+    return `<div class="drow ${esc(it.status)}">
+        <span class="dico" title="${esc(DETECT_WORD[it.status] || '')}">${DETECT_ICON[it.status] || '·'}</span>
+        <span class="dlabel">${esc(it.label)}${it.status === 'skip' ? ' <span class="dskip-tag">不计分</span>' : ''}</span>
+        <span class="ddetail">${esc(it.detail)}${it.reason && it.reason !== 'ok' ? ` <code class="dreason" title="reason 码">${esc(it.reason)}</code>` : ''}</span>
         ${fix ? `<button class="btn small ghost dfix" data-dact="${esc(fix.act)}">${esc(fix.label)}</button>` : ''}
       </div>`;
-    })
-    .join('');
+  };
+  /* 按机器分组：面板自身一组，每台云服务器一组；旧数据没 groups 时退回平铺 */
+  let body = '';
+  if (Array.isArray(d.groups) && d.groups.length) {
+    const groupedIds = new Set();
+    body = d.groups.map((g) => {
+      const its = (d.items || []).filter((it) => it.machineId === g.machineId);
+      its.forEach((it) => groupedIds.add(it.key));
+      const c = g.counts || {};
+      const sum = [
+        c.fail ? `${c.fail} 项有问题` : '',
+        c.warn ? `${c.warn} 项注意` : '',
+        c.skip ? `${c.skip} 项不计分` : '',
+        !c.fail && !c.warn ? '正常' : '',
+      ].filter(Boolean).join(' · ');
+      return `<div class="dgroup">
+        <div class="dgroup-head">
+          <span class="dgroup-name">${esc(g.machine)}${g.local ? ' <span class="mini muted">（面板这台）</span>' : ''}</span>
+          <span class="mini muted">${g.worlds ? `${g.worlds} 个世界` : '还没世界'}${g.version ? ` · TShock ${esc(g.version)}` : ''} · ${esc(sum)}${g.score != null ? ` · ${g.score} 分` : ''}</span>
+        </div>
+        <div class="dlist">${its.map(rowOf).join('')}</div>
+      </div>`;
+    }).join('');
+    const rest = (d.items || []).filter((it) => !groupedIds.has(it.key));
+    if (rest.length) body += `<div class="dgroup"><div class="dgroup-head"><span class="dgroup-name">其他</span></div><div class="dlist">${rest.map(rowOf).join('')}</div></div>`;
+  } else {
+    body = `<div class="dlist">${(d.items || []).map(rowOf).join('')}</div>`;
+  }
 
   box.innerHTML = `<div class="card detect">
     <div class="detect-head">
-      <h3><span class="dot"></span>环境自检 <span class="sub">打开面板自动跑一遍，不用手点</span></h3>
+      <h3><span class="dot"></span>环境自检 <span class="sub">按机器扫描全部服务器${d.groups ? `（${Math.max(0, d.groups.length - 1)} 台机器 · ${d.serverCount || 0} 个世界）` : ''}，打开面板自动跑</span></h3>
       <div class="detect-sum">
         <span class="dscore ${tone}">${d.score}<small>分</small></span>
-        <span class="mini muted">${esc(headline)} · ${DETECT.at ? new Date(DETECT.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
-        <button class="btn small ghost" data-dact="redo">重新检测</button>
+        <span class="mini muted">${esc(headline)} · ${esc(cacheNote)}</span>
+        <button class="btn small ghost" data-dact="redo" ${DETECT.loading ? 'disabled' : ''}>${DETECT.loading ? '检测中…' : '重新检测'}</button>
       </div>
     </div>
-    <div class="dlist">${rows}</div>
+    ${body}
   </div>`;
 }
 
@@ -1249,307 +1467,8 @@ async function onDetectAction(act) {
   }
 }
 
-async function renderPlaza(view) {
-  if (!S.state) await loadState();
-  const st = S.state || {};
-  const status = st.status || {};
-  const world = st.world || {};
-  const players = normalizePlayers(status.players);
-  const files = st.files || {};
-  // 单独的进程状态：总览页要直接给「启动服务器」入口，不然新手在总览页找不到
-  let proc = null;
-  try {
-    const pr = await api('/api/server/proc');
-    if (pr.ok) proc = pr.data;
-  } catch {
-    /* 拿不到就不显示开关 */
-  }
-  S.proc = proc;
-  const srvRunning = !!(proc && proc.running);
-  const srvWorlds = (proc && proc.worldList) || [];
-  const startWorld = (world.name || (srvWorlds[0] && srvWorlds[0].name) || '') + '';
-  // 真的拿到了服务器状态才算「活着」：进程在跑但 REST 没连上不算
-  const live = !!(st.conn && st.conn.connected);
-
-  /* ---- 首页只回答三个问题：我现在是什么状态、我该点哪、朋友该填什么 ---- */
-  const hasDir = !!(S.info && S.info.tshock && S.info.tshock.dir);
-  const hasWorld = !!(world.name || status.world || srvWorlds.length);
-  const startedAt = (proc && proc.startedAt) || (proc && proc.since) || 0;
-  const upMin = startedAt ? Math.max(0, Math.round((Date.now() - Number(startedAt)) / 60000)) : 0;
-
-  let nextTitle = '';
-  let nextBody = '';
-  let nextAct = '';
-  if (!hasDir) {
-    nextTitle = '先告诉面板服务端在哪';
-    nextBody = '设置里选中包含 TShock.Server.exe 的文件夹，选一次就记住。';
-    nextAct = '<button class="btn ghost small" data-act="go-settings">去设置选目录</button>';
-  } else if (!hasWorld) {
-    nextTitle = '还没有世界';
-    nextBody = '去控制台点「新建世界」，生成完它会自己开服。第一次生成中等图要一两分钟。';
-    nextAct = '<button class="btn ghost small" data-act="go-console">去新建世界</button>';
-  } else if (!srvRunning) {
-    nextTitle = '把服务器开起来';
-    nextBody = `就绪后朋友能连 <b>${esc(startWorld || '当前世界')}</b>。启动大概 20 秒，期间地址会从灰变亮。`;
-  } else if (srvRunning && !live) {
-    nextTitle = '已经在开了，再等十几秒';
-    nextBody = '进程起来了，正在等服务器把接口打开。这期间别重复点启动。';
-  } else {
-    nextTitle = '把地址发给朋友';
-    nextBody = '同一个 WiFi 才连得上；不在一个网里就要做端口映射或内网穿透。';
-  }
-
-  view.innerHTML = `
-  <div class="hero">
-    <div class="hero-main">
-      <div class="hero-status">
-        <span class="tag ${live ? 'green' : srvRunning ? 'gold' : 'red'}" id="liveConn">${live ? '● 运行中' : srvRunning ? '● 启动中' : '● 未启动'}</span>
-        ${srvRunning && upMin ? `<span class="mini muted">已运行 ${upMin} 分钟</span>` : ''}
-        ${st.mode === 'demo'
-          ? '<span class="tag gold">演示数据</span><button class="btn small ghost" data-act="demo-off">回到真服务器</button>'
-          : '<button class="btn small ghost" data-act="demo-on" title="用假数据把界面走一遍，不碰你的服务器">用假数据看界面</button>'}
-      </div>
-      <h1 id="heroTitle">${esc(
-        !hasDir
-          ? '还没配好服务端'
-          : world.name || status.name || (live ? '服务器正在运行' : srvRunning ? '正在读取世界状态' : startWorld || '还没有世界')
-      )}</h1>
-
-      <div class="hero-addr" id="heroAddr">
-        <span class="hero-addr-k">朋友填这个</span>
-        <code class="hero-addr-v mono" id="heroAddrCode">127.0.0.1:${esc(String((S.info && S.info.tshock && S.info.tshock.serverPort) || 7777))}</code>
-        <button class="btn small" data-act="copy-addr">复制</button>
-      </div>
-      <div class="mini muted" id="heroAddrNote">本机自己进就用上面这个；同一个 WiFi 的朋友，等下面「局域网联机」卡读出内网地址再发那个。</div>
-
-      <div class="hero-next">
-        <b>${esc(nextTitle)}</b>
-        <div class="mini muted">${nextBody}</div>
-        ${nextAct}
-      </div>
-
-      <div class="btn-row" style="margin-top:14px">
-        ${srvRunning
-          ? `<button class="btn danger" data-act="stop-server" style="font-size:15px;padding:11px 20px"><span class="btn-ic">${icon('stop')}</span> 停止服务器</button>
-             <button class="btn ghost" data-act="console"><span class="btn-ic">${icon('console')}</span> 看日志</button>`
-          : `<button class="btn primary" data-act="start-server" style="font-size:15px;padding:12px 22px"><span class="btn-ic">${icon('play')}</span> 启动服务器</button>
-             <button class="btn ghost" data-act="console"><span class="btn-ic">${icon('console')}</span> 打开控制台</button>`}
-        <button class="btn ghost" data-act="save">保存世界</button>
-        <button class="btn ghost" data-act="broadcast">全服广播</button>
-      </div>
-
-      <div id="heroLive" ${live || srvRunning ? '' : 'hidden'}>
-        <div class="hero-badges">
-          <span class="tag" id="livePlayersTag">在线 ${esc(status.playercount ?? players.length)} / ${esc(status.maxplayers || '?')}</span>
-          <span class="tag ${world.daytime === false ? 'purple' : 'gold'}" id="liveDay">${world.daytime === false ? '夜晚' : '白天'}</span>
-          <span class="tag ${world.bloodmoon ? 'red' : ''}" id="liveBlood">${world.bloodmoon ? '血月' : '无血月'}</span>
-        </div>
-        <div id="liveTimeBar" data-sig="">${live ? timeBar(world.time) : '<div class="mini muted">服务器就绪后这里会显示游戏内时间</div>'}</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3><span class="dot"></span>常用操作 <span class="sub">点一下直接执行</span></h3>
-      ${cmdTargetBar('下面这些命令发给')}
-      <div class="quick">
-        <button class="qa" data-act="save"><span class="ico">${icon('floppy')}</span><b>保存世界</b><span>写盘</span></button>
-        <button class="qa" data-act="butcher"><span class="ico">${icon('broom')}</span><b>清理 NPC</b><span>全图清怪</span></button>
-        <button class="qa" data-act="time-noon"><span class="ico">${icon('sun')}</span><b>设为正午</b><span>白天</span></button>
-        <button class="qa" data-act="time-midnight"><span class="ico">${icon('moon')}</span><b>设为午夜</b><span>夜晚</span></button>
-        <button class="qa" data-act="backup"><span class="ico">${icon('archive')}</span><b>备份存档</b><span>世界 + 角色</span></button>
-        <button class="qa" data-act="settle"><span class="ico">${icon('drop')}</span><b>液体沉降</b><span>水/岩浆归位</span></button>
-      </div>
-      <div class="note">存档：世界 ${files.worlds && files.worlds.exists ? files.worlds.count + ' 个文件' : '未配置'} · 角色 ${files.players && files.players.exists ? files.players.count + ' 个文件' : '未配置'}
-      <br>备份 ${st.backups ? st.backups.length : 0} 份</div>
-    </div>
-  </div>
-
-  <div class="card" id="onlineCard">
-    <h3><span class="dot"></span>在线人数 <span class="sub">近 24 小时 · 每 5 分钟记一次</span></h3>
-    <div id="onlineBox"><div class="empty">读取中…</div></div>
-  </div>
-
-  <div class="card" id="lanCard">
-    <h3><span class="dot"></span>局域网联机 <span class="sub">朋友在游戏里填这个地址</span></h3>
-    <div id="lanBox"><div class="empty">正在读网卡…</div></div>
-  </div>
-
-  <div id="detectBox"></div>
-
-  <div class="grid g3" style="margin-bottom:16px">
-    <div class="card"><div class="stat"><span class="k">在线玩家</span><span class="v" id="liveStatPlayers">${esc(status.playercount ?? players.length)}<small> / ${esc(status.maxplayers || '?')} 人</small></span></div></div>
-    <div class="card"><div class="stat"><span class="k">世界尺寸</span><span class="v" style="font-size:16px">${esc(fmtWorldSize(world.size))}<small> ${world.size ? '方块' : ''}</small></span></div></div>
-    <div class="card"><div class="stat"><span class="k">入侵规模</span><span class="v">${esc(world.invasionsize || 0)}<small> ${world.invasionsize ? '（入侵中）' : '（和平）'}</small></span></div></div>
-  </div>
-
-  <div class="card" style="margin-bottom:16px">
-    <h3><span class="dot"></span>在线玩家 <span class="sub">点“详情”看背包与坐标 · 每 ${(S.info && S.info.pollMs) / 1000 || 5} 秒自动刷新</span></h3>
-    <div class="grid g4" id="livePlayerGrid">
-      ${players.length ? players.map(playerCard).join('') : '<div class="empty">现在没有人在线</div>'}
-    </div>
-  </div>
-
-  <div class="grid g2">
-    <div class="card">
-      <h3><span class="dot"></span>服务器规则</h3>
-      ${renderRules(status.rules)}
-    </div>
-    <div class="card">
-      <h3><span class="dot"></span>最近事件 <span class="sub">启动 / 停止 / 备份 / 踢人 / 报错</span></h3>
-      <div id="auditBox" style="max-height:220px;overflow:auto">加载中…</div>
-    </div>
-  </div>
-
-  <div class="footer-note">
-    ${st.conn && st.conn.connected
-      ? '提示：写操作都会记进 data/audit.log，执行前想清楚——这是你自己的真服务器。'
-      : '提示：现在还没连上真服，页面上的按钮点了也是报错。先去「控制台」把服务器拉起来、建好世界，再到「设置」里连一次。'}
-  </div>`;
-
-  bindPlaza(view);
-  loadAudit();
-  loadDetect();
-  loadOnline();
-  loadLan();
-}
-
-/**
- * 局域网联机卡：把「朋友该填哪个 IP」直接摆出来。
- * 装了虚拟机/Clash/Tailscale 的机器网卡一堆，让人自己看 ipconfig 基本会填错，
- * 所以这里由后端挑一个真实内网网卡，其余网卡折叠起来备用。
- */
-async function loadLan() {
-  const box = $('#lanBox');
-  if (!box) return;
-  let r;
-  try {
-    r = await api('/api/net/lan');
-  } catch {
-    r = { ok: false };
-  }
-  if (!box.isConnected) return;
-
-  if (!r.ok || !r.gameAddress) {
-    box.innerHTML = `<div class="empty">没找到能用的局域网地址。可能现在只连了虚拟网卡（虚拟机 / VPN），或者这台机器压根没上网。${
-      r.error ? `<br><span class="mini">${esc(r.error)}</span>` : ''
-    }</div>`;
-    return;
-  }
-
-  const others = (r.list || []).filter((x) => x.ip !== r.best.ip);
-  // 远程打不开面板，九成是 Windows 防火墙没放行这个端口 —— 顺手查一下
-  let fw = { allowed: true, port: r.panelPort };
-  try {
-    const f = await api('/api/panel/firewall');
-    if (f && f.ok && f.data) fw = f.data;
-  } catch {
-    fw = { allowed: true, port: r.panelPort };
-  }
-  const state = r.gameUp
-    ? `<span class="tag green">${r.gamePort || 7777} 正在监听 · 现在就能连</span>`
-    : `<span class="tag gold">服务器没开 · 先把上面的服务器启动起来</span>`;
-
-  // 首页那张大字地址用同一个来源：局域网地址才是朋友能填的，127.0.0.1 只对本机有效
-  const hero = $('#heroAddrCode');
-  if (hero) hero.textContent = r.gameAddress;
-  const heroNote = $('#heroAddrNote');
-  if (heroNote) {
-    heroNote.textContent = r.gameUp
-      ? `同一个 WiFi 的朋友填这个。本机自己进用 127.0.0.1:${r.gamePort || 7777}。`
-      : `服务器还没开，端口没亮；本机自己进用 127.0.0.1:${r.gamePort || 7777}。`;
-  }
-
-  box.innerHTML = `
-    <div class="lan-row">
-      <div class="lan-main">
-        <div class="lan-state">${state} · 地址就是上面那颗<b>「朋友填这个」</b>，点「复制」直接发给他</div>
-      </div>
-      <div class="lan-acts">
-        <button class="btn primary" data-lan="copy">复制地址</button>
-        <button class="btn ghost" data-lan="refresh">重新探测</button>
-      </div>
-    </div>
-    <ol class="lan-steps">
-      <li>朋友打开泰拉瑞亚 →「多人游戏」→「通过 IP 加入」</li>
-      <li>地址填 <code>${esc(r.gameAddress)}</code>，端口就是 <code>${esc(String(r.gamePort))}</code>（有的版本要分开填）</li>
-      <li>对方必须是<b>同一个 WiFi 或同一个路由器</b>；用手机热点的，连同一个热点也算</li>
-    </ol>
-    <div class="lan-warn">
-      第一次开服 Windows 会弹防火墙提示，<b>一定要点「允许访问」</b>（专用网络那一栏要打勾），不然地址对了也连不上。
-      如果朋友还是连不上，去「设置」页看自检里的「REST 端口 / 游戏服务器」两项是不是都绿了。
-    </div>
-    ${
-      others.length
-        ? `<details class="lan-more"><summary>还有 ${others.length} 张网卡（一般不用管）</summary>
-            <ul class="lan-list">
-              ${others
-                .map(
-                  (x) => `<li><b>${esc(x.name)}</b> · <code>${esc(x.ip)}</code><span class="mini">${esc(x.tag)}</span></li>`
-                )
-                .join('')}
-            </ul>
-          </details>`
-        : ''
-    }
-    ${
-      r.panelLan
-        ? `<div class="lan-panel">
-            <div class="lan-panel-k">远程管理这个面板</div>
-            <code class="lan-panel-v mono">${esc((r.panelUrls && r.panelUrls[0]) || `http://${r.best.ip}:${r.panelPort}`)}</code>
-            <button class="btn small" data-lan="copy-panel">复制面板地址</button>
-            ${fw.allowed ? '' : '<button class="btn small ghost" data-lan="fw">放行防火墙端口</button>'}
-            <div class="mini muted">手机、另一台电脑连同一个 WiFi 就能用这个开面板；在外面用就先做端口映射 / 内网穿透，别把 ${esc(String(r.panelPort))} 端口直接露到公网。${
-              fw.allowed ? '' : `手机 / 别的电脑打不开的话，多半是 Windows 防火墙没放行 ${esc(String(r.panelPort))}——点「放行防火墙端口」会弹一次 UAC，点「是」就行。`
-            }</div>
-          </div>`
-        : `<div class="lan-panel warn">
-            <div class="lan-panel-k">远程管理这个面板</div>
-            <div class="mini muted">现在只绑了本机 <code>127.0.0.1:${esc(String(r.panelPort))}</code>，手机和别的电脑都打不开。要远程操控就去「设置 → 面板安全 → 监听范围」改成「整个局域网」，重启面板生效。</div>
-          </div>`
-    }`;
-
-  box.querySelectorAll('[data-lan]').forEach((b) => {
-    b.addEventListener('click', async () => {
-      if (b.dataset.lan === 'refresh') return loadLan();
-      if (b.dataset.lan === 'fw') {
-        b.disabled = true;
-        const f = await api('/api/panel/firewall', { body: {} });
-        b.disabled = false;
-        if (f && f.ok) {
-          toast('已放行', `防火墙已允许 ${r.panelPort} 端口进来`);
-          loadLan();
-        } else {
-          toast('没放行成功', (f && f.error) || '手动用管理员权限加一条入站规则', 'err');
-        }
-        return;
-      }
-      if (b.dataset.lan === 'copy-panel') {
-        const u = (r.panelUrls && r.panelUrls[0]) || `http://${r.best.ip}:${r.panelPort}`;
-        const okCopy = await copyText(u);
-        return okCopy ? toast('已复制面板地址', u) : toast('复制被浏览器挡了', u, 'err');
-      }
-      const text = r.gameAddress;
-      const okCopy = await copyText(text);
-      okCopy ? toast('已复制', text) : toast('复制被浏览器挡了', '地址已经帮你选中，按 Ctrl+C 就行', 'err');
-    });
-  });
-
-  // 复制失败也不至于没辙：点一下地址本身 = 全选，方便直接 Ctrl+C
-  const addr = $('#lanAddr');
-  if (addr) {
-    addr.title = '点一下自动全选';
-    addr.addEventListener('click', () => {
-      const range = document.createRange();
-      range.selectNodeContents(addr);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-    });
-  }
-}
-
 /** 复制文本：先走不弹权限窗的同步方案，不行再用剪贴板 API */
-async function copyText(text) {
+async function copyText(text, okMsg) {
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -1562,67 +1481,21 @@ async function copyText(text) {
     ta.setSelectionRange(0, ta.value.length);
     const ok = document.execCommand('copy');
     document.body.removeChild(ta);
-    if (ok) return true;
+    if (ok) { if (okMsg) toast(okMsg, String(text).slice(0, 80)); return true; }
   } catch {
     /* 继续 */
   }
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
+      if (okMsg) toast(okMsg, String(text).slice(0, 80));
       return true;
     }
   } catch {
     /* 最后的兜底交给用户手选 */
   }
+  if (okMsg) toast('复制失败', '浏览器不给剪贴板权限，手动选一下吧', 'err');
   return false;
-}
-
-/** 在线人数折线：纯 SVG，不依赖任何图表库 */
-function sparkline(pts) {
-  const w = 600;
-  const h = 120;
-  const pad = 10;
-  const max = Math.max(1, pts.reduce((a, p) => Math.max(a, p.n), 0));
-  const step = pts.length > 1 ? (w - pad * 2) / (pts.length - 1) : 0;
-  const xs = pts.map((p, i) => pad + i * step);
-  const ys = pts.map((p) => h - pad - (p.n / max) * (h - pad * 2));
-  const line = xs.map((x, i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${ys[i].toFixed(1)}`).join(' ');
-  const area = `${line} L${xs[xs.length - 1].toFixed(1)},${h - pad} L${xs[0].toFixed(1)},${h - pad} Z`;
-  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
-    <path class="spark-area" d="${area}"></path>
-    <path class="spark-line" d="${line}"></path>
-  </svg>`;
-}
-
-async function loadOnline() {
-  const box = $('#onlineBox');
-  if (!box) return;
-  let r;
-  try {
-    r = await api('/api/stats/online');
-  } catch {
-    r = { ok: false };
-  }
-  if (!box.isConnected) return;
-  const pts = (r.ok && r.points) || [];
-  if (pts.length < 2) {
-    box.innerHTML = `<div class="empty">还没有采样数据。服务器跑起来后，面板每 5 分钟记一次在线人数，这里会连成一条折线。${
-      pts.length ? '<br><span class="mini">已记录 1 个点，再等一个周期就有线了</span>' : ''
-    }</div>`;
-    return;
-  }
-  const peak = pts.reduce((a, p) => Math.max(a, p.n), 0);
-  const last = pts[pts.length - 1];
-  // 采了一整段但一个人都没来过：画一条贴底的平线看着像坏了，直接说清楚
-  if (peak === 0) {
-    box.innerHTML = `<div class="empty">这段时间<b>一直没人在线</b>（${pts.length} 个采样点，峰值 0 人）。<br>
-      <span class="mini">${esc(fmtTime(pts[0].t))} → ${esc(fmtTime(last.t))} · 服务器开起来、有人进服之后这里才会起线</span></div>`;
-    return;
-  }
-  box.innerHTML = `
-    <div class="spark-head"><b>${last.n}</b><span>人现在在线 · ${pts.length} 个采样点 · 峰值 ${peak} 人</span></div>
-    ${sparkline(pts)}
-    <div class="spark-foot"><span>${esc(fmtTime(pts[0].t))}</span><span>${esc(fmtTime(last.t))}</span></div>`;
 }
 
 function timeBar(time) {
@@ -1650,21 +1523,6 @@ function timeBar(time) {
   </div>`;
 }
 
-function renderRules(rules) {
-  if (!rules) return '<div class="empty">服务器没有返回规则（/v2/server/status?rules=true）</div>';
-  if (Array.isArray(rules)) {
-    const rows = rules
-      .flatMap((r) => (r && typeof r === 'object' ? Object.entries(r) : []))
-      .slice(0, 14);
-    if (!rows.length) return '<div class="empty">规则列表为空</div>';
-    return `<table><tbody>${rows
-      .map(([k, v]) => `<tr><td class="muted">${esc(k)}</td><td class="right">${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</td></tr>`)
-      .join('')}</tbody></table>`;
-  }
-  if (typeof rules === 'string') return `<div class="mono" style="white-space:pre-wrap">${esc(rules)}</div>`;
-  return `<div class="mono" style="white-space:pre-wrap">${esc(JSON.stringify(rules, null, 2))}</div>`;
-}
-
 function normalizePlayers(list) {
   if (!list) return [];
   if (!Array.isArray(list)) {
@@ -1677,7 +1535,7 @@ function normalizePlayers(list) {
 function playerCard(p) {
   const name = p.nickname || p.name;
   return `<div class="player-card">
-    <div class="row"><span class="name">${esc(name)}</span>${p.group ? `<span class="tag">${esc(p.group)}</span>` : ''}</div>
+    <div class="row"><span class="name">${esc(name)}</span>${p.group ? `<span class="tag">${esc(p.group)}</span>` : ''}${p.classCn ? `<span class="tag" style="color:#${esc(p.classColor || 'ffd700')};border-color:#${esc(p.classColor || 'ffd700')}">${esc(p.classCn)}</span>` : ''}</div>
     ${p.hp !== undefined ? `<div>${hpBar(p.hp, p.maxhp, '')}<div class="mini muted">HP ${esc(p.hp)} / ${esc(p.maxhp || '?')}</div></div>` : ''}
     ${p.position ? `<div class="mini muted mono">坐标 ${esc(p.position)}</div>` : ''}
     <div class="ops">
@@ -1691,184 +1549,6 @@ function playerCard(p) {
 function hpBar(cur, max, cls) {
   const pct = max ? Math.max(0, Math.min(100, (Number(cur) / Number(max)) * 100)) : 0;
   return `<div class="hpbar ${cls}"><i style="width:${pct}%"></i></div>`;
-}
-
-function bindPlaza(view) {
-  view.addEventListener('click', async (e) => {
-    const dact = e.target.closest('[data-dact]');
-    if (dact) return onDetectAction(dact.dataset.dact);
-    const t = e.target.closest('[data-act],[data-player-act]');
-    if (!t) return;
-    if (t.dataset.playerAct) {
-      const name = t.dataset.player;
-      const act = t.dataset.playerAct;
-      if (act === 'detail') return openPlayerDetail(name);
-      return doPlayerAction(act, name, '');
-    }
-    const act = t.dataset.act;
-    if (act === 'copy-addr') {
-      const el = $('#heroAddrCode');
-      const text = (el && el.textContent.trim()) || '';
-      if (!text) return toast('还没有地址', '先把服务器开起来', 'err');
-      try {
-        await navigator.clipboard.writeText(text);
-        toast('已复制', text + ' —— 发给朋友就行');
-      } catch {
-        // 非 https 或旧浏览器没有 clipboard，退回到选中让人自己复制
-        const r = document.createRange();
-        r.selectNodeContents(el);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(r);
-        toast('已选中', '按 Ctrl+C 复制（浏览器不让直接写剪贴板）');
-      }
-      return;
-    }
-    if (act === 'demo-on' || act === 'demo-off') {
-      const to = act === 'demo-on' ? 'demo' : 'live';
-      const ok = await confirmDialog({
-        title: to === 'demo' ? '切到试用模式？' : '切回真服务器？',
-        body:
-          to === 'demo'
-            ? '<p>页面会用假数据填满，<b>不会</b>连你的服务器、也不会执行任何写操作。适合先看看界面长什么样。</p>'
-            : '<p>会重新读真实服务器状态。服务器没开的话，页面会显示「未启动」。</p>',
-        okText: '切换',
-      });
-      if (!ok) return;
-      const r = await api('/api/tshock/mode', { body: { mode: to } });
-      if (!r.ok) return toast('没切成', r.error || '', 'err');
-      toast(to === 'demo' ? '试用模式' : '真服务器', to === 'demo' ? '全部是假数据，放心点' : '状态会按真实来');
-      await loadState();
-      render();
-      return;
-    }
-    if (act === 'go-settings') {
-      location.hash = '#/settings';
-      return;
-    }
-    if (act === 'go-console') {
-      location.hash = '#/console';
-      return;
-    }
-    if (act === 'save') return doSaveWorld();
-    if (act === 'butcher') return doButcher();
-    if (act === 'broadcast') return doBroadcast();
-    if (act === 'settle') return doCmd('/settle', '液体沉降');
-    if (act === 'time-noon') return doCmd('/time noon', '设为正午');
-    if (act === 'time-midnight') return doCmd('/time midnight', '设为午夜');
-    if (act === 'backup') return doBackup(['worlds', 'players']);
-    if (act === 'console') {
-      location.hash = '#/console';
-      return;
-    }
-    if (act === 'start-server') {
-      // 不在这儿盲目开服了：跳去控制台，让人自己挑「已有世界」还是「新建世界」
-      const p = S.proc || {};
-      const list = p.worldList || [];
-      location.hash = '#/console';
-      if (!list.length) {
-        toast('还没有世界', '下面「新建世界」先点「开始生成」，生成完就会自己开服', 'err');
-      } else {
-        // 顺手把「朋友该填什么」带出来，省得开完服又跑回总览翻地址
-        let lanTip = '';
-        try {
-          const lan = await api('/api/net/lan');
-          if (lan.ok && lan.gameAddress) lanTip = ` · 朋友填 ${lan.gameAddress}`;
-        } catch {
-          /* 拿不到就算了，不影响启动 */
-        }
-        toast('到控制台了', `上面「启动哪个世界」下拉选好（现有 ${list.length} 个），再点「启动选中世界」${lanTip}`);
-      }
-      return;
-    }
-    if (act === 'stop-server') {
-      const ok = await confirmDialog({
-        title: '停止服务器',
-        body: `<p>会结束 TShock 进程，在线玩家立刻掉线。</p>
-          <p class="mini muted">还没保存的世界进度会丢——想稳一点，先点旁边的「保存世界」再停。</p>`,
-        okText: '停止'
-      });
-      if (!ok) return;
-      const t2 = e.target.closest('[data-act]');
-      if (t2) {
-        t2.disabled = true;
-        t2.textContent = '正在停…';
-      }
-      const r = await api('/api/server/proc/stop', { body: {} });
-      if (r.ok) {
-        toast('已停止', r.note || '服务器进程已结束');
-        setTimeout(() => { loadState().then(() => render()); }, 1200);
-      } else {
-        toast('停不下来', r.error || '去「控制台」页点「强制结束」', 'err');
-        if (t2) {
-          t2.disabled = false;
-          t2.innerHTML = `<span class="btn-ic">${icon('stop')}</span> 停止服务器`;
-        }
-      }
-      return;
-    }
-  });
-}
-
-/* 审计日志里的动作名是给机器看的，首页要给人看：能翻成人话就翻，翻不了就原样显示 */
-const AUDIT_LABEL = {
-  'login.ok': '登录面板',
-  'login.fail': '登录失败',
-  'server.proc.launch': '启动服务器',
-  'server.proc.stop': '停止服务器',
-  'server.proc.input': '给服务器发命令',
-  'server.broadcast': '全服广播',
-  'world.save': '保存世界',
-  'world.butcher': '清理 NPC',
-  'world.meteor': '召唤陨石',
-  'world.bloodmoon': '切换血月',
-  'backup.create': '备份存档',
-  'backup.restore': '还原备份',
-  'backup.auto.run': '自动备份',
-  'player.action': '玩家操作',
-  'ban.create': '封禁',
-  'ban.destroy': '解封',
-  'console.cmd': '执行命令',
-  'plugin.download': '下载 TShock 插件',
-  'plugin.toggle': '开关 TShock 插件',
-  'settings.paths': '改目录设置',
-  'detect.auto': '环境自检',
-  'onboard.save': '首启向导保存',
-  'onboard.done': '走完首启向导',
-  'diag.export': '导出诊断包',
-  'store.translate': '翻译插件简介',
-  'tshock.connect': '连 TShock 接口',
-  'token.create': '换 TShock 令牌',
-};
-
-function auditText(l) {
-  const name = AUDIT_LABEL[l.action] || l.action;
-  const bad = /fail|error|deny/i.test(String(l.result || '')) || /fail/.test(l.action);
-  return { name, bad };
-}
-
-async function loadAudit() {
-  const box = $('#auditBox');
-  if (!box) return;
-  const r = await api('/api/audit?limit=5');
-  if (!r.ok) {
-    box.innerHTML = `<div class="mini muted">读取失败：${esc(r.error || '')}</div>`;
-    return;
-  }
-  if (!r.logs.length) {
-    box.innerHTML = '<div class="mini muted">还没有操作。启动一次服务器，这里就会出现第一条。</div>';
-    return;
-  }
-  box.innerHTML = r.logs
-    .map((l) => {
-      const t = auditText(l);
-      return `<div class="ev-row">
-        <span class="ev-dot ${t.bad ? 'bad' : ''}"></span>
-        <span class="ev-name">${esc(t.name)}</span>
-        <span class="ev-time mini muted">${esc(fmtTime(l.at))}</span>
-      </div>`;
-    })
-    .join('');
 }
 
 /* ------------------------------ 通用动作 ------------------------------ */
@@ -2069,6 +1749,13 @@ const STORE_TABS = [
   { id: 'community', label: '社区新插件', hint: 'GitHub 实时' }
 ];
 
+/* 当前界面语言的自称，翻译类按钮随它走，不写死某一种语言 */
+function uiLangName() {
+  let lang = 'zh-CN';
+  try { lang = localStorage.getItem('plazaLang') || document.documentElement.lang || 'zh-CN'; } catch {}
+  return { 'zh-CN': '中文', 'zh-TW': '繁體中文', en: 'English', ru: 'Русский', es: 'Español', fr: 'Français', de: 'Deutsch', pt: 'Português', ko: '한국어', vi: 'Tiếng Việt' }[lang] || '中文';
+}
+
 /* ---------------- 插件描述自动翻译 ---------------- */
 
 const TRANSLATE = {
@@ -2154,7 +1841,7 @@ async function renderStore(view) {
       </div>
       <div class="search-row">
         <input id="storeSearch" placeholder="搜插件名或功能，例如 经济 / 商店 / 传送 / TPA" value="${esc(STORE.q)}" />
-        <button class="btn ${TRANSLATE.on ? 'primary' : ''}" id="storeZh" title="把英文插件简介自动翻成中文，翻过的会缓存，不重复请求">${TRANSLATE.on ? '中 文 ✓' : '原文'}</button>
+        <button class="btn ${TRANSLATE.on ? 'primary' : ''}" id="storeZh" title="把插件简介自动翻成当前语言，翻过的会缓存，不重复请求">${TRANSLATE.on ? '译文 ✓' : '原文'}</button>
         <button class="btn" id="storeForce">重新抓取</button>
       </div>
     </div>
@@ -2178,7 +1865,7 @@ async function renderStore(view) {
   <div class="store-grid" id="storeGrid"></div>
 
   <div class="card" style="margin-top:16px">
-    <h3><span class="dot"></span>本机已装插件 <span class="sub">ServerPlugins 目录</span></h3>
+    <h3><span class="dot"></span>已装插件 <span class="sub">按当前选中实例读，远程实例经 SSH 读</span></h3>
     <div id="installedBox" class="mini muted">读取中…</div>
   </div>`;
 
@@ -2211,7 +1898,7 @@ async function renderStore(view) {
       setZh(!TRANSLATE.on);
       const btn = $('#storeZh');
       if (btn) {
-        btn.textContent = TRANSLATE.on ? '中 文 ✓' : '原文';
+        btn.textContent = TRANSLATE.on ? '译文 ✓' : '原文';
         btn.classList.toggle('primary', TRANSLATE.on);
       }
       renderStoreGrid();
@@ -2242,7 +1929,13 @@ async function renderStore(view) {
       if (act.dataset.pact === 'unpack') return unpackRemote(item);
       if (act.dataset.pact === 'copy') return copyText(item.install ? item.install.cmd : item.repo, '命令已复制');
       if (act.dataset.pact === 'toggle') return togglePlugin(act.dataset.id);
-      if (act.dataset.pact === 'opendir') return openInExplorer();
+      if (act.dataset.pact === 'uninstall') {
+        const ok = await confirmDialog({ title: '卸载插件', body: `卸载 <code>${esc(act.dataset.id)}</code>？文件会移到回收站，重启服务器后不再加载。`, okText: '卸载' });
+        if (!ok) return;
+        const rr = await api('/api/store/uninstall', { body: { file: act.dataset.id } });
+        rr.ok ? toast('已卸载', rr.note || act.dataset.id) : toast('卸载失败', rr.error, 'err');
+        return loadInstalled();
+      }
     }
   });
 
@@ -2429,7 +2122,7 @@ function openStoreDetail(p) {
        <details class="orig"><summary class="mini muted">看英文原文</summary>
        <p class="mini muted" style="margin:6px 0 0">${esc(p.desc || '')}</p></details>`
     : `<p>${esc(p.desc || '（没有简介）')}</p>
-       ${p.desc && !/[\u4e00-\u9fa5]/.test(p.desc) ? `<button class="btn small ghost" id="modalZh" style="margin-top:6px">翻译成中文</button>` : ''}`;
+       ${p.desc && !/[\u4e00-\u9fa5]/.test(p.desc) ? `<button class="btn small ghost" id="modalZh" style="margin-top:6px">翻译成${esc(uiLangName())}</button>` : ''}`;
   $('#modalBody').innerHTML = `
     ${descBlock}
     ${rows.length ? `<div class="kv" style="margin-top:12px">${rows.join('')}</div>` : ''}
@@ -2456,7 +2149,7 @@ function openStoreDetail(p) {
       } else {
         toast('翻译失败', r.error || '翻译服务没响应，稍后再试', 'err');
         zhBtn.disabled = false;
-        zhBtn.textContent = '翻译成中文';
+        zhBtn.textContent = '翻译成' + uiLangName();
       }
     });
   }
@@ -2799,29 +2492,24 @@ async function togglePlugin(file) {
   await loadInstalled();
 }
 
-async function openInExplorer() {
-  toast('目录位置', '见设置页的「插件目录」，或直接复制路径到资源管理器');
-}
-
 async function loadInstalled() {
   const box = $('#installedBox');
   const r = await api('/api/store/installed');
   STORE.installed = r;
   if (!box) return;
   if (!r.ok) {
-    box.innerHTML = '读取失败';
+    box.innerHTML = `<div class="empty">读取失败：${esc(r.error || '未知错误')}</div>`;
     return;
   }
   if (!r.exists) {
-    box.innerHTML = `<div class="empty" style="padding:14px">还没配置插件目录（ServerPlugins）。去 <a href="#/settings">设置</a> 填路径后就能在这里启停插件。<br>
-      <span class="mini">典型位置：%USERPROFILE%\\Documents\\My Games\\Terraria\\TShock\\ServerPlugins</span></div>`;
+    box.innerHTML = `<div class="empty" style="padding:14px">${esc(r.error || '还没配置插件目录（ServerPlugins），去设置填路径后就能在这里启停插件。')}${r.source && r.source.label ? '<br><span class="mini">当前看的是：' + esc(r.source.label) + '</span>' : ''}</div>`;
     return;
   }
   if (!r.plugins.length) {
     box.innerHTML = `<div class="empty" style="padding:14px">目录是空的：${esc(r.dir)}</div>`;
     return;
   }
-  box.innerHTML = `<div class="mini muted" style="margin-bottom:8px">${esc(r.dir)} · ${r.plugins.length} 个 dll</div>
+  box.innerHTML = `<div class="mini muted" style="margin-bottom:8px">${r.source && r.source.label ? esc(r.source.label) + ' · ' : ''}${esc(r.dir)} · ${r.plugins.length} 个 dll</div>
   <table><thead><tr><th>插件文件</th><th>大小</th><th>修改时间</th><th class="right">状态</th></tr></thead><tbody>
   ${r.plugins
     .map(
@@ -2830,7 +2518,8 @@ async function loadInstalled() {
       <td class="mini muted">${fmtSize(p.size)}</td>
       <td class="mini muted">${esc(fmtTime(p.mtime))}</td>
       <td class="right nowrap"><span class="tag ${p.enabled ? 'green' : ''}">${p.enabled ? '已启用' : '已停用'}</span>
-        <button class="btn small ghost" data-pact="toggle" data-id="${esc(p.file)}">${p.enabled ? '停用' : '启用'}</button></td>
+        <button class="btn small ghost" data-pact="toggle" data-id="${esc(p.file)}">${p.enabled ? '停用' : '启用'}</button>
+        <button class="btn small danger" data-pact="uninstall" data-id="${esc(p.file)}">卸载</button></td>
     </tr>`
     )
     .join('')}
@@ -2841,26 +2530,15 @@ async function loadInstalled() {
   if ($('#storeGrid')) renderStoreGrid();
 }
 
-function copyText(text, okMsg) {
-  if (!text) return;
-  navigator.clipboard
-    .writeText(text)
-    .then(() => toast(okMsg || '已复制', text.slice(0, 80)))
-    .catch(() => toast('复制失败', '浏览器不给剪贴板权限，手动选一下吧', 'err'));
-}
-
 /* ------------------------------ 世界 ------------------------------ */
 
 async function renderWorld(view) {
   if (!S.state) await loadState();
   const world = (S.state && S.state.world) || {};
-  const files = await api('/api/files?kind=worlds');
+  const [files, ir] = await Promise.all([api('/api/files?kind=worlds'), api('/api/world/instances').catch(() => null)]);
   const worldFiles = files.ok ? files.files : [];
   let instData = { active: '', items: [] };
-  try {
-    const ir = await api('/api/world/instances');
-    if (ir.ok && ir.data) instData = ir.data;
-  } catch {}
+  if (ir && ir.ok && ir.data) instData = ir.data;
   const instItems = instData.items || [];
   const activeInst = instItems.find((x) => x.isActive) || instItems.find((x) => x.id === instData.active) || null;
   const otherInsts = instItems.filter((x) => activeInst ? x.id !== activeInst.id : !x.isActive);
@@ -2868,7 +2546,7 @@ async function renderWorld(view) {
   const activeInstName = activeInst ? activeInst.name : '';
 
   view.innerHTML = `
-  ${cmdTargetBar('下面这些命令发给')}
+  ${cmdTargetBar('当前世界（本页操作对象）')}
   <div class="grid g4" style="margin-bottom:16px">
     <div class="card"><div class="stat"><span class="k">世界名</span><span class="v" style="font-size:16px">${esc(world.name || '-')}</span></div></div>
     <div class="card"><div class="stat"><span class="k">尺寸</span><span class="v" style="font-size:16px">${esc(fmtWorldSize(world.size))}</span></div></div>
@@ -2876,88 +2554,137 @@ async function renderWorld(view) {
     <div class="card"><div class="stat"><span class="k">血月</span><span class="v" style="font-size:16px">${world.bloodmoon ? '进行中' : '无'}</span></div></div>
   </div>
 
-  <div class="grid g2">
-    <div class="card">
-      <h3><span class="dot"></span>时间控制</h3>
-      <p class="muted" style="margin-top:-4px;font-size:13px">走的是 TShock 的 <code class="mono">/time</code>，游戏内立刻生效。</p>
-      <div class="btn-row" style="margin-top:12px">
-        <button class="btn" data-cmd="/time day">黎明 04:30</button>
-        <button class="btn" data-cmd="/time noon">正午 12:00</button>
-        <button class="btn" data-cmd="/time dusk">黄昏 18:00</button>
-        <button class="btn" data-cmd="/time midnight">午夜 00:00</button>
-      </div>
-      <div class="search-row" style="margin-top:14px">
-        <input id="customTime" placeholder="自定义，例如 13:45" />
-        <button class="btn" id="setTimeBtn">设置</button>
-      </div>
-    </div>
+  <div id="worldControlMount"></div>
 
-    <div class="card">
-      <h3><span class="dot"></span>世界事件</h3>
-      <div class="btn-row">
-        <button class="btn" data-act="bloodmoon">切换血月</button>
-        <button class="btn" data-act="meteor">砸陨石</button>
-        <button class="btn" data-act="butcher">清理 NPC</button>
-        <button class="btn" data-act="settle">液体沉降</button>
-        <button class="btn" data-act="eclipse">日食</button>
-        <button class="btn" data-act="invasion">哥布林入侵</button>
-      </div>
-      <div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:10px">
-        <div><b>自动保存</b><div class="mini muted">对应 /v2/world/autosave/state/{bool}</div></div>
-        <button class="btn small" id="autosaveBtn">切换</button>
-      </div>
-      <div class="note warn">血月 / 陨石 / 日食 / 入侵会真的改变世界进程，先跟玩家打个招呼。</div>
+  <div class="card" id="cmdBoxCard" style="margin-top:16px">
+    <h3><span class="dot"></span>命令框 <span class="sub">面板里唯一的命令框，选世界发命令，远程世界也能发</span></h3>
+    <div class="search-row">
+      <select id="wmCmdTarget" title="命令发给哪个世界"><option value="">读取世界列表…</option></select>
     </div>
+    <div class="console-out" id="wmCmdOut" style="margin-top:10px"><div class="info">在这里执行服务器命令，等同在 TShock 控制台里敲。输入 /help 看全部命令。</div></div>
+    <div class="search-row" style="margin-top:12px">
+      <input id="wmCmd" class="mono" placeholder="/playing　或　/save" autocomplete="off" />
+      <button class="btn primary" id="wmCmdRun" type="button">执行</button>
+    </div>
+    <div class="qc-wrap"><div class="qc-row"><span class="qc-k">快捷</span>${['/save','/playing','/time day','/time night','/bloodmoon','/eclipse','/rain','/butcher','/version','/help'].map((c) => `<button class="btn small ghost" data-wm-cmd="${esc(c)}" type="button">${esc(c)}</button>`).join('')}</div></div>
   </div>
 
   <div class="card" style="margin-top:16px">
     <h3><span class="dot"></span>世界存档 <span class="sub">${activeInstName ? esc(activeInstName) + ' · ' : ''}${esc(files.dir || '未配置目录')}</span></h3>
     <div class="btn-row" style="margin-bottom:12px">
-      <button class="btn primary" data-act="save">立即保存世界</button>
-      <button class="btn" data-act="backup">备份世界文件</button>
+      <button class="btn primary" data-act="backup">备份世界文件</button>
       <button class="btn ghost" id="openSettings">改存档目录</button>
     </div>
     ${worldFiles.length ? fileTable(worldFiles, 'worlds') : `<div class="empty">当前实例还没有世界存档。<br>去控制台新建一个，或在下方把其他服务器的地图移入本服。</div>`}
     <div class="note">删世界会连它的 <code>.bak</code> 旧存档一起挪进 <code>data\\recycle\\</code>，不是直接抹掉；服务器正跑着某个世界时，那个世界不让删（先停服）。</div>
   </div>
 
-  <div class="card" style="margin-top:16px" id="worldClassifyCard">
-    <h3><span class="dot"></span>其他服务器的世界 <span class="sub">可以把地图移到当前实例「${esc(activeInstName || '当前')}」专属使用</span></h3>
-    <div class="note" style="margin-top:0">各实例的世界目录彼此独立，地图文件按实例分类存放，不会混在一起。移入前两边都要先停服，移动会连同 .bak 旧存档一起移走。</div>
-    ${
-      otherInsts.length
-        ? otherInsts
-            .map(
-              (o) => `<div class="world-group" style="margin-top:12px">
-        <div class="wg-head" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px">
-          <b>${esc(o.name || o.id)}</b>
-          <span class="tag">${o.type === 'vanilla' ? '原版' : 'TShock'}</span>
-          ${o.running ? '<span class="pill ok">运行中</span>' : '<span class="pill">未运行</span>'}
-          <span class="mini muted mono">${esc(o.worldsDir || '')}</span>
-        </div>
-        ${
-          o.worlds && o.worlds.length
-            ? `<div class="wmove-list">${o.worlds
-                .map(
-                  (w) => `<div class="wmove-row">
-              <div class="wmove-info">
-                <div class="mono">${esc(w.file)}</div>
-                <div class="mini muted">${fmtSize(w.size)} · ${esc(fmtTime(w.mtime))}</div>
-              </div>
-              <button class="btn small primary" type="button" data-world-move="${esc(w.file)}" data-from="${esc(o.id)}">移入本服</button>
-            </div>`
-                )
-                .join('')}</div>`
-            : '<div class="mini muted">没有世界存档</div>'
-        }
-      </div>`
-            )
-            .join('')
-        : '<div class="mini muted" style="margin-top:8px">没有其他服务器</div>'
-    }
+  <div class="card" style="margin-top:16px" id="worldMapCard">
+    <h3><span class="dot"></span>世界地图管理 <span class="sub">所有服务器的世界地图都在这，删除先备份进回收站</span></h3>
+    <div id="wmMaps"><div class="mini muted">加载地图中…</div></div>
   </div>`;
 
+  const wcMount = view.querySelector('#worldControlMount');
+  let wcOk = false;
+  if (wcMount && !window.CharAdmin) await ensureScript('/charadmin.js?v=6');
+  if (wcMount && window.CharAdmin && window.CharAdmin.renderWorldCard) {
+    try { window.CharAdmin.renderWorldCard(wcMount); wcOk = true; } catch { wcOk = false; }
+  }
+  if (wcMount && !wcOk) {
+    wcMount.innerHTML = '<div class="card"><h3><span class="dot"></span>世界控制</h3><div class="empty">世界控制模块没加载出来，时间 / 天气 / 难度这些先用不了。刷新页面再试；下面的世界存档不受影响，保存和备份照常能用。</div><div class="btn-row"><button class="btn" type="button" onclick="location.reload()">刷新页面</button><button class="btn primary" type="button" data-act="save">立即保存世界</button></div></div>';
+  }
+
+  const mapFmtSize=(n)=>n>=1048576?(n/1048576).toFixed(1)+' MB':Math.max(1,Math.round(n/1024))+' KB';
+  const loadMaps=async()=>{
+    const box=$('#wmMaps',view);if(!box)return;
+    const r=await api('/api/servers/maps').catch(()=>null);
+    if(!r||!r.ok||!r.data){box.innerHTML='<div class="note">地图列表读不到，刷新再试。</div>';return;}
+    const groups=r.data.groups||[];
+    box.innerHTML=groups.map((g)=>`
+      <div class="mini" style="margin:12px 0 6px"><b>${esc(g.machine)}</b> <span class="muted">· ${g.maps.length} 张地图</span></div>
+      ${g.ok===false?`<div class="note">${esc(g.error||'这台读不到地图')}</div>`:''}
+      ${g.maps.length?g.maps.map((m)=>`
+        <div class="search-row" style="align-items:center;margin-top:6px">
+          <span style="flex:1;min-width:0"><b>${esc(m.world)}</b> <span class="mini muted">${mapFmtSize(m.size)}${m.mtime?' · '+new Date(m.mtime).toLocaleDateString():''}${m.running?' · 运行中（先停服才能删）':''}</span></span>
+          ${m.running?`<button class="btn small" type="button" data-map-stop="${esc(m.serverId||g.serverId)}" data-map-world="${esc(m.world)}">停止</button>`:''}
+          <button class="btn small danger" type="button" data-map-del="${esc(m.name)}" data-map-server="${esc(m.serverId||g.serverId)}" data-map-world="${esc(m.world)}" ${m.running?'disabled':''}>删除</button>
+        </div>`).join(''):(g.ok===false?'':'<div class="mini muted">这台还没有地图</div>')}
+    `).join('')||'<div class="mini muted">还没有服务器</div>';
+  };
+  loadMaps();
+  view.addEventListener('click',async(e)=>{
+    const stopBtn=e.target.closest?e.target.closest('[data-map-stop]'):null;
+    if(stopBtn&&!stopBtn.disabled){
+      const w=stopBtn.dataset.mapWorld;
+      const okStop=await confirmDialog({title:`停止「${w}」？`,body:'会先存档再停止，正在玩的玩家会被断开。停好后就能删这张地图。',okText:'停止'});
+      if(!okStop)return;
+      stopBtn.disabled=true;
+      let rr=await api('/api/servers/instance-action',{body:{id:stopBtn.dataset.mapStop,action:'stop'}});
+      if(!rr.ok&&rr.data&&rr.data.needConfirm){
+        const ok2=await confirmDialog({title:'还有人在线',body:esc(rr.error||''),okText:'还是停止'});
+        if(ok2)rr=await api('/api/servers/instance-action',{body:{id:stopBtn.dataset.mapStop,action:'stop',confirmPlayers:true}});
+      }
+      toast(rr.ok?'已停止':'停不了',rr.ok?w:(rr.error||''),rr.ok?'':'err');
+      setTimeout(loadMaps,1500);loadMaps();return;
+    }
+    const btn=e.target.closest?e.target.closest('[data-map-del]'):null;
+    if(!btn||btn.disabled)return;
+    const world=btn.dataset.mapWorld;
+    const ok=await confirmDialog({title:`删除地图「${world}」？`,body:'地图文件会先备份进回收站（连 .bak 一起），面板里这个世界的登记也会移除。运行中的世界不能删。',okText:'删除地图'});
+    if(!ok)return;
+    const typed=await promptDialog({title:'确认删除',label:`输入世界名「${world}」确认`,placeholder:world,okText:'确认删除'});
+    if(typed!==world)return toast('名字对不上','没删','err');
+    btn.disabled=true;
+    const r=await api('/api/servers/maps/delete',{body:{serverId:btn.dataset.mapServer,name:btn.dataset.mapDel,confirm:typed}});
+    toast(r.ok?'地图已删除':'删不了',r.ok?`${world} 已备份进回收站`:(r.error||''),r.ok?'':'err');
+    loadMaps();
+  });
+
+  // 命令框：世界列表按云服务器分组，命令走 instance-action（远程也能发）
+  (async () => {
+    const sel2 = view.querySelector('#wmCmdTarget');
+    if (!sel2) return;
+    try {
+      const r = await api('/api/servers?versions=1');
+      const worlds = (r.ok && r.data && r.data.servers) || [];
+      const groups = [];
+      for (const w of worlds) {
+        const k = w.machine || (w.remote ? '远程服务器' : '本机');
+        let g = groups.find((y) => y.k === k);
+        if (!g) { g = { k, items: [], version: '' }; groups.push(g); }
+        g.items.push(w);
+        if (!g.version && w.tshockVersion) g.version = w.tshockVersion;
+      }
+      sel2.innerHTML = groups.map((g) => `<optgroup label="${esc(g.k)} · TShock ${esc(g.version || '版本未知')}">${g.items.map((w) => `<option value="${esc(w.id)}"${w.id === activeInstId ? ' selected' : ''}>${esc(cleanWorldName(w.name || w.id))}${w.running ? '（运行中）' : '（未开启）'}</option>`).join('')}</optgroup>`).join('') || '<option value="">（还没有世界）</option>';
+    } catch { sel2.innerHTML = '<option value="">（世界列表读取失败）</option>'; }
+  })();
+  const wmWrite = (text, cls) => {
+    const box = view.querySelector('#wmCmdOut');
+    if (!box || !text) return;
+    const d = document.createElement('div'); d.className = cls || ''; d.textContent = text; box.appendChild(d);
+    box.scrollTop = box.scrollHeight;
+  };
+  const wmRun = async (raw) => {
+    const sel2 = view.querySelector('#wmCmdTarget');
+    const id = sel2 && sel2.value;
+    const cmd = String(raw || '').trim();
+    if (!id) return toast('先选世界', '', 'err');
+    if (!cmd) return toast('先填命令', '例如 /playing', 'err');
+    wmWrite(`> ${cmd}`, 'cmd');
+    const r = await api('/api/servers/instance-action', { body: { id, action: 'cmd', cmd } });
+    if (r.ok) {
+      const resp = r.data && (r.data.response || r.data.status);
+      wmWrite(resp ? (Array.isArray(resp) ? resp.join('\n') : String(resp)) : (r.note || '命令已发'));
+    } else wmWrite('失败：' + (r.error || '没成功'), 'err');
+  };
+  view.addEventListener('keydown', async (e) => {
+    if (e.target && e.target.id === 'wmCmd' && e.key === 'Enter') { e.preventDefault(); await wmRun(e.target.value); }
+  });
+
   view.addEventListener('click', async (e) => {
+    const wmQc = e.target.closest('[data-wm-cmd]');
+    if (wmQc) { const inp = view.querySelector('#wmCmd'); if (inp) inp.value = wmQc.dataset.wmCmd; await wmRun(wmQc.dataset.wmCmd); return; }
+    if (e.target.id === 'wmCmdRun') { await wmRun((view.querySelector('#wmCmd') || {}).value); return; }
     const mv = e.target.closest('[data-world-move]');
     if (mv && activeInstId) {
       const fromId = mv.dataset.from;
@@ -3073,25 +2800,27 @@ async function renderPlayers(view) {
   const status = (S.state && S.state.status) || {};
   const players = normalizePlayers(status.players);
 
-  view.innerHTML = `${serverSelectorBar('查看服务器')}
+  view.innerHTML = `${serverSelectorBar('当前世界')}
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>在线玩家 <span class="sub">${players.length} 人 · 每 ${(S.info && S.info.pollMs) / 1000 || 5} 秒自动刷新</span></h3>
     ${
       players.length
         ? `<table>
-      <thead><tr><th>昵称</th><th>账号</th><th>用户组</th><th>生命</th><th>坐标</th><th class="right">操作</th></tr></thead>
+      <thead><tr><th>昵称</th><th>账号</th><th>职业</th><th>用户组</th><th>生命</th><th>坐标</th><th class="right">操作</th></tr></thead>
       <tbody>
       ${players
         .map(
           (p) => `<tr>
         <td><b>${esc(p.nickname || p.name)}</b></td>
         <td class="muted">${esc(p.username || '未注册')}</td>
+        <td>${p.classCn ? `<span class="tag" style="color:#${esc(p.classColor || 'ffd700')};border-color:#${esc(p.classColor || 'ffd700')}">${esc(p.classCn)}</span>` : '<span class="mini muted">未选</span>'}</td>
         <td><span class="tag">${esc(p.group || '-')}</span></td>
         <td>${p.hp !== undefined ? hpBar(p.hp, p.maxhp) + `<span class="mini muted">${esc(p.hp)}/${esc(p.maxhp)}</span>` : '<span class="mini muted">-</span>'}</td>
         <td class="mono mini">${esc(p.position || '-')}</td>
         <td class="right nowrap">
           <button class="btn small" data-p="${esc(p.nickname || p.name)}" data-a="detail">详情</button>
           <button class="btn small ghost" data-p="${esc(p.nickname || p.name)}" data-a="mute">禁言</button>
+          <button class="btn small ghost" data-p="${esc(p.nickname || p.name)}" data-a="unmute">解除禁言</button>
           <button class="btn small ghost" data-p="${esc(p.nickname || p.name)}" data-a="kill">击杀</button>
           <button class="btn small ghost" data-p="${esc(p.nickname || p.name)}" data-a="kick">踢出</button>
           <button class="btn small danger" data-p="${esc(p.nickname || p.name)}" data-a="ban">封禁</button>
@@ -3106,8 +2835,7 @@ async function renderPlayers(view) {
 
   <div class="grid g2">
     <div class="card">
-      <h3><span class="dot"></span>快捷操作</h3>
-      ${cmdTargetBar('这些操作发给')}
+      <h3><span class="dot"></span>快捷操作 <span class="sub">发给上面选的当前实例</span></h3>
       <div class="btn-row">
         <button class="btn" data-all="muteall">全服禁言</button>
         <button class="btn" data-all="playing">列出在线</button>
@@ -3152,7 +2880,7 @@ async function renderPlayers(view) {
 /* ------------------------------ 背包页 ------------------------------ */
 
 async function renderInventory(view) {
-  await ensureItemNames();
+  await Promise.all([ensureItemNames(), window.TSHOCK_ITEMS ? null : ensureScript('/data/items.js?v=69')]);
   if (!S.state) await loadState();
   const players = normalizePlayers(((S.state && S.state.status) || {}).players);
   if ((!S.invPlayer || !players.some((p)=>(p.nickname||p.name)===S.invPlayer)) && players[0]) S.invPlayer = players[0].nickname || players[0].name;
@@ -3165,7 +2893,7 @@ async function renderInventory(view) {
   }
   const items = detail ? [...normalizeInventory(detail.inventory), ...normalizeInventory(detail.armor)] : [];
 
-  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有背包读取接口，切到 TShock 服务器查看。</div>':''}
+  view.innerHTML = `${serverSelectorBar('当前世界')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有背包读取接口，切到 TShock 服务器查看。</div>':''}
   <div class="card" style="margin-bottom:16px">
     <div class="search-row" style="align-items:center">
       <select id="invPlayer">
@@ -3324,7 +3052,7 @@ function chatRepaint() {
     head +
     busy +
     (empty
-      ? `<div class="chat-empty"><div class="ce-ico">✦</div><div class="ce-title">说人话，我来动手</div><div class="ce-sub">直接用中文说要干什么。${S.chatToolCount || ''}我能查状态、发命令、改配置、装插件、动面板外观。<br>危险动作会先弹一张卡让你点「允许」。点下面的快捷问题也能直接发。</div></div>`
+      ? `<div class="chat-empty"><div class="ce-ico">✦</div><div class="ce-title">说人话，我来动手</div><div class="ce-sub">直接说要干什么，用你顺手的语言就行。${S.chatToolCount || ''}我能查状态、发命令、改配置、装插件、动面板外观。<br>危险动作会先弹一张卡让你点「允许」。点下面的快捷问题也能直接发。</div></div>`
       : '');
   log.scrollTop = log.scrollHeight;
   const hints = $('#chatHints');
@@ -3516,10 +3244,11 @@ async function renderChat(view) {
 /* ------------------------------ 账号 ------------------------------ */
 
 async function renderAccounts(view) {
+  const _defP = api('/api/owner/default').catch(() => null);
   const r = await api('/api/users');
   const users = r.ok ? normalizeUsers(r.data) : [];
   const groups = await loadGroupNames();
-  const def = await api('/api/owner/default');
+  const def = await _defP;
 
   // 腐竹和管理员单独列出来，其余归到其他注册账号
   const grp = (u) => String(u.group || '').toLowerCase();
@@ -3542,13 +3271,17 @@ async function renderAccounts(view) {
       <tbody>${userRows(list, emptyText)}</tbody>
     </table>`;
 
-  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有账号系统，账号只在 TShock 服务器里有。切到 TShock 服务器查看。</div>':''}
+  const q = String(S.accountQuery || '').toLowerCase();
+  const match = (u) => !q || String(u.name || '').toLowerCase().includes(q) || String(u.group || '').toLowerCase().includes(q);
+  const ownersF = owners.filter(match), adminsF = admins.filter(match), othersF = others.filter(match);
+  view.innerHTML = `${serverSelectorBar('当前世界')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有账号系统，账号只在 TShock 服务器里有。切到 TShock 服务器查看。</div>':''}
+  <div class="card" style="margin-bottom:16px"><div class="search-row"><input id="accountSearch" placeholder="搜索账号或用户组" value="${esc(S.accountQuery || '')}" autocomplete="off" /></div></div>
   ${def.ok ? `
-  <div class="card" style="margin-bottom:16px">
-    <h3><span class="dot"></span>默认腐竹 <span class="sub">新建实例自动带</span></h3>
+  <div class="card" id="defaultOwnerCard" style="margin-bottom:16px">
+    <h3><span class="dot"></span>默认腐竹 <span class="sub">新世界自动带，owner 组全权限</span></h3>
     <div class="note" style="margin-bottom:12px">${def.configured
-      ? `已设置：<b>${esc(def.username)}</b>。新建 TShock 实例（新服务器 / 新世界）会自动预置这个腐竹账号；已有世界的账号不变。`
-      : '还没设置。自己填名字和密码保存后，新建 TShock 实例会自动带上这个腐竹账号，不用再手动建。'}</div>
+      ? `已设置：<b>${esc(def.username)}</b>。之后建的新世界会自动带这个腐竹账号（owner 组，全部权限）；已有世界的账号不变。`
+      : '还没设置。填名字和密码保存后，之后建的新世界会自动带上这个腐竹账号，不用再手动建。'}</div>
     <div class="grid g3" style="gap:12px">
       <label class="field"><span>腐竹名字</span><input id="doUser" placeholder="游戏内登录名" value="${esc(def.username || '')}" autocomplete="off" /></label>
       <label class="field"><span>密码</span><input id="doPass" type="password" placeholder="至少 4 位，建议设强一点" autocomplete="new-password" /></label>
@@ -3560,24 +3293,24 @@ async function renderAccounts(view) {
   </div>` : ''}
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>腐竹 <span class="sub">${owners.length} 个</span></h3>
-    ${r.ok ? userTable(owners, '这个服务器还没有腐竹账号') : `<div class="empty">${esc(r.error || '读取失败')}</div>`}
+    ${r.ok ? userTable(ownersF, '没有符合的腐竹账号') : `<div class="empty">${esc(r.error || '读取失败')}</div>`}
   </div>
 
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>管理员 <span class="sub">${admins.length} 个</span></h3>
-    ${r.ok ? userTable(admins, '还没有管理员账号') : `<div class="empty">${esc(r.error || '读取失败')}</div>`}
+    ${r.ok ? userTable(adminsF, '没有符合的管理员账号') : `<div class="empty">${esc(r.error || '读取失败')}</div>`}
   </div>
 
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>其他注册账号 <span class="sub">${others.length} 个</span></h3>
-    ${r.ok ? userTable(others, '还没有其他账号') : `<div class="empty">${esc(r.error || '读取失败')}</div>`}
+    ${r.ok ? userTable(othersF, '没有符合的其他账号') : `<div class="empty">${esc(r.error || '读取失败')}</div>`}
   </div>
 
   <div class="card">
     <h3><span class="dot"></span>新建账号</h3>
     <div class="grid g3" style="gap:12px">
       <label class="field"><span>账号名</span><input id="nu" placeholder="游戏内登录名" /></label>
-      <label class="field"><span>密码</span><input id="np" placeholder="至少 4 位" /></label>
+      <label class="field"><span>密码</span><input id="np" type="password" placeholder="至少 4 位" autocomplete="new-password" /></label>
       <label class="field"><span>用户组</span>
         <select id="ng">${groups.map((g) => `<option ${g === 'default' ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
       </label>
@@ -3586,6 +3319,8 @@ async function renderAccounts(view) {
     <div class="note">账号建好后，玩家在游戏里用 <code>/login 密码</code> 登录；TShock 的 SSC 打开后角色数据会跟着账号走。</div>
   </div>`;
 
+  const as = $('#accountSearch', view);
+  if (as) as.addEventListener('input', () => { S.accountQuery = as.value; const pos = as.selectionStart; render().then(() => { const n = $('#accountSearch'); if (n) { n.focus(); try { n.setSelectionRange(pos, pos); } catch {} } }); });
   view.addEventListener('click', async (e) => {
     if (e.target.id === 'saveDefaultOwner') {
       const username = $('#doUser').value.trim();
@@ -3598,7 +3333,7 @@ async function renderAccounts(view) {
       return;
     }
     if (e.target.id === 'clearDefaultOwner') {
-      const ok = await confirmDialog({ title: '清除默认腐竹', body: '清除后新建实例不再自动带腐竹账号。已有世界的账号不受影响。', okText: '清除' });
+      const ok = await confirmDialog({ title: '清除默认腐竹', body: '清除后新世界不再自动带腐竹账号。已有世界的账号不受影响。', okText: '清除' });
       if (!ok) return;
       const rr = await api('/api/owner/default/clear', { body: {} });
       rr.ok ? (toast('已清除', rr.note || '默认腐竹已清除'), render()) : toast('失败', rr.error, 'err');
@@ -3630,7 +3365,7 @@ async function renderAccounts(view) {
       rr.ok ? toast('已重置', `${user} 的新密码已生效`) : toast('失败', rr.error, 'err');
     }
     if (act === 'group') {
-      const g = await promptDialog({ title: '换权限组', label: '把 ' + user + ' 改到哪个组（可选：' + groups.join(' / ') + '）', placeholder: '例如 default', okText: '改组' });
+      const g = await selectDialog({ title: '换权限组', label: '把 ' + user + ' 改到哪个组', options: groups, okText: '改组' });
       if (!g) return;
       const rr = await api('/api/users/update', { body: { user, type: 'name', group: g } });
       rr.ok ? (toast('已改组', `${user} → ${g}`), render()) : toast('失败', rr.error, 'err');
@@ -3656,7 +3391,7 @@ async function loadGroupNames() {
 /* ------------------------------ 权限组 ------------------------------ */
 
 async function renderGroups(view) {
-  const r = await api('/api/groups');
+  const [, r] = await Promise.all([window.TSHOCK_PERMISSIONS ? null : ensureScript('/data/permissions.js?v=71'), api('/api/groups')]);
   let groups = [];
   if (r.ok) {
     const raw = r.data.groups || r.data;
@@ -3670,12 +3405,15 @@ async function renderGroups(view) {
     if (g.ok) detail = g.data;
   }
 
-  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有权限组系统，切到 TShock 服务器查看。</div>':''}
+  const gq = String(S.groupQuery || '').toLowerCase();
+  const groupsF = groups.filter((g) => !gq || String(g.name).toLowerCase().includes(gq));
+  view.innerHTML = `${serverSelectorBar('当前世界')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有权限组系统，切到 TShock 服务器查看。</div>':''}
   <div class="grid split-260">
     <div class="card">
       <h3><span class="dot"></span>用户组</h3>
+      <div class="search-row" style="margin-bottom:8px"><input id="groupSearch" placeholder="搜索用户组" value="${esc(S.groupQuery || '')}" autocomplete="off" /></div>
       <div style="display:flex;flex-direction:column;gap:6px">
-        ${groups.map((g) => `<button class="btn small ${S.groupSelected === g.name ? 'primary' : 'ghost'}" style="justify-content:flex-start" data-g="${esc(g.name)}">${esc(g.name)}${g.parent ? ` <span class="mini muted">← ${esc(g.parent)}</span>` : ''}</button>`).join('') || '<div class="empty">没有读到用户组</div>'}
+        ${groupsF.map((g) => `<button class="btn small ${S.groupSelected === g.name ? 'primary' : 'ghost'}" style="justify-content:flex-start" data-g="${esc(g.name)}">${esc(g.name)}${g.parent ? ` <span class="mini muted">← ${esc(g.parent)}</span>` : ''}</button>`).join('') || '<div class="empty">没有读到用户组</div>'}
       </div>
       <div class="btn-row" style="margin-top:12px">
         <button class="btn small ghost" id="newGroup">新建组</button>
@@ -3683,10 +3421,12 @@ async function renderGroups(view) {
     </div>
 
     <div class="card">
-      ${detail ? groupEditor(detail) : '<div class="empty">选一个用户组</div>'}
+      ${detail ? groupEditor(detail, groups.map((g) => g.name)) : '<div class="empty">选一个用户组</div>'}
     </div>
   </div>`;
 
+  const gs = $('#groupSearch', view);
+  if (gs) gs.addEventListener('input', () => { S.groupQuery = gs.value; const pos = gs.selectionStart; render().then(() => { const n = $('#groupSearch'); if (n) { n.focus(); try { n.setSelectionRange(pos, pos); } catch {} } }); });
   view.addEventListener('click', async (e) => {
     const g = e.target.closest('[data-g]');
     if (g) {
@@ -3696,7 +3436,7 @@ async function renderGroups(view) {
     if (e.target.id === 'newGroup') {
       const name = await promptDialog({ title: '新建用户组', label: '组名（英文，别带空格）', placeholder: '例如 builder', okText: '下一步' });
       if (!name) return;
-      const parent = (await promptDialog({ title: '新建用户组', label: '继承哪个父组的权限', value: 'default', placeholder: '留空就是用 default', okText: '创建' })) || 'default';
+      const parent = (await selectDialog({ title: '新建用户组', label: '继承哪个父组的权限', options: groups.map((g) => g.name), value: 'default', okText: '创建' })) || 'default';
       const rr = await api('/api/group/create', { body: { group: name, parent } });
       rr.ok ? (toast('已创建', name), (S.groupSelected = name), render()) : toast('失败', rr.error, 'err');
     }
@@ -3704,6 +3444,8 @@ async function renderGroups(view) {
       const perms = $('#groupPerms').value.trim();
       const color = $('#groupColor').value.trim();
       const parent = $('#groupParent').value.trim();
+      const prefix = ($('#groupPrefix') || {}).value ? $('#groupPrefix').value.trim() : '';
+      const suffix = ($('#groupSuffix') || {}).value ? $('#groupSuffix').value.trim() : '';
       const ok = await confirmDialog({
         title: '保存用户组',
         body: `组 <code>${esc(S.groupSelected)}</code> 的权限会被整体覆盖成输入框里的内容，确认？`,
@@ -3712,7 +3454,7 @@ async function renderGroups(view) {
       });
       if (!ok) return;
       const rr = await api('/api/group/update', {
-        body: { group: S.groupSelected, parent, chatcolor: color, permissions: perms }
+        body: { group: S.groupSelected, parent, chatcolor: color, prefix, suffix, permissions: perms }
       });
       rr.ok ? (toast('已保存', S.groupSelected), render()) : toast('保存失败', rr.error, 'err');
     }
@@ -3739,7 +3481,7 @@ function permDesc(node){
   if(!_permDescMap){_permDescMap={};(window.TSHOCK_PERMISSIONS||[]).forEach(s=>(s.nodes||[]).forEach(n=>{_permDescMap[n.node]=n.desc;}));}
   const d=_permDescMap[node]; return (d&&d!==node)?d:node;
 }
-function groupEditor(g) {
+function groupEditor(g, groupNames) {
   const perms = (g.permissions || []).join(',');
   const neg = (g.negatedpermissions || []).map((p) => '!' + p);
   const value = [...(g.permissions || []), ...neg].join(',');
@@ -3761,8 +3503,10 @@ function groupEditor(g) {
   return `
     <h3><span class="dot"></span>${esc(g.name)} <span class="sub">直接权限 ${(g.permissions || []).length} 项 · 生效权限 ${total.length} 项</span></h3>
     <div class="grid g2" style="gap:12px">
-      <label class="field"><span>父组（继承它的权限）</span><input id="groupParent" value="${esc(g.parent || '')}" placeholder="留空表示不继承" /></label>
+      <label class="field"><span>父组（继承它的权限）</span><select id="groupParent"><option value="">不继承</option>${(groupNames || []).filter((n) => n !== g.name).map((n) => `<option value="${esc(n)}" ${n === g.parent ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
       <label class="field"><span>聊天颜色 RGB</span><input id="groupColor" value="${esc(g.chatcolor || '')}" placeholder="255,255,255" /></label>
+      <label class="field"><span>聊天前缀</span><input id="groupPrefix" value="${esc(g.prefix || '')}" placeholder="例如 [管理员]" /></label>
+      <label class="field"><span>聊天后缀</span><input id="groupSuffix" value="${esc(g.suffix || '')}" placeholder="留空表示没有" /></label>
     </div>
     <label class="field"><span>权限列表（逗号分隔，! 开头表示否决）</span>
       <textarea id="groupPerms" rows="4">${esc(value)}</textarea>
@@ -3791,7 +3535,7 @@ async function renderBans(view) {
     bans = Array.isArray(raw) ? raw : [];
   }
 
-  view.innerHTML = `${serverSelectorBar('查看服务器')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有 TShock 封禁系统，切到 TShock 服务器查看。</div>':''}
+  view.innerHTML = `${serverSelectorBar('当前世界')}${activeServerInfo().type==='vanilla'?'<div class="empty" style="margin-bottom:16px">原版服没有 TShock 封禁系统，切到 TShock 服务器查看。</div>':''}
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>封禁列表 <span class="sub">${bans.length} 条</span></h3>
     ${bans.length ? `<table>
@@ -3854,7 +3598,7 @@ async function loadAutoBackup() {
   const r = await api('/api/autobackup');
   if (!body.isConnected) return;
   if (!r.ok) {
-    body.innerHTML = '<div class="empty">读取失败</div>';
+    body.innerHTML = `<div class="empty">读取失败：${esc(r.error || '未知错误')}</div>`;
     return;
   }
   const s = r.settings || {};
@@ -3883,7 +3627,16 @@ async function renderFiles(view) {
   const players = p.ok ? p.files : [];
   const backups = b.ok ? b.backups : [];
 
-  view.innerHTML = `${serverSelectorBar('查看服务器')}
+  const srcLabel = (w.source && w.source.label) || (ch.source && ch.source.label) || '';
+  const srcErr = (w.ok === false && w.error) || (p.ok === false && p.error) || '';
+  view.innerHTML = `${serverSelectorBar('当前世界')}
+  <div class="card" style="margin-bottom:16px"><div class="note" style="margin:0">当前看的是：<b>${esc(srcLabel || '当前选中实例')}</b>${srcErr ? '<br>' + esc(srcErr) : ''}</div>
+  <div class="search-row" style="margin-top:10px;flex-wrap:wrap">
+    <label class="btn small" style="cursor:pointer">上传世界存档<input type="file" id="upWorld" accept=".wld" hidden /></label>
+    <label class="btn small" style="cursor:pointer">上传角色文件<input type="file" id="upPlayer" accept=".plr" hidden /></label>
+    <label class="ab-on"><input type="checkbox" id="upOverwrite" /> 同名覆盖</label>
+    <span class="mini muted">上传到当前选中实例，远程实例经 SSH 传过去</span>
+  </div></div>
   <div class="card" style="margin-bottom:16px">
     <h3><span class="dot"></span>人物存档 <span class="sub">SSC 服务器存档（账号绑定，不在 .plr 文件里）· ${chars.length} 个</span></h3>
     ${chars.length?`<table><thead><tr><th>账号</th><th>用户组</th><th>生命</th><th>魔力</th><th>物品数</th><th>死亡</th><th>最后上线</th></tr></thead><tbody>${chars.map(c=>`<tr><td><b>${esc(c.name)}</b></td><td><span class="tag">${esc(c.group||'-')}</span></td><td>${esc(c.health)}/${esc(c.maxHealth)}</td><td>${esc(c.mana)}/${esc(c.maxMana)}</td><td>${esc(c.items)}</td><td>PVE ${esc(c.deathsPVE)} · PVP ${esc(c.deathsPVP)}</td><td class="muted mini">${esc(c.lastAccessed||'-')}</td></tr>`).join('')}</tbody></table>`:`<div class="empty">${esc(ch.error||ch.note||'还没有人物存档，进服注册后自动生成')}</div>`}
@@ -3916,19 +3669,33 @@ async function renderFiles(view) {
       <thead><tr><th>备份</th><th>文件数</th><th>体积</th><th>时间</th><th class="right">操作</th></tr></thead>
       <tbody>${backups
         .map((x) => `<tr>
-          <td class="mono">${esc(x.name)}</td>
+          <td class="mono">${esc(x.name)}${x.source && x.source.label ? `<br><span class="mini muted">${esc(x.source.label)}</span>` : ''}</td>
           <td>${esc(x.count)}</td>
           <td>${fmtSize(x.size)}</td>
           <td class="muted">${esc(fmtTime(x.mtime))}</td>
           <td class="right nowrap">
             <a class="btn small ghost" href="/api/backups/download?name=${encodeURIComponent(x.name)}">下载 zip</a>
-            <button class="btn small" data-restore="${esc(x.name)}">还原…</button>
+            <button class="btn small" data-restore="${esc(x.name)}">挑选文件还原</button>
+            <button class="btn small danger" data-bkdel="${esc(x.name)}">删除备份</button>
           </td></tr>`)
         .join('')}</tbody></table>` : '<div class="empty">还没有备份。点上面按钮建第一份。</div>'}
     <div class="note">还原前会先把手上的文件另存一份 <code>.before-restore-时间戳</code>，改坏了还能翻回去。</div>
   </div>`;
 
   loadAutoBackup();
+  const doUpload = async (kind, file) => {
+    if (!file) return;
+    if (file.size > 100 * 1024 * 1024) return toast('文件太大', '超过 100 MB，不传', 'err');
+    toast('正在上传', file.name);
+    const buf = await file.arrayBuffer();
+    let bin = '';
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    const r = await api('/api/files/upload', { body: { kind, name: file.name, dataBase64: btoa(bin), overwrite: !!($('#upOverwrite') || {}).checked } });
+    r.ok ? (toast('已上传', file.name), render()) : toast('上传失败', r.error, 'err');
+  };
+  const uw = $('#upWorld', view); if (uw) uw.addEventListener('change', () => doUpload('worlds', uw.files[0]));
+  const up = $('#upPlayer', view); if (up) up.addEventListener('change', () => doUpload('players', up.files[0]));
 
   view.addEventListener('click', async (e) => {
     if (e.target.id === 'bkAll') return doBackup(['worlds', 'players']);
@@ -3960,13 +3727,22 @@ async function renderFiles(view) {
       return;
     }
 
+    const bkdel = e.target.closest('[data-bkdel]');
+    if (bkdel) {
+      const ok = await confirmDialog({ title: '删除备份', body: `删除备份 <code>${esc(bkdel.dataset.bkdel)}</code>？会先移到面板回收站。`, okText: '删除备份' });
+      if (!ok) return;
+      const rr = await api('/api/backups/delete', { body: { name: bkdel.dataset.bkdel } });
+      rr.ok ? (toast('已删除备份', bkdel.dataset.bkdel), render()) : toast('失败', rr.error, 'err');
+      return;
+    }
     const r = e.target.closest('[data-restore]');
     if (r) {
       const backup = r.dataset.restore;
-      const kind = await promptDialog({ title: '从备份还原', label: '还原哪一类：worlds（世界）或 players（角色）', value: 'worlds', okText: '下一步' });
-      if (!kind || !['worlds', 'players'].includes(kind)) return;
-      const name = await promptDialog({ title: '从备份还原', label: '要还原的文件名（例如 Terraria.wld）', placeholder: 'Terraria.wld', okText: '下一步' });
-      if (!name) return;
+      const list = await api('/api/backups/files?name=' + encodeURIComponent(backup));
+      if (!list.ok || !list.files.length) return toast('备份里没有文件', list.error || '这份备份是空的', 'err');
+      const picked = await selectDialog({ title: '挑选文件还原', label: '选要还原的文件', options: list.files.map((f) => ({ value: f.kind + '|' + f.name, label: (f.kind === 'worlds' ? '世界 · ' : '角色 · ') + f.name })), okText: '下一步' });
+      if (!picked) return;
+      const [kind, name] = picked.split('|');
       const ok = await confirmDialog({
         title: '从备份还原',
         body: `用备份 <code>${esc(backup)}</code> 里的 <code>${esc(name)}</code> 覆盖当前文件？<br>建议先在游戏里 <code>/save</code> 并让玩家下线。`,
@@ -4004,12 +3780,14 @@ function procHint(d) {
  * TShock 型接 TShock 控制台（进程 / 世界 / /命令），原版型接原版控制台（状态 / 世界 / 准入 / 无斜杠命令）。
  * 选中的那台记在后端 config.activeServer 里，刷新、换设备都还是它。
  */
-async function renderConsole(view) {
+async function renderConsole(view, allWorldsPage) {
   let list = [];
   let activeId = (S.info && S.info.activeServer) || '';
   if (S.info && S.info.servers && S.info.servers.length) list = S.info.servers.slice();
   try {
-    const r = await api('/api/servers');
+    let r = null;
+    if (S._pre && S._pre.servers && Date.now() - S._pre.at < 15000) { r = S._pre.servers; S._pre.servers = null; }
+    if (!r) r = await api('/api/servers');
     if (r.ok && r.data && (r.data.servers || []).length) {
       list = r.data.servers;
       activeId = r.data.active || activeId;
@@ -4019,17 +3797,6 @@ async function renderConsole(view) {
   }
   const active = list.find((s) => s.id === activeId) || list[0] || null;
 
-  const chipOf = (s) => `
-    <div class="srv-chip-wrap">
-      <button class="srv-chip${s.id === (active && active.id) ? ' is-active' : ''}" data-srv-id="${esc(s.id)}" type="button">
-        <span class="srv-dot${s.running ? ' on' : ''}"></span>
-        <span class="srv-name">${esc(s.name || s.id)}</span>
-        <span class="srv-meta">${s.type === 'vanilla' ? '原版' : 'TShock'} · ${esc(String(s.port || ''))}${s.running ? ' · 运行中' : ''}</span>
-      </button>
-      ${s.remote
-        ? `<button class="btn small ghost srv-stop" type="button" disabled title="远程世界在下面「全部服务器」里启停">${s.canRemoteControl ? '下面启停' : '只能看'}</button>`
-        : `<button class="btn small ghost srv-stop" data-srv-stop="${esc(s.id)}" type="button"${s.running ? '' : ' disabled'} title="${s.running ? '关闭「' + esc(s.name || s.id) + '」这台服务器（不影响其他服务器）' : '「' + esc(s.name || s.id) + '」现在没在跑'}">${s.running ? '关闭' : '已关闭'}</button>`}
-    </div>`;
 
   const _st = S.state || {};
   const _status = _st.status || {};
@@ -4037,35 +3804,77 @@ async function renderConsole(view) {
   const _on = !!(_st.conn && _st.conn.connected);
   const _port = (active && active.port) || activeGamePort() || _status.port || '';
   const _host = gameHost() || '127.0.0.1';
-  view.innerHTML = `
+  const _machines = new Set(list.map((s) => s.machine || (s.remote ? '远程服务器' : '本机'))).size;
+  const _running = list.filter((s) => s.running).length;
+  const _direct = list.filter((x) => x.publicHost && x.publicPort);
+  const _directCard = _direct.length ? `<div class="card"><h3><span class="dot"></span>可直接进入 <span class="sub">填这个地址就能进游戏</span></h3><div class="wc-grid">${_direct.map((x, i) => `<div class="wc c${i % 6}"><span class="wc-badge">${String(i + 1).padStart(2, '0')}<i class="${x.running ? 'on' : ''}"></i></span><span class="wc-main"><span class="wc-top"><b>${String(i + 1).padStart(2, '0')} · ${esc(x.name)}</b><em class="${x.running ? '' : 'off'}">${x.running ? '运行中' : '已停止'}</em></span><span class="wc-bar"><i style="width:${x.running ? 100 : 8}%"></i></span><span class="mini muted">${esc(x.publicHost)}:${esc(String(x.publicPort))}${x.publicIp ? ' · ' + esc(x.publicIp) + ':' + esc(String(x.publicPort)) : ''}</span></span><span class="wc-act"><button class="btn small primary" type="button" data-copy-addr="${esc(x.publicHost)}:${esc(String(x.publicPort))}">复制</button></span></div>`).join('')}</div><div class="mini muted">其他世界先进上面任意一个，再用 /世界名 传送。</div></div>` : '';
+  const _bcCard = `<div class="card"><h3><span class="dot"></span>广播 <span class="sub">勾选要发的世界（已停止的不能勾）</span></h3><div class="bc-grid">${list.map((x) => `<label class="bc-item${x.running ? '' : ' is-off'}" title="${esc(x.name)}${x.running ? '' : '（已停止，广播发不过去）'}"><input type="checkbox" data-bc-world="${esc(x.id)}"${x.running ? ' checked' : ' disabled'} /><span>${esc(x.name)}${x.running ? '' : ' · 已停止'}</span></label>`).join('')}</div><div class="search-row" style="margin-top:8px"><input id="bcMsg" placeholder="广播内容" autocomplete="off" /><button class="btn primary" id="bcSend" type="button">发送广播</button></div><div class="mini muted" id="bcResult"></div></div>`;
+  const _entryCard = _directCard + _bcCard;
+  view.innerHTML = (allWorldsPage ? `<div class="btn-row" style="margin-bottom:10px"><a class="btn small ghost" href="#/console">← 回总控制台</a></div>` : `
+  <div class="kpi-strip" role="group" aria-label="服务器概况">
+    <div class="kpi"><span class="kpi-v ok">${_running}</span><span class="kpi-k">运行中</span></div>
+    <div class="kpi"><span class="kpi-v">${_machines}</span><span class="kpi-k">云服务器</span></div>
+    <div class="kpi"><span class="kpi-v">${esc(String(_status.playercount ?? 0))}</span><span class="kpi-k">在线人数</span></div>
+    <a class="kpi kpi-act" href="#/createcmd"><span class="kpi-v">＋</span><span class="kpi-k">创造世界</span></a>
+    <a class="kpi kpi-act" href="#/allworlds"><span class="kpi-v">${list.length}</span><span class="kpi-k">全部世界</span></a>
+  </div>
   <div class="card" id="consoleStatus">
     <h3><span class="dot"></span><span id="heroTitle">${esc(_world.name || _status.name || (_on ? '服务器正在运行' : '服务器还没启动'))}</span>
       <span class="sub" id="heroWorld">${_on ? `世界：${esc(_world.name || _status.world || '未知')} · 端口 ${esc(String(_port || '-'))}` : '启动后这里显示世界名与游戏地址'}</span></h3>
-    <div class="btn-row">
-      <span class="tag ${_on ? 'green' : 'red'}" id="liveConn">${_on ? '● 运行中' : '● 未连接'}</span>
-      <span class="tag" id="livePlayersTag">在线 ${esc(String(_status.playercount ?? 0))} / ${esc(String(_status.maxplayers || '?'))}</span>
-      ${_port ? `<b>${esc(_host)}:${esc(String(_port))}</b><button class="btn small" id="copyGameAddr" type="button">复制游戏地址</button>` : ''}
+    ${list.length > 1 ? (() => {
+      const machineOf = (x) => x.machine || (x.remote ? '远程服务器' : '本机');
+      const groups = [...new Set(list.map(machineOf))].map((machine) => ({ machine, worlds: list.map((x, i) => ({ x, i })).filter(({ x }) => machineOf(x) === machine) }));
+      const cur = active || list[0];
+      const curIdx = Math.max(0, list.findIndex((x) => cur && x.id === cur.id));
+      return `<div class="world-switch-row"><b>切换世界</b><div class="world-switch" id="heroWorldSwitch">
+        <button class="world-switch-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="heroWorldMenu" aria-label="切换世界，当前 ${esc(cur.name || cur.id)}">
+          <span class="ws-avatar c${curIdx % 6}">${String(curIdx + 1).padStart(2, '0')}<i class="${cur.running ? 'on' : ''}"></i></span>
+          <span class="ws-current"><b>${esc(cur.name || cur.id)}</b><small>${esc(machineOf(cur))}</small></span>
+          <span class="ws-state${cur.running ? ' is-on' : ''}"><i></i>${cur.running ? '运行中' : '已停止'}</span>
+          <span class="ws-chev" aria-hidden="true">⌄</span>
+        </button>
+        <div class="world-switch-menu hide" id="heroWorldMenu" role="listbox" aria-label="切换世界">
+          ${groups.map((g) => `<div class="ws-group"><div class="ws-group-head"><b>${esc(g.machine)}</b><span>${g.worlds.length} 个世界</span></div>${g.worlds.map(({ x, i }) => `<button class="ws-option${active && x.id === active.id ? ' is-current' : ''}" type="button" role="option" aria-selected="${active && x.id === active.id ? 'true' : 'false'}" data-world-id="${esc(x.id)}">
+            <span class="ws-avatar c${i % 6}">${String(i + 1).padStart(2, '0')}<i class="${x.running ? 'on' : ''}"></i></span>
+            <span class="ws-option-main"><b>${esc(x.name || x.id)}</b><small>${x.port ? '端口 ' + esc(String(x.port)) : esc(machineOf(x))}</small></span>
+            ${active && x.id === active.id ? '<span class="ws-current-tag">当前</span>' : ''}
+            <span class="ws-state${x.running ? ' is-on' : ''}"><i></i>${x.running ? '运行中' : '已停止'}</span>
+            <span class="ws-check" aria-hidden="true">${active && x.id === active.id ? '✓' : ''}</span>
+          </button>`).join('')}</div>`).join('')}
+        </div>
+      </div></div>`;
+    })() : ''}
+ <div class="btn-row">
+ ${!active? '<a class="btn primary" href="#/createcmd">＋ 创造第一个世界</a><a class="btn" href="#/settings/remote">先配 SSH 管远程云服务器</a>'
+     : (active.running || _on)
+     ? `<button class="btn danger" id="heroMainBtn" data-hero-action="stop" type="button">■ 停止「${esc(active.name || active.id)}」</button>`
+     : `<button class="btn primary" id="heroMainBtn" data-hero-action="start" type="button"${active.remote &&!active.canRemoteControl? ' disabled title="这台还没配远程启动，面板开不了它"': ''}>▶ 开启「${esc(active.name || active.id)}」</button>`}
+ <span class="tag ${_on? 'green': 'red'}" id="liveConn">${_on? '● 运行中': '● 未连接'}</span>
+ <span class="tag" id="livePlayersTag">在线 ${esc(String(_status.playercount?? 0))} / ${esc(String(_status.maxplayers || '?'))}</span>
+ ${_port? `<b>${esc((active && active.publicHost) || _host)}:${esc(String((active && active.publicPort) || _port))}</b><button class="btn small ghost" id="copyGameAddr" type="button">复制地址</button>`: ''}
+ ${active &&!active.running && active.remote &&!active.canRemoteControl? '<span class="mini muted">这台还没配远程启动，面板开不了它（去设置 → 远程机器配好 SSH 私钥，命令不填就默认）</span>': ''}
       <button class="btn small ghost" data-go="world" type="button">世界操作</button>
       <button class="btn small ghost" data-go="players" type="button">在线玩家</button>
       <button class="btn small ghost" data-go="files" type="button">存档与备份</button>
     </div>
-  </div>
-  <div class="card" id="srvPicker">
-    <h3><span class="dot"></span>服务器 <span class="sub">点一台，下面的进程 / 世界 / 命令 / 准入就全是它的</span></h3>
-    <div class="srv-chips" id="srvChips">
-      ${list.map(chipOf).join('') || '<span class="mini muted">还没有服务器</span>'}
-    </div>
+  </div>` + _entryCard) + (allWorldsPage ? `
+  <div class="card" id="srvOverviewCard" data-c-col-ready="1">
+    <h3><span class="dot"></span>全部世界 <span class="sub">按云服务器分组 · 点卡片展开操作</span>
+      <span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+      <button class="btn small ghost" id="srvOverviewRefresh" type="button">刷新总览</button>
+      <button class="btn small ghost" id="srvOverviewToggle" type="button" aria-expanded="true">收起</button></span></h3>
+    <div class="search-row" id="ovSearchRow" style="margin-bottom:10px"><input id="ovSearch" placeholder="搜世界名 / 云服务器 / 状态" autocomplete="off" /></div><div class="ov-grid" id="srvOverview"><div class="mini muted">读取中…</div></div>
     <div class="btn-row" style="margin-top:12px">
-      <button class="btn small primary" id="srvAdd" type="button">+ 新建实例</button>
-      ${list.length > 1 ? '<button class="btn small ghost" id="srvDel" type="button">删掉当前这台</button>' : ''}
+      <button class="btn small ghost" id="srvAdd" type="button">添加已有服务器</button>
+      ${list.length > 1 ? '<button class="btn small ghost" id="srvDel" type="button">移除当前登记</button>' : ''}
       <button class="btn small ghost" id="srvReload" type="button">刷新状态</button>
-      <button class="btn small ghost" id="srvLibLink" type="button">服务器库 →</button>
+      <button class="btn small ghost" id="srvLibLink" type="button">TShock 版本 →</button>
     </div>
     <div class="wiz hide" id="srvWizard">
       <div class="wiz-head">
         <span class="wiz-step" data-step="1">1 选类型</span>
         <span class="wiz-step" data-step="2">2 选目录</span>
-        <span class="wiz-step" data-step="3">3 起实例</span>
+        <span class="wiz-step" data-step="3">3 填名字</span>
         <span class="wiz-kind" id="wizKindLabel">TShock</span>
       </div>
       <div class="wiz-pane" data-pane="1">
@@ -4074,6 +3883,8 @@ async function renderConsole(view) {
           <button class="btn primary" type="button" data-wtype="vanilla">原版服务端</button>
         </div>
         <div class="note">TShock 带权限 / 插件 / REST；原版是官方服务端。选完好进第 2 步挑版本。</div>
+        <label class="field"><span>这个世界建在哪台服务器上</span><select id="wizTarget"><option value="">本机（面板这台机器上有服务端才选）</option></select></label>
+        <div class="mini muted" id="wizTargetNote">选远程机器时，世界会建到那台机器并自动绑定，之后能在总览里远程启停。</div>
       </div>
       <div class="wiz-pane hide" data-pane="2">
         <div class="search-row">
@@ -4084,11 +3895,11 @@ async function renderConsole(view) {
           <button class="btn small ghost" id="wizTo3" type="button">下一步</button>
         </div>
         <div class="mini" id="wizCheckOut"></div>
-        <div class="note">选完目录会自动体检；已导入的版本可以在「服务器库」里看。</div>
+        <div class="note">选完目录会自动体检；已导入的版本可以在「TShock 版本」里看。</div>
       </div>
       <div class="wiz-pane hide" data-pane="3">
         <div class="search-row">
-          <input id="wizName" placeholder="实例名字，例如 二服" autocomplete="off" />
+          <input id="wizName" placeholder="世界名字，例如 二服" autocomplete="off" />
           <input id="wizPort" placeholder="游戏端口（留空自动分配）" autocomplete="off" />
         </div>
         <div class="search-row">
@@ -4100,9 +3911,9 @@ async function renderConsole(view) {
           <input id="wizPassword" type="password" placeholder="进服密码（留空 = 不设）" autocomplete="new-password" />
         </div>
         <div class="mini muted" id="wizSummary"></div>
-        <div class="note" style="margin:6px 0">每个实例的世界单独保存；留空会自动建独立目录，不会和别的实例共用地图。</div>
+        <div class="note" style="margin:6px 0">这里只是把已有服务器登记进面板看状态。新建世界去「创造世界」栏目选云服务器建，不用先建一个没世界的空壳。</div>
         <div class="btn-row">
-          <button class="btn primary" id="wizCreate" type="button">创建实例</button>
+          <button class="btn primary" id="wizCreate" type="button">登记这台服务器</button>
           <button class="btn ghost small" id="wizCancel" type="button">取消</button>
         </div>
       </div>
@@ -4111,27 +3922,43 @@ async function renderConsole(view) {
       <div class="netbar-head" role="button" tabindex="0" title="点一下收起 / 展开">
         <span class="netbar-chev" aria-hidden="true">▾</span>
         <b>能不能联机</b>
+        <span class="mini muted" id="netTarget"></span>
         <span class="netbar-sum" id="netSum">检查中…</span>
         <span class="netbar-acts">
           <button class="btn small ghost" id="netRefresh" type="button">重新检查</button>
           <button class="btn small ghost" id="netToggle" type="button" aria-expanded="${netCollapsed() ? 'false' : 'true'}">${netCollapsed() ? '展开' : '收起'}</button>
         </span>
       </div>
-      <div class="netbar-body" id="netBody"><div class="mini muted">正在看端口和防火墙…</div></div>
+      <div class="netbar-body">
+        <label class="field" style="margin-bottom:8px"><span>检测哪台服务器</span><select id="netServerPick">${list.map((x) => `<option value="${esc(x.id)}"${active && x.id === active.id ? ' selected' : ''}>${esc(x.name || x.id)}${x.machine ? ' · ' + esc(x.machine) : ''}</option>`).join('')}</select></label>
+        <div id="netBody"><div class="mini muted">检查中…</div></div>
+      </div>
     </div>
-  </div>
-  <div class="card" id="srvOverviewCard">
-    <h3><span class="dot"></span>全部服务器 <span class="sub">每台在哪台机器、跑的什么世界、谁在线、有哪些账号</span>
-      <span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
-      <button class="btn small ghost" id="srvOverviewRefresh" type="button">刷新总览</button>
-      <button class="btn small ghost" id="srvOverviewToggle" type="button" aria-expanded="true">收起</button></span></h3>
-    <div class="ov-grid" id="srvOverview"><div class="mini muted">读取中…</div></div>
-  </div>
-  <div id="consoleBody"></div>`;
+  </div>` : '') + (allWorldsPage ? '' : `<div id="consoleBody"></div>`);
 
-  const _copyBtn = $('#copyGameAddr', view);
-  if (_copyBtn) _copyBtn.addEventListener('click', async () => {
-    const addr = _host + ':' + _port;
+  const _heroMain = $('#heroMainBtn', view);
+  if (_heroMain) _heroMain.addEventListener('click', async () => {
+    if (!active || _heroMain.disabled) return;
+    const action = _heroMain.dataset.heroAction;
+    // 启动不确认，停止才确认
+    if (action === 'stop') {
+      const ok = await confirmDialog({ title: `停止「${active.name || active.id}」？`, body: '会先广播并存档，再停止这个世界。正在玩的玩家会被断开。', okText: '停止', danger: true});
+      if (!ok) return;
+    }
+    _heroMain.disabled = true;
+    let r = await api('/api/servers/instance-action', { body: { id: active.id, action}});
+    if (!r.ok && r.data && r.data.needConfirm) {
+      const ok2 = await confirmDialog({ title: '还有人在线', body: esc(r.error || ''), okText: '还是停止', danger: true});
+      if (ok2) r = await api('/api/servers/instance-action', { body: { id: active.id, action, confirmPlayers: true}});
+    }
+    _heroMain.disabled = false;
+    if (!r.ok) return toast(action === 'start'? '开启失败': '停止失败', r.error || '', 'err');
+    toast(action === 'start'? '已发送开启': '已停止', r.note || '');
+    setTimeout(() => render(), 3000);
+  });
+const _copyBtn = $('#copyGameAddr', view);
+if (_copyBtn) _copyBtn.addEventListener('click', async () => {
+  const addr = ((active && active.publicHost) || _host) + ':' + ((active && active.publicPort) || _port);
     const ok = await copyText(addr);
     toast(ok ? '已复制游戏地址' : '复制被浏览器挡了', addr, ok ? '' : 'err');
   });
@@ -4152,6 +3979,71 @@ async function renderConsole(view) {
     });
     anchor.insertAdjacentElement('afterend', b);
   }).catch(() => {});
+  $$('[data-copy-addr]', view).forEach((b) => b.addEventListener('click', async () => { const ok = await copyText(b.dataset.copyAddr); toast(ok ? '已复制地址' : '复制被浏览器挡了', b.dataset.copyAddr, ok ? '' : 'err'); }));
+  const _bcSend = $('#bcSend', view);
+  if (_bcSend) _bcSend.addEventListener('click', async () => {
+    const msg = ($('#bcMsg', view) || {}).value || '';
+    const ids = $$('[data-bc-world]:checked', view).map((c) => c.dataset.bcWorld);
+    if (!msg.trim()) return toast('先填内容', '广播内容不能为空', 'err');
+    if (!ids.length) return toast('没勾世界', '先勾选要广播的世界', 'err');
+    _bcSend.disabled = true;
+    const rs = await Promise.all(ids.map(async (id) => { const r = await api('/api/servers/instance-action', { body: { id, action: 'broadcast', msg } }); return { id, ok: !!r.ok, error: r.error || '' }; }));
+    _bcSend.disabled = false;
+    const okN = rs.filter((r) => r.ok).length;
+    const fail = rs.filter((r) => !r.ok).map((r) => (list.find((x) => x.id === r.id) || {}).name || r.id).join('、');
+    const res = $('#bcResult', view); if (res) res.textContent = `已发到 ${okN}/${ids.length} 个世界` + (fail ? `；失败：${fail}` : '');
+    toast(okN ? '广播已发' : '广播失败', `${okN}/${ids.length} 个世界`, okN ? '' : 'err');
+  });
+  const _heroSwitch = $('#heroWorldSwitch', view);
+  if (_heroSwitch) {
+    const trigger = $('.world-switch-trigger', _heroSwitch);
+    const menu = $('.world-switch-menu', _heroSwitch);
+    const options = $$('.ws-option', _heroSwitch);
+    const setOpen = (open, focusCurrent) => {
+      menu.classList.toggle('hide', !open);
+      _heroSwitch.classList.toggle('is-open', open);
+      trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open && focusCurrent) (options.find((o) => o.classList.contains('is-current')) || options[0] || trigger).focus();
+    };
+    const onDocPointer = (e) => {
+      if (!document.body.contains(_heroSwitch)) { document.removeEventListener('pointerdown', onDocPointer); return; }
+      if (!_heroSwitch.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDocPointer);
+    trigger.addEventListener('click', () => setOpen(menu.classList.contains('hide')));
+    trigger.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setOpen(true, true); }
+      if (e.key === 'Escape') setOpen(false);
+    });
+    menu.addEventListener('keydown', (e) => {
+      const idx = options.indexOf(document.activeElement);
+      if (e.key === 'Escape') { e.preventDefault(); setOpen(false); trigger.focus(); }
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const next = e.key === 'ArrowDown' ? Math.min(options.length - 1, idx + 1) : Math.max(0, idx - 1);
+        if (options[next]) options[next].focus();
+      } else if (e.key === 'Home') { e.preventDefault(); if (options[0]) options[0].focus(); }
+      else if (e.key === 'End') { e.preventDefault(); if (options.length) options[options.length - 1].focus(); }
+      else if (e.key === 'Tab') setOpen(false);
+    });
+    options.forEach((option) => option.addEventListener('click', async () => {
+      const id = option.dataset.worldId;
+      if (active && id === active.id) { setOpen(false); trigger.focus(); return; }
+      trigger.disabled = true;
+      options.forEach((o) => { o.disabled = true; });
+      option.classList.add('is-switching');
+      const r = await api('/api/servers/active', { body: { id } });
+      if (!r.ok) {
+        trigger.disabled = false;
+        options.forEach((o) => { o.disabled = false; });
+        option.classList.remove('is-switching');
+        return toast('切不过去', r.error, 'err');
+      }
+      document.removeEventListener('pointerdown', onDocPointer);
+      await reloadInfo();
+      render();
+    }));
+  }
   $$('[data-go]', view).forEach((b) => b.addEventListener('click', () => { location.hash = '#/' + b.dataset.go; }));
 
   const reloadInfo = async () => {
@@ -4167,11 +4059,14 @@ async function renderConsole(view) {
   /* 收起状态记本地：整卡 plaza.ovCardCollapsed，每台 plaza.ovItemCollapsed（JSON 对象，1=收起 0=展开；
      没记过的默认收起，只留一行状态，点标题行展开看玩家/账号/启停按钮） */
   const ovItemState = () => { try { return JSON.parse(localStorage.getItem('plaza.ovItemCollapsed') || '{}') || {}; } catch { return {}; } };
-  const ovCardCollapsed = () => { try { return localStorage.getItem('plaza.ovCardCollapsed') === '1'; } catch { return false; } };
+  const ovCardCollapsed = () => { try { return localStorage.getItem('plaza.ovCardCollapsed2') === '1'; } catch { return true; } };
   const applyOvCard = () => {
     const grid = $('#srvOverview', view); const btn = $('#srvOverviewToggle', view);
+    const picker = $('#ovPicker', view);
     const col = ovCardCollapsed();
     if (grid) grid.style.display = col ? 'none' : '';
+    if (picker) picker.style.display = col ? 'none' : '';
+    const sr = $('#ovSearchRow', view); if (sr) sr.style.display = col ? 'none' : '';
     if (btn) { btn.textContent = col ? '展开' : '收起'; btn.setAttribute('aria-expanded', col ? 'false' : 'true'); }
   };
   const loadOverview = async (fresh) => {
@@ -4183,35 +4078,103 @@ async function renderConsole(view) {
       if (!r.ok) { box.innerHTML = `<div class="mini muted">${esc(r.error || '总览读取失败')}</div>`; return; }
       const items = (r.data && r.data.servers) || [];
       const itemState = ovItemState();
-      box.innerHTML = items.map((s) => {
+      // 按云服务器分组（保持首次出现顺序），同机世界排在一起，组标题只出现一次
+      const _machines = [...new Set(items.map((x) => x.machine || '本机'))];
+      const _grouped = _machines.map((m) => ({ machine: m, worlds: items.filter((x) => (x.machine || '本机') === m) }));
+      let _seq = 0;
+      const _card = (s) => {
+        const idx = _seq++;
         const collapsed = itemState[s.id] !== 0;
         const players = (s.players || []).map((p) => esc(p.nickname || p.username)).filter(Boolean).join('、');
         const accounts = (s.accounts || []).map((a) => esc(a.name) + (a.group && a.group !== 'default' ? `（${esc(a.group)}）` : '')).join('、');
-        const ctl = s.canRemoteControl
-          ? (s.state === 'running' || s.state === 'starting'
-            ? `<button class="btn small ghost" data-ov-stop="${esc(s.id)}" type="button">停止这个世界</button>`
-            : `<button class="btn small primary" data-ov-start="${esc(s.id)}" type="button">启动这个世界</button>`)
-          : (s.controlNote ? `<span class="mini muted">${esc(s.controlNote)}</span>` : '');
-        return `<div class="ov-card${collapsed ? ' is-collapsed' : ''}" data-ov-card="${esc(s.id)}">
-          <div class="ov-head" data-ov-toggle="${esc(s.id)}" role="button" tabindex="0" title="点一下收起 / 展开" aria-expanded="${collapsed ? 'false' : 'true'}"><span class="ov-chev" aria-hidden="true">▾</span><b>${esc(s.name)}</b><span class="tag ${s.state === 'running' ? 'green' : s.state === 'stopped' ? 'red' : ''}">${esc(ovStateText[s.state] || s.state)}</span><span class="mini muted ov-sum">${s.machine ? esc(s.machine) + ' · ' : ''}${s.world ? esc(s.world) + ' · ' : ''}${s.playercount != null ? `在线 ${esc(String(s.playercount))} / ${esc(String(s.maxplayers || '?'))}` : '在线人数读不到'}</span></div>
-          <div class="ov-body">
-          <div class="mini">在线玩家：${players || '无'}</div>
-          <div class="mini muted">账号/角色：${accounts || '读不到（世界没在跑时看不了）'}</div>
-          ${ctl ? `<div class="btn-row" style="margin-top:6px">${ctl}</div>` : ''}
+        const running = s.state === 'running' || s.state === 'starting';
+        const canCtl = s.canRemoteControl || !s.remote;
+        const rowBtn = canCtl
+          ? (running
+            ? `<button class="ov-btn" data-ov-stop="${esc(s.id)}" type="button">停止</button>`
+            : `<button class="ov-btn is-start" data-ov-start="${esc(s.id)}" type="button">启动</button>`)
+          : '';
+        const ctl = canCtl && running
+          ? `<button class="btn small ghost" data-ov-act="restart" data-ov-id="${esc(s.id)}" type="button">重启这个世界</button>`
+          : (canCtl ? '<span class="mini muted">世界没在跑，点右边「启动」开启</span>' : `<span class="mini muted">${esc(s.controlNote || '还没配好远程启动，只能看状态和玩家')}</span>`);
+        const playerOpts = (s.players || []).map((p) => `<option value="${esc(p.nickname || p.username)}">${esc(p.nickname || p.username)}</option>`).join('');
+        const fullCtl = running ? `
+          <div class="search-row" style="margin-top:8px"><input data-ov-msg="${esc(s.id)}" placeholder="广播一句话给这个世界的玩家" autocomplete="off" /><button class="btn small" data-ov-act="broadcast" data-ov-id="${esc(s.id)}" type="button">广播</button><button class="btn small ghost" data-ov-act="save" data-ov-id="${esc(s.id)}" type="button">存档</button></div>
+          <div class="mini muted" style="margin-top:6px">发命令去「世界管理」命令框（全站只留一个，避免发错世界）</div>
+          ${playerOpts ? `<div class="search-row" style="margin-top:6px"><select data-ov-player="${esc(s.id)}">${playerOpts}</select><button class="btn small ghost" data-ov-act="kick" data-ov-id="${esc(s.id)}" type="button">踢出</button><button class="btn small ghost" data-ov-act="ban" data-ov-id="${esc(s.id)}" type="button">封禁</button></div>` : '<div class="mini muted" style="margin-top:6px">没有在线玩家，踢人/封禁暂时用不上</div>'}` : '<div class="mini muted" style="margin-top:6px">世界没在跑，广播、存档、命令、踢人这些要等它启动后才能用</div>';
+        const isCur = active && s.id === active.id;
+        const meta = [s.world && !(s.name || '').includes(s.world) ? esc(s.world) : '', s.playercount != null ? `在线 ${esc(String(s.playercount))} / ${esc(String(s.maxplayers || '?'))}` : '在线人数读不到'].filter(Boolean).join(' · ');
+        return `<article class="ov-card c${idx % 6}${collapsed ? ' is-collapsed' : ''}${isCur ? ' is-current' : ''}" data-ov-card="${esc(s.id)}">
+          <div class="ov-head" data-ov-toggle="${esc(s.id)}" role="button" tabindex="0" title="点一下收起 / 展开" aria-expanded="${collapsed ? 'false' : 'true'}">
+            <span class="ov-badge">${String(idx + 1).padStart(2, '0')}<i class="${running ? 'on' : ''}"></i></span>
+            <span class="ov-main">
+              <span class="ov-title"><b>${esc(s.name)}</b></span>
+              <span class="ov-meta">${isCur ? '<span class="ov-cur">当前世界</span>' : ''}<span>${meta}</span></span>
+            </span>
+            <span class="ov-side">
+              <span class="ov-state${running ? ' is-on' : ''}"><i></i>${esc(ovStateText[s.state] || s.state)}</span>
+              <span class="ov-acts">${rowBtn}<span class="ov-chev" aria-hidden="true">▾</span></span>
+            </span>
           </div>
-        </div>`;
+          <div class="ov-body">
+            <div class="mini">在线玩家：${players || '无'}</div>
+            <div class="mini muted">账号/角色：${accounts || '读不到（世界没在跑时看不了）'}</div>
+            <div class="btn-row" style="margin-top:6px">${ctl}</div>${fullCtl}
+          </div>
+        </article>`;
+      };
+      box.innerHTML = _grouped.map((g) => {
+        const runN = g.worlds.filter((x) => x.state === 'running' || x.state === 'starting').length;
+        return `<section class="ov-section">
+          <header class="ov-sec-head"><b>${esc(g.machine)}</b><span>${g.worlds.length} 个世界${runN ? ` · ${runN} 个运行中` : ''}</span></header>
+          <div class="ov-cards">${g.worlds.map(_card).join('')}</div>
+        </section>`;
       }).join('') || '<div class="mini muted">还没有服务器</div>';
+      const picker = $('#ovPicker', view);
+      if (picker && items.length) {
+        const machines = [...new Set(items.map((x) => x.machine || '本机'))];
+        const prevM = picker.dataset.machine || machines[0];
+        picker.innerHTML = `<select id="ovPickMachine">${machines.map((m) => `<option value="${esc(m)}"${m === prevM ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select><select id="ovPickWorld"></select><button class="btn small primary" id="ovPickStart" type="button">开启这个世界</button><span class="mini muted" id="ovPickNote"></span>`;
+        const fillWorlds = () => {
+          const m = $('#ovPickMachine', view).value;
+          picker.dataset.machine = m;
+          const ws = items.filter((x) => (x.machine || '本机') === m);
+          $('#ovPickWorld', view).innerHTML = ws.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}${x.world ? ' · ' + esc(x.world) : ''}${x.state === 'running' || x.state === 'starting' ? '（运行中）' : ''}</option>`).join('');
+          const cur = ws.find((x) => x.id === $('#ovPickWorld', view).value) || ws[0];
+          const btn = $('#ovPickStart', view); const note = $('#ovPickNote', view);
+          const isRun = cur && (cur.state === 'running' || cur.state === 'starting');
+          const can = cur && (cur.canRemoteControl || !cur.remote);
+          btn.disabled = !cur || isRun || !can;
+          btn.textContent = isRun ? '已经在运行' : '开启这个世界';
+          note.textContent = !cur ? '' : isRun ? '这个世界已经开着，不用重复开' : can ? '' : '这台还没配好远程启动，只能看状态';
+        };
+        $('#ovPickMachine', view).addEventListener('change', fillWorlds);
+        $('#ovPickWorld', view).addEventListener('change', fillWorlds);
+        $('#ovPickStart', view).addEventListener('click', () => {
+          const sid = $('#ovPickWorld', view).value;
+          const b = view.querySelector(`[data-ov-start="${CSS.escape(sid)}"]`);
+          if (b) b.click();
+        });
+        fillWorlds();
+      }
+
     } catch {
-      if (document.body.contains(view)) box.innerHTML = '<div class="mini muted">总览读取失败</div>';
+      if (document.body.contains(view)) box.innerHTML = `<div class="mini muted">总览读取失败：网络或面板异常，点刷新重试</div>`;
     }
   };
   loadOverview(false);
   applyOvCard();
   const ovRefreshBtn = $('#srvOverviewRefresh', view);
   if (ovRefreshBtn) ovRefreshBtn.addEventListener('click', () => loadOverview(true));
+  const ovSearch = $('#ovSearch', view);
+  if (ovSearch) ovSearch.addEventListener('input', () => {
+    const q = ovSearch.value.trim().toLowerCase();
+    $$('[data-ov-card]', view).forEach((c) => { c.style.display = !q || c.textContent.toLowerCase().includes(q) ? '' : 'none'; });
+    $$('.ov-section', view).forEach((sec) => { const any = $$('[data-ov-card]', sec).some((c) => c.style.display !== 'none'); sec.style.display = any ? '' : 'none'; });
+  });
   const ovToggleBtn = $('#srvOverviewToggle', view);
   if (ovToggleBtn) ovToggleBtn.addEventListener('click', () => {
-    try { localStorage.setItem('plaza.ovCardCollapsed', ovCardCollapsed() ? '0' : '1'); } catch {}
+    try { localStorage.setItem('plaza.ovCardCollapsed2', ovCardCollapsed() ? '0' : '1'); } catch {}
     applyOvCard();
   });
 
@@ -4227,7 +4190,9 @@ async function renderConsole(view) {
     const body = $('#netBody');
     if (!body) return;
     try {
-      const qs = active && active.id ? '?id=' + encodeURIComponent(active.id) : '';
+      const pick = $('#netServerPick', view);
+      const pickId = (pick && pick.value) || (active && active.id) || '';
+      const qs = pickId ? '?id=' + encodeURIComponent(pickId) : '';
       const r = await api('/api/net/check' + qs);
       if (!document.body.contains(view)) return;
       if (!r.ok) {
@@ -4248,27 +4213,35 @@ async function renderConsole(view) {
     const warns = todo.filter((t) => t.level === 'warn');
     const sum = $('#netSum');
     if (sum) {
-      sum.textContent = warns.length ? `${warns.length} 件事要处理一下` : '看起来能连';
+      sum.textContent = warns.length ? `${warns.length} 件事要处理` : '能连';
       sum.className = 'netbar-sum ' + (warns.length ? 'warn' : 'ok');
     }
     const body = $('#netBody');
     if (!body) return;
 
+    const target = d.target || {};
+    const targetEl = $('#netTarget', view);
+    if (targetEl) targetEl.textContent = target.name ? `· ${target.machine || '本机'} · ${target.name}` : '';
     const whatOf = (p) =>
-      p.kind === 'panel' ? '面板网页（手机 / 别的电脑打开）' : p.kind === 'rest' ? 'REST（面板管服务器用，朋友不用管）' : '游戏（朋友进服）';
+      p.kind === 'panel' ? (target.panelLocalOnly ? '面板网页（走域名 443 打开）' : '面板网页') : p.kind === 'rest' ? 'REST（面板自用）' : '游戏（朋友进服）';
     const rows = ports
       .map((p) => {
         const isRest = p.kind === 'rest';
         const fw = p.firewall || {};
+        const isPanelLocal = p.kind === 'panel' && target.panelLocalOnly;
         const fwText = isRest
-          ? '<span class="pill ok">本机自用，不用放行</span>'
-          : fw.allowed === true
-            ? '<span class="pill ok">防火墙已放行</span>'
-            : fw.allowed === false
-              ? '<span class="pill bad">防火墙拦着</span>'
-              : '<span class="pill warn">防火墙没放行</span>';
-        const listenText = p.listening ? '<span class="pill ok">端口在听</span>' : '<span class="pill">端口没听</span>';
-        const needOpen = !isRest && fw.allowed !== true;
+          ? '<span class="pill ok">不用放行</span>'
+          : isPanelLocal
+            ? '<span class="pill ok">本机专用，故意不放行</span>'
+            : d.remote
+              ? '<span class="pill">那台的防火墙看不到</span>'
+              : fw.allowed === true
+                ? '<span class="pill ok">已放行</span>'
+                : fw.allowed === false
+                  ? '<span class="pill bad">被防火墙拦</span>'
+                  : '<span class="pill warn">未放行</span>';
+        const listenText = p.listening ? '<span class="pill ok">在听</span>' : '<span class="pill">没在听</span>';
+        const needOpen = !isRest && !isPanelLocal && !d.remote && fw.allowed !== true;
         return `<div class="net-row">
           <span class="net-what">${esc(whatOf(p))}</span>
           <span class="net-port mono">${p.port}</span>
@@ -4281,7 +4254,7 @@ async function renderConsole(view) {
     const lan = d.lan || {};
     const best = lan.best || null;
     const gamePort = (ports.find((p) => p.kind === 'game') || {}).port || 0;
-    const pubHost = gameHost();
+    const pubHost = d.remote ? (target.publicHost || '') : gameHost();
     const pubIp = d.publicIp || '';
     // 有公网地址（域名 / 公网 IP）时，朋友要填的是公网地址，不是 172.x 内网 IP
     const publicGame = (pubHost || pubIp) ? `${pubHost || pubIp}:${gamePort}` : '';
@@ -4297,34 +4270,32 @@ async function renderConsole(view) {
 
     body.innerHTML = `
       ${rows}
-      ${pubIp ? `<div class="net-addr">这台服务器的公网 IP：<b class="mono">${esc(pubIp)}</b><button class="btn small ghost" type="button" data-nettext="${esc(pubIp)}" data-netlabel="公网 IP">复制 IP</button></div>` : ''}
-      ${publicGame ? `<div class="net-addr">朋友在游戏里填：<b class="mono">${esc(publicGame)}</b><button class="btn small ghost" type="button" data-nettext="${esc(publicGame)}" data-netlabel="游戏地址">复制游戏地址</button>${pubHost && pubIp ? `<span class="mini muted">也可以直连 IP：${esc(pubIp + ':' + gamePort)}</span>` : ''}</div>` : gameAddr ? `<div class="net-addr">朋友在游戏里填：<b class="mono">${esc(gameAddr)}</b><button class="btn small ghost" type="button" data-nettext="${esc(gameAddr)}" data-netlabel="游戏地址">复制地址</button><span class="mini muted">（同一个 WiFi / 同一个路由器下）</span></div>` : ''}
+      <div class="mini muted" style="margin-bottom:6px">检查的是${target.remote ? `远程服务器「${esc(target.machine || '')}」上的「${esc(target.name || '')}」` : `面板所在机器「${esc(target.machine || '本机')}」上的「${esc(target.name || '')}」`}</div>
+      ${publicGame ? `<div class="net-addr">朋友填：<b class="mono">${esc(publicGame)}</b><button class="btn small ghost" type="button" data-nettext="${esc(publicGame)}" data-netlabel="游戏地址">复制</button>${pubHost && pubIp ? `<span class="mini muted">直连 IP：${esc(pubIp + ':' + gamePort)}</span>` : ''}</div>` : gameAddr ? `<div class="net-addr">朋友填：<b class="mono">${esc(gameAddr)}</b><button class="btn small ghost" type="button" data-nettext="${esc(gameAddr)}" data-netlabel="游戏地址">复制</button><span class="mini muted">（同 WiFi）</span></div>` : d.remote ? '<div class="mini muted">这个世界没登记公网地址，朋友只能传送进，或在设置里补公网地址</div>' : ''}
       ${todoHTML}
       ${
         manual.length
-          ? `<details class="net-cmd"><summary>手动放行命令（面板没权限时会用到）</summary>
+          ? `<details class="net-cmd"><summary>手动放行命令</summary>
                ${manual
                  .map(
                    (c) =>
                      `<div class="net-cmd-row"><code>${esc(c)}</code><button class="btn small ghost" type="button" data-netcopy="${esc(c)}">复制</button></div>`
                  )
                  .join('')}
-               <div class="mini muted">Windows：开始菜单搜「PowerShell」→ 右键「以管理员身份运行」→ 粘进去回车。Linux：直接 sudo 跑。</div>
+               <div class="mini muted">Windows 用管理员 PowerShell 跑，Linux 用 sudo 跑。</div>
              </details>`
           : ''
       }
-      <div class="mini muted" style="margin-top:6px">${
-        d.cloud && d.cloud.id
-          ? `这台是 ${esc(d.cloud.name)}：本机防火墙放行完，还得去云控制台按上面的端口开安全组，不然外面照样连不进来。`
-          : '同一个 WiFi / 同一个路由器下的朋友，按上面的地址直接进；外网联机还要在路由器上做端口映射。'
-      }</div>`;
+      ${!publicGame && !d.remote ? '<div class="mini muted" style="margin-top:6px">同 WiFi 直接填上面地址；外网还要路由器端口映射。</div>' : ''}`;
 
     if (afterStart && warns.length) {
-      toast('服务器起来了，但外面还连不进来', '看「能不能联机」这条：端口没放行的话点一下「放行这个端口」', 'err');
+      toast('外面还连不进来', '看「能不能联机」：点「放行这个端口」', 'err');
     }
   };
 
   window.__plazaNetCheck = (afterStart) => loadNet(!!afterStart);
+  const netPick = $('#netServerPick', view);
+  if (netPick) netPick.addEventListener('change', () => { const b = $('#netBody', view); if (b) b.innerHTML = '<div class="mini muted">检查中…</div>'; loadNet(false); });
   view.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const head = e.target && e.target.closest && e.target.closest('.netbar-head');
@@ -4445,24 +4416,82 @@ async function renderConsole(view) {
     if (ovStart || ovStop) {
       const btn = ovStart || ovStop;
       const sid = btn.dataset.ovStart || btn.dataset.ovStop;
-      const action = ovStart ? 'start' : 'stop';
-      const ok = await confirmDialog({
-        title: action === 'start' ? '启动这个世界？' : '停止这个世界？',
-        body: action === 'start' ? '会在它所在的机器上把世界拉起来，加载要一会儿。' : '会先广播并存档，再停止这个世界。正在玩的玩家会被断开。',
-        okText: action === 'start' ? '启动' : '停止',
-        danger: action === 'stop',
-      });
-      if (!ok) return;
+      const action = ovStart? 'start': 'stop';
+      // 启动不确认，停止才确认
+      if (action === 'stop') {
+const ok = await confirmDialog({
+  title: '停止这个世界？',
+  body: '会先广播并存档，再停止这个世界。正在玩的玩家会被断开。',
+  okText: '停止',
+  danger: true,
+});
+if (!ok) return;
+}
       btn.disabled = true;
-      let r = await api('/api/servers/remote-control', { body: { id: sid, action } });
+      let r = await api('/api/servers/instance-action', { body: { id: sid, action } });
       if (!r.ok && r.data && r.data.needConfirm) {
         const ok2 = await confirmDialog({ title: '还有人在线', body: esc(r.error || ''), okText: '还是停止', danger: true });
-        if (ok2) r = await api('/api/servers/remote-control', { body: { id: sid, action, confirmPlayers: true } });
+        if (ok2) r = await api('/api/servers/instance-action', { body: { id: sid, action, confirmPlayers: true } });
       }
       btn.disabled = false;
       if (!r.ok) return toast(action === 'start' ? '启动失败' : '停止失败', r.error || '', 'err');
       toast(action === 'start' ? '已发送启动' : '已停止', r.note || '');
       setTimeout(() => loadOverview(true), 3000);
+      return;
+    }
+
+    const ovAct = e.target.closest('[data-ov-act]');
+    if (ovAct) {
+      const sid = ovAct.dataset.ovId; const act = ovAct.dataset.ovAct;
+      const body = { id: sid, action: act };
+      if (act === 'broadcast') body.msg = (view.querySelector(`[data-ov-msg="${CSS.escape(sid)}"]`) || {}).value || '';
+      if (act === 'cmd') body.cmd = (view.querySelector(`[data-ov-cmd="${CSS.escape(sid)}"]`) || {}).value || '';
+      if (act === 'kick' || act === 'ban') body.player = (view.querySelector(`[data-ov-player="${CSS.escape(sid)}"]`) || {}).value || '';
+      if ((act === 'broadcast' && !body.msg.trim()) || (act === 'cmd' && !body.cmd.trim())) return toast('先填内容', act === 'broadcast' ? '广播内容不能为空' : '命令不能为空', 'err');
+      if (['restart', 'kick', 'ban'].includes(act)) {
+        const ok = await confirmDialog({ title: act === 'restart' ? '重启这个世界？' : act === 'kick' ? '踢出这个玩家？' : '封禁这个玩家？', body: act === 'restart' ? '会先存档停止，再重新启动这个世界。' : '操作会立刻发到这个世界。', okText: '确定', danger: act !== 'restart' });
+        if (!ok) return;
+      }
+      ovAct.disabled = true;
+      let r = await api('/api/servers/instance-action', { body });
+      if (!r.ok && r.data && r.data.needConfirm) {
+        const ok2 = await confirmDialog({ title: '还有人在线', body: esc(r.error || ''), okText: '还是重启', danger: true });
+        if (ok2) r = await api('/api/servers/instance-action', { body: { ...body, confirmPlayers: true } });
+      }
+      ovAct.disabled = false;
+      if (!r.ok) return toast('没成功', r.error || '', 'err');
+      toast('好了', r.note || '已执行');
+      setTimeout(() => loadOverview(true), 2500);
+      return;
+    }
+    const srvJump = e.target.closest('[data-srv-jump]');
+    if (srvJump) {
+      const sid = srvJump.dataset.srvJump;
+      try { localStorage.setItem('plaza.ovCardCollapsed2', '0'); } catch {}
+      applyOvCard();
+      const go = (tries) => {
+        const card = view.querySelector(`[data-ov-card="${CSS.escape(sid)}"]`);
+        if (!card) {
+          if (tries > 0) return setTimeout(() => go(tries - 1), 300);
+          const ov = $('#srvOverviewCard', view);
+          if (ov) ov.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+        card.classList.remove('is-collapsed');
+        const head = card.querySelector('[data-ov-toggle]');
+        if (head) head.setAttribute('aria-expanded', 'true');
+        try {
+          const st = ovItemState(); st[sid] = 0;
+          localStorage.setItem('plaza.ovItemCollapsed', JSON.stringify(st));
+        } catch {}
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const old = card.style.outline;
+        card.style.outline = '2px solid var(--accent, #f59e0b)';
+        setTimeout(() => { card.style.outline = old; }, 1800);
+        const act = card.querySelector('[data-ov-stop],[data-ov-start]');
+        if (act) setTimeout(() => act.focus({ preventScroll: true }), 450);
+      };
+      go(10);
       return;
     }
     const srvStop = e.target.closest('[data-srv-stop]');
@@ -4487,16 +4516,6 @@ async function renderConsole(view) {
       render();
       return;
     }
-    const chip = e.target.closest('[data-srv-id]');
-    if (chip) {
-      const id = chip.dataset.srvId;
-      if (active && id === active.id) return;
-      const r = await api('/api/servers/active', { body: { id } });
-      if (!r.ok) return toast('切不过去', r.error, 'err');
-      await reloadInfo();
-      render();
-      return;
-    }
     if (e.target.id === 'srvAdd') {
       const box = $('#srvWizard');
       if (!box) return;
@@ -4510,6 +4529,13 @@ async function renderConsole(view) {
         const out = $('#wizCheckOut');
         if (out) out.innerHTML = '';
         showPane(1);
+        api('/api/remote-machines').then((r) => {
+          const sel = $('#wizTarget', view); if (!sel || !r.ok) return;
+          const ms = (r.data && r.data.machines) || [];
+          sel.innerHTML = '<option value="">本机（面板这台机器上有服务端才选）</option>' + ms.filter((m) => !m.local).map((m) => `<option value="${esc(m.id)}">${esc(m.name)}（${esc(m.host || '还没填地址')}）</option>`).join('');
+          const note = $('#wizTargetNote', view);
+          if (note && !ms.some((m) => !m.local)) note.textContent = '还没有远程机器：先去设置 → 远程机器配 SSH 才能管远程；没配只能选当前机器。';
+        }).catch(() => {});
         requestAnimationFrame(() => box.scrollIntoView({ behavior: 'smooth', block: 'start' }));
       }
       return;
@@ -4541,6 +4567,13 @@ async function renderConsole(view) {
       return;
     }
     if (e.target.id === 'wizTo3') {
+      const targetId = (($('#wizTarget') || {}).value || '');
+      if (targetId) {
+        const sum = $('#wizSummary');
+        if (sum) sum.textContent = '建到选中的远程机器上，创建后自动绑定；端口留空就自动分配';
+        showPane(3);
+        return;
+      }
       const pass = await wizCheckOut();
       if (!pass) return toast('先过体检', '这个目录还不能起实例，按上面的红项修一下', 'err');
       const sum = $('#wizSummary');
@@ -4572,6 +4605,7 @@ async function renderConsole(view) {
         if (wiz.kind === 'vanilla') payload.port = p;
         else payload.serverPort = p;
       }
+      payload.remoteMachineId = (($('#wizTarget') || {}).value || '');
       const r = await api('/api/servers/add', { body: payload });
       if (!r.ok) return toast('建不出来', r.error, 'err');
       toast('实例建好了', `${r.data.id} · 端口 ${r.data.port}`);
@@ -4602,8 +4636,12 @@ async function renderConsole(view) {
 
   // 监听器先挂好，再渲染下半截：TShock 控制台要等 REST，慢的时候按钮不能跟着一起失灵
   const body = $('#consoleBody');
+  if (!body) { loadNet(false); return; }
   if (!active) {
     body.innerHTML = '<div class="empty">还没有配置服务器，点上面「新建实例」加一台。</div>';
+  } else if (active.remote) {
+    body.innerHTML = `<div class="card"><h3><span class="dot"></span>开启服务器 <span class="sub">选任意世界开启 · 人数和密码按世界保存</span></h3>${startServerCardHTML(list, active.id)}<div class="note" style="margin-top:10px">当前世界在别的云服务器上；建新世界去「创造世界」选那台云服务器，发命令去「世界管理」的命令框。</div><div class="btn-row" style="margin-top:10px"><a class="btn primary" href="#/createcmd">去「创造世界」</a><a class="btn ghost" href="#/world">去「世界管理」发命令</a></div></div>`;
+    bindStartServerCard(body, list, () => setTimeout(() => render(), 3000));
   } else if (active.type === 'vanilla') {
     await renderVanilla(body, { embedded: true });
   } else {
@@ -4885,7 +4923,284 @@ async function renderLibrary(view) {
   });
 }
 
+
+/* ------------------------------ 创造世界（独立栏目） ------------------------------
+   模型就三层：云服务器 → 它上面装的 TShock（一个 TShock 能同时跑多个世界）→ 世界。
+   这里只做一件事：选云服务器、看它的 TShock 版本、建世界（本机和远程都真建）。
+   命令框不在这里，统一在「世界管理」页，避免到处都是命令框发错服。 */
+function cleanWorldName(name) {
+  return String(name || '').replace(/（[^）]*）\s*$/, '').trim() || String(name || '');
+}
+async function renderCreateCmd(view) {
+  let list = [];
+  try {
+    const r = await api('/api/servers?versions=1');
+    if (r.ok && r.data) list = r.data.servers || [];
+  } catch {}
+  if (!list.length && S.info && S.info.servers) list = S.info.servers;
+  let remoteMachines = [];
+  try { const rm = await api('/api/remote-machines'); if (rm.ok && rm.data) remoteMachines = rm.data.machines || []; } catch {}
+  // 按云服务器分组：每台机器一个选项，版本取它上面任一世界问到的 TShock 版本
+  const machines = [];
+  for (const x of list) {
+    const key = x.remote ? (x.machine || '远程服务器') : (x.machine || '本机');
+    let m = machines.find((y) => y.key === key);
+    if (!m) { m = { key, worlds: [], version: '', rep: x }; machines.push(m); }
+    m.worlds.push(x);
+    if (!m.version && x.tshockVersion) m.version = x.tshockVersion;
+    if (x.running) m.rep = x;
+  }
+  // 面板单独部署时：远程机器可能还没建任何世界，也要列出来，引导先一键部署装 TShock
+  for (const rm of remoteMachines.filter((x) => !x.local)) {
+    if (!machines.some((m) => m.worlds.some((w) => w.remoteMachineId === rm.id) || m.key === rm.name)) {
+      machines.push({ key: rm.name || '远程机器', worlds: [], version: '', rep: null, noWorldYet: true });
+    }
+  }
+  const SEED_TYPES = ['常规', '蜜蜂之惧', '一醉方休', '十年庆典', '恒常之地', '勇者之地', '无机关', '再混合', '天顶剑', '天空之岛'];
+  const uniqueWorldName = (base) => {
+    const taken = new Set(list.map((x) => cleanWorldName(x.name || '').trim().toLowerCase()));
+    let name = String(base || 'Terraria').trim() || 'Terraria';
+    if (!taken.has(name.toLowerCase())) return name;
+    const stem = name.replace(/-\d+$/, '');
+    let n = 2;
+    while (taken.has((stem + '-' + n).toLowerCase())) n++;
+    return stem + '-' + n;
+  };
+  view.innerHTML = `
+  <div class="card" id="ccPicker">
+    <h3><span class="dot"></span>选云服务器 <span class="sub">一个 TShock 能同时跑多个世界，选哪台就在哪台上建</span></h3>
+    <div class="search-row">
+      <select id="ccMachine" title="选择云服务器">
+        ${machines.map((m, i) => `<option value="${i}">${esc(m.key)} · ${m.noWorldYet ? '还没装/没世界，先一键部署' : 'TShock ' + esc(m.version || '版本未知')}</option>`).join('') || '<option value="">（还没有服务器）</option>'}
+      </select>
+    </div>
+    <div class="mini muted" id="ccHint" style="margin-top:6px"></div>
+  </div>
+
+  <div class="card" id="createWorldCard">
+    <h3><span class="dot"></span>创造世界 <span class="sub">用上面这台的 TShock 生成，不停正在跑的世界</span></h3>
+    <div class="world-form">
+      <div class="search-row">
+        <select id="ccSize" title="大小"><option value="1">小世界</option><option value="2" selected>中世界</option><option value="3">大世界</option></select>
+        <select id="ccDiff" title="难度"><option value="1" selected>经典</option><option value="2">专家</option><option value="3">大师</option><option value="4">旅行</option></select>
+        <select id="ccEvil" title="邪恶地形"><option value="2" selected>腐化</option><option value="3">猩红</option><option value="1">随机</option></select>
+      </div>
+ <div class="search-row">
+ <input id="ccName" value="${esc(uniqueWorldName('Terraria'))}" placeholder="世界名（撞名会自动加序号）" />
+<button class="btn primary" id="ccCreate" type="button">开始生成</button>
+</div>
+<div class="search-row">
+<label class="mini" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="ccStartAfter" checked /> 建好后开启服务器</label>
+<span class="mini muted" id="ccStartNote"></span>
+</div>
+<details style="margin-top:8px"><summary class="mini muted" style="cursor:pointer">高级：种子（不填就随机）</summary>
+<div class="search-row" style="margin-top:8px">
+<input id="ccSeed" placeholder="种子（留空随机）" />
+<select id="ccSeedType" title="世界种子类型">${SEED_TYPES.map((n, i) => `<option value="${i + 1}"${i === 0? ' selected': ''}>种子类型：${esc(n)}</option>`).join('')}</select>
+</div>
+</details>
+<div id="ccDone"></div>
+      <div class="note">生成很吃 CPU，中小世界一般 1–5 分钟，机器忙时会更久。建好后它会出现在总控制台的状态表里；发命令去「世界管理」页的命令框。</div>
+      <div class="console-out" id="ccOut" style="margin-top:10px"><div class="info">生成进度会打在这里。</div></div>
+    </div>
+  </div>
+`;
+
+  const sel = $('#ccMachine', view);
+  const curMachine = () => machines[Number(sel && sel.value || 0)] || machines[0] || null;
+  const write = (text, cls) => {
+    const box = $('#ccOut', view);
+    if (!box || !text) return;
+    const d = document.createElement('div'); d.className = cls || ''; d.textContent = text; box.appendChild(d);
+    while (box.childElementCount > 200) box.removeChild(box.firstElementChild);
+    box.scrollTop = box.scrollHeight;
+  };
+  const syncHint = () => {
+    const m = curMachine(); const hint = $('#ccHint', view); const btn = $('#ccCreate', view);
+    if (!m) { if (hint) hint.innerHTML = '还没有服务器。当前机器有服务端就去总控制台添加；要管远程云服务器，先去 <a href="#/settings/remote">设置 → 远程机器</a> 配 SSH，没配 SSH 只能管当前机器。'; if (btn) btn.disabled = true; return; }
+    if (m.noWorldYet) { if (hint) hint.innerHTML = `「${esc(m.key)}」还没配好：先去 <a href="#/settings/remote">设置 → 远程机器</a> 配 SSH（地址+私钥，测试连接通过），再一键部署装 TShock。没配 SSH 面板只能管当前机器，建不了远程世界。`; if (btn) btn.disabled = true; return; }
+    const worlds = m.worlds.map((w) => `${cleanWorldName(w.name || w.id)}${w.running ? '（运行中）' : '（未开启）'}`).join('、');
+ if (hint) hint.textContent = `${m.key} · TShock ${m.version || '版本未知（服务器没在跑时问不到）'} · 这台上已有：${worlds || '无'}`;
+if (btn) btn.disabled = false;
+const startBox = $('#ccStartAfter', view); const startNote = $('#ccStartNote', view);
+const isRemote =!!(m.rep && m.rep.remote);
+if (startBox) { startBox.disabled = isRemote; if (isRemote) startBox.checked = false; else if (!startBox.dataset.touched) startBox.checked = true;}
+if (startNote) startNote.textContent = isRemote? '远程机器：世界能建，但面板还没有给新世界配启动通道，建好后不会自动开启（不会假装开启），需配好启动命令后再到总控制台开。': '';
+  };
+  if (sel) sel.addEventListener('change', syncHint);
+  syncHint();
+
+  let timer = null;
+  const pollJob = async (jobId, seen) => {
+    const r = await api('/api/servers/create-world/status?id=' + encodeURIComponent(jobId));
+    if (!r.ok || !r.data) return;
+    const lines = r.data.lines || [];
+    for (let i = seen.n; i < lines.length; i++) write(lines[i], /失败|已有同名|找不到/.test(lines[i]) ? 'err' : '');
+    seen.n = lines.length;
+ if (r.data.state === 'done') {
+if (timer) clearInterval(timer);
+write(r.data.started? '完成，服务器已开启。': ('完成，世界已建好但还没开启。' + (r.data.startNote || '')), 'cmd');
+try { localStorage.setItem('panelTourWorldBuilt', '1');} catch {}
+toast('世界建好了', r.data.name || '');
+const doneBox = $('#ccDone', view);
+if (doneBox) {
+  const addr = r.data.port? ((gameHost() || '127.0.0.1') + ':' + r.data.port): '';
+  const canCopy =!!addr && (r.data.started ||!r.data.remote);
+  doneBox.innerHTML = `<div class="note" style="margin-top:10px"><b>「${esc(r.data.name || '')}」建好了</b>${r.data.started? '，服务器已开启，等它载完世界就能进。': '，还没开启。' + esc(r.data.startNote || '去总控制台开启它。')}
+  <div class="btn-row" style="margin-top:8px">
+  ${r.data.newServerId? `<button class="btn small primary" id="ccSetActive" type="button">设为当前世界</button>`: ''}
+  ${canCopy? `<button class="btn small ghost" id="ccCopyAddr" type="button">复制地址 ${esc(addr)}</button>`: ''}
+  <a class="btn small ghost" href="#/console">去总控制台</a>
+  </div></div>`;
+  const setBtn = $('#ccSetActive', view);
+  if (setBtn) setBtn.addEventListener('click', async () => {
+    setBtn.disabled = true;
+    const rr = await api('/api/servers/active', { body: { id: r.data.newServerId}});
+    setBtn.disabled = false;
+    toast(rr.ok? '已设为当前世界': '设不了', rr.ok? (r.data.name || ''): (rr.error || ''), rr.ok? '': 'err');
+  });
+  const copyBtn = $('#ccCopyAddr', view);
+  if (copyBtn) copyBtn.addEventListener('click', async () => {
+    const ok = await copyText(addr);
+    toast(ok? '已复制地址': '复制被浏览器挡了', addr, ok? '': 'err');
+  });
+}
+    } else if (r.data.state === 'failed') {
+      if (timer) clearInterval(timer);
+      write('失败：' + (r.data.error || '未知'), 'err');
+    }
+  };
+
+  view.addEventListener('click', async (e) => {
+    if (e.target.id !== 'ccCreate') return;
+    const m = curMachine();
+    if (!m || !m.rep) return toast('先选云服务器', '', 'err');
+    const nameInput = $('#ccName', view);
+    const wantedName = ((nameInput || {}).value || 'Terraria').trim() || 'Terraria';
+    const finalName = uniqueWorldName(wantedName);
+    if (nameInput && finalName!== wantedName) nameInput.value = finalName;
+const body = {
+id: m.rep.id,
+size: Number(($('#ccSize', view) || {}).value || 2),
+diff: Number(($('#ccDiff', view) || {}).value || 1),
+evil: Number(($('#ccEvil', view) || {}).value || 2),
+name: finalName,
+seed: (($('#ccSeed', view) || {}).value || '').trim(),
+seedType: Number((($('#ccSeedType', view) || {}).value || '1')),
+startAfter:!!($('#ccStartAfter', view) || {}).checked &&!($('#ccStartAfter', view) || {}).disabled,
+};
+// 建世界不弹确认：点「开始生成」就是确认，撞名已自动改唯一名
+const doneBox0 = $('#ccDone', view); if (doneBox0) doneBox0.innerHTML = '';
+    const box = $('#ccOut', view); if (box) box.innerHTML = '';
+    write(`[面板] 在「${m.key}」生成世界：${body.name}`, 'cmd');
+    const r = await api('/api/servers/create-world', { body});
+if (!r.ok) return write('[面板] 建不了：' + (r.error || '未知'), 'err');
+if (r.data && r.data.name && r.data.name!== body.name) {
+  if (nameInput) nameInput.value = r.data.name;
+  write(`[面板] 名字撞了，已自动改成「${r.data.name}」`, 'cmd');
+}
+    const seen = { n: 0 };
+    await pollJob(r.data.jobId, seen);
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => pollJob(r.data.jobId, seen), 3000);
+    setTimeout(() => { if (timer) clearInterval(timer); }, 15 * 60 * 1000);
+  });
+}
+
+
+
+
+/* ---- 开启服务器：任意世界可选，人数/密码按世界保存，开启时带上 ---- */
+function startServerCardHTML(list, activeId) {
+  const machines = [...new Set((list || []).map((x) => x.machine || (x.remote ? '远程服务器' : '本机')))];
+  const opts = machines.map((m) => `<optgroup label="${esc(m)}">${(list || []).filter((x) => (x.machine || (x.remote ? '远程服务器' : '本机')) === m).map((x) => `<option value="${esc(x.id)}"${x.id === activeId ? ' selected' : ''}>${esc(x.name || x.id)} · ${x.running ? '运行中' : '已停止'}</option>`).join('')}</optgroup>`).join('');
+  return `<div class="search-row" style="margin-top:10px;align-items:center">
+      <b style="white-space:nowrap">选世界</b>
+      <select id="startWorldSel" title="开启哪个世界" style="flex:1;min-width:0">${opts || '<option value="">（还没有世界）</option>'}</select>
+    </div>
+    <div class="search-row" style="margin-top:8px;align-items:center">
+      <label class="mini" for="startMaxPlayers" style="white-space:nowrap">玩家上限</label>
+      <input id="startMaxPlayers" type="number" min="1" max="255" placeholder="如 8" title="玩家上限" autocomplete="off" style="max-width:110px" />
+      <label class="mini" for="startPassword" style="white-space:nowrap">服务器密码</label>
+      <input id="startPassword" type="password" placeholder="进服密码（留空不设）" title="服务器密码" autocomplete="new-password" />
+      <button class="btn small ghost" id="startClearPw" type="button" hidden>清除密码</button>
+    </div>
+    <div class="btn-row" style="margin-top:10px">
+      <button class="btn primary" id="startGo" type="button">开启这个世界</button>
+      <button class="btn small ghost" id="startSaveCfg" type="button">只保存人数/密码</button>
+    </div>
+    <div class="mini muted" id="startNote" style="margin-top:6px"></div>`;
+}
+function bindStartServerCard(view, list, onDone) {
+  const sel = $('#startWorldSel', view);
+  const byId = (id) => (list || []).find((x) => x.id === id) || null;
+  const fill = () => {
+    const cur = sel ? byId(sel.value) : null;
+    const mp = $('#startMaxPlayers', view); const pw = $('#startPassword', view);
+    const clr = $('#startClearPw', view); const go = $('#startGo', view); const note = $('#startNote', view);
+    if (mp && cur) mp.value = cur.maxPlayers || 8;
+    if (pw) { pw.value = ''; pw.placeholder = cur && cur.hasServerPassword ? '进服密码已设置（留空不改）' : '进服密码（留空不设）'; }
+    if (clr) clr.hidden = !(cur && cur.hasServerPassword);
+    const cant = cur && cur.remote && !cur.canRemoteControl;
+    if (go) { go.disabled = !cur || !!cur.running || !!cant; go.textContent = cur && cur.running ? '这个世界已经在运行' : '开启这个世界'; }
+    if (note) note.textContent = !cur ? '还没有世界，先去「创造世界」建一个。'
+      : cur.running ? '已经开着，不用重复开；改人数/密码保存后下次开启生效。'
+      : cant ? '这台还没配远程启动，面板开不了它（去设置 → 远程机器配好 SSH 私钥，命令不填就默认）；人数/密码可以先保存。'
+      : '选哪个世界就开哪个，人数和密码按这个世界保存，开启时自动带上。';
+  };
+  const readCfg = () => {
+    const cur = sel ? byId(sel.value) : null;
+    if (!cur) { toast('先选世界', '', 'err'); return null; }
+    const n = Number(String(($('#startMaxPlayers', view) || {}).value || '').trim() || '8');
+    if (!Number.isInteger(n) || n < 1 || n > 255) { toast('人数不对', '玩家上限填 1 到 255 的整数', 'err'); return null; }
+    const pw = ($('#startPassword', view) || {}).value || '';
+    return { cur, body: { id: cur.id, maxPlayers: n, ...(pw ? { serverPassword: pw } : {}) } };
+  };
+  if (sel) sel.addEventListener('change', fill);
+  fill();
+  const saveBtn = $('#startSaveCfg', view);
+  if (saveBtn) saveBtn.addEventListener('click', async () => {
+    const c = readCfg(); if (!c) return;
+    saveBtn.disabled = true;
+    const r = await api('/api/servers/update', { body: c.body });
+    saveBtn.disabled = false;
+    if (!r.ok) return toast('保存失败', r.error || '', 'err');
+    c.cur.maxPlayers = c.body.maxPlayers;
+    if (c.body.serverPassword) c.cur.hasServerPassword = true;
+    toast('已保存', `「${c.cur.name || c.cur.id}」下次开启用 ${c.body.maxPlayers} 人${c.body.serverPassword ? ' + 已设密码' : ''}`);
+    fill();
+  });
+  const clrBtn = $('#startClearPw', view);
+  if (clrBtn) clrBtn.addEventListener('click', async () => {
+    const cur = sel ? byId(sel.value) : null; if (!cur) return;
+    const r = await api('/api/servers/update', { body: { id: cur.id, serverPassword: '' } });
+    if (!r.ok) return toast('清除失败', r.error || '', 'err');
+    cur.hasServerPassword = false;
+    toast('密码已清除', `「${cur.name || cur.id}」下次开启不设密码`);
+    fill();
+  });
+  const goBtn = $('#startGo', view);
+  if (goBtn) goBtn.addEventListener('click', async () => {
+    const c = readCfg(); if (!c) return;
+    goBtn.disabled = true; goBtn.textContent = '开启中…';
+    const r = await api('/api/servers/instance-action', { body: { ...c.body, action: 'start' } });
+    if (!r.ok) { fill(); return toast('开启失败', r.error || '', 'err'); }
+    c.cur.running = true; c.cur.maxPlayers = c.body.maxPlayers;
+    if (c.body.serverPassword) c.cur.hasServerPassword = true;
+    toast('已发送开启', r.note || `「${c.cur.name || c.cur.id}」世界加载要一会儿`);
+    fill();
+    if (onDone) onDone(c.cur, r);
+  });
+  return { selected: () => (sel ? byId(sel.value) : null), refresh: fill };
+}
+
 async function renderTshockConsole(view) {
+  let startList = (S.info && S.info.servers) || [];
+  let startActiveId = (S.info && S.info.activeServer) || '';
+  try {
+    const r = await api('/api/servers');
+    if (r.ok && r.data && (r.data.servers || []).length) { startList = r.data.servers; startActiveId = r.data.active || startActiveId; }
+  } catch { /* 用 info 里的列表兜底 */ }
   const QC = [
     ['日常', ['/save', '/playing', '/time day', '/time night', '/time noon']],
     ['刷事件', ['/bloodmoon', '/eclipse', '/invade goblins', '/invade pirates', '/rain']],
@@ -4893,63 +5208,23 @@ async function renderTshockConsole(view) {
   ];
   view.innerHTML = `
   <div class="card" id="procCard">
-    <h3><span class="dot"></span>服务器进程 <span class="sub">本机 TShock.Server.exe</span></h3>
+    <h3><span class="dot"></span>开启服务器 <span class="sub">选任意世界开启 · 人数和密码按世界保存</span></h3>
     <div class="kv-grid" id="procInfo"><div class="info">读取中…</div></div>
     <div id="procHintBox"></div>
-    <div class="search-row" style="margin-top:12px">
-      <input id="srvMaxPlayers" type="number" min="1" max="255" placeholder="玩家上限（如 19）" title="玩家上限" autocomplete="off" />
-      <input id="srvPassword" type="password" placeholder="进服密码（留空不设）" title="进服密码" autocomplete="new-password" />
-      <button class="btn small primary" id="srvSaveCfg" type="button">保存</button>
-      <button class="btn small ghost" id="srvClearPw" type="button" hidden>清除进服密码</button>
-    </div>
-    <div class="mini muted" id="srvCfgHint" style="margin-top:4px">启动时面板会自动填人数、端口和密码，不用手动在控制台输入。</div>
-    <div class="search-row" style="margin-top:10px">
-      <select id="srvWorld" title="启动哪个世界">
-        <option value="">（还没有世界）</option>
-      </select>
-      <button class="btn primary" id="procLaunch">启动选中世界</button>
-    </div>
+    ${startServerCardHTML(startList, startActiveId)}
     <div class="mini muted" id="worldScopeHint" style="margin-top:6px"></div>
-    <div class="btn-row" style="margin-top:8px">
-      <button class="btn ghost" id="procWindow">开黑窗口（手动敲菜单）</button>
-      <button class="btn ghost" id="procStop">停止</button>
-      <button class="btn ghost" id="procForce">强制结束</button>
+    <div class="btn-row" style="margin-top:10px">
+      <button class="btn ghost" id="procStop">停止选中的世界</button>
       <button class="btn small ghost" id="procRefresh">刷新状态</button>
     </div>
-    <div class="world-form">
-      <div class="wf-title">新建世界 <span class="sub">面板代你回答菜单，不用手点黑窗口</span></div>
-      <div class="search-row">
-        <select id="wSize" title="大小">
-          <option value="1">小世界</option>
-          <option value="2" selected>中世界</option>
-          <option value="3">大世界</option>
-        </select>
-        <select id="wDiff" title="难度">
-          <option value="1" selected>经典</option>
-          <option value="2">专家</option>
-          <option value="3">大师</option>
-          <option value="4">旅行</option>
-        </select>
-        <select id="wEvil" title="邪恶地形">
-          <option value="2" selected>腐化</option>
-          <option value="3">猩红</option>
-          <option value="1">随机</option>
-        </select>
+    <details style="margin-top:10px"><summary class="mini muted" style="cursor:pointer">高级（一般不用）</summary>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="btn small ghost" id="procWindow">开黑窗口（手动敲菜单）</button>
+        <button class="btn small ghost" id="procForce">强制结束</button>
       </div>
-      <div class="search-row">
-        <input id="wName" value="Terraria" placeholder="世界名" />
-        <input id="wSeed" placeholder="种子（留空随机）" />
-        <button class="btn primary" id="wCreate">开始生成</button>
-      </div>
-      <div class="search-row">
-        <select id="wSeedType" title="世界种子类型（1.4.5 的彩蛋种子）">
-          <option value="0" selected>种子类型：生成时让我在面板里点</option>
-        </select>
-      </div>
-      <div class="note" id="seedTypeHint">特殊种子：蜜蜂之惧 / 一醉方休（05162020）/ 十年庆典 / 恒常之地 / 勇者之地 / 无机关 / 再混合 / 天顶剑（最难）/ 天空之岛。选好这一项面板会自己答菜单；选「让我点」就在下面弹选项。</div>
-      <div class="note" id="wHint">生成时服务器会被面板接管，输出见下面的「服务器输出」。中小世界一般 30 秒到 2 分钟，生成完它会自己接着开服。</div>
-    </div>
-    <div class="note" id="procNote">面板会替你回答 TShock 的启动菜单（世界 → 大小 → 难度 → 邪恶 → 名字 → 种子 → 玩家上限 → 端口 → 密码），全程不用碰黑窗口。没世界时先用上面的「新建世界」生成一个。注意：面板关掉，服务器也会跟着停。</div>
+    </details>
+    <div class="btn-row" style="margin-top:14px"><a class="btn primary" href="#/createcmd">＋ 创造新世界</a><span class="mini muted">建世界统一在「创造世界」栏目，选云服务器就能建</span></div>
+    <div class="note" id="procNote">开启时面板自动填好人数、端口和密码，不用碰黑窗口。没世界时点上面「创造新世界」。</div>
   </div>
 
   <div class="card hide" id="askCard"></div>
@@ -4962,7 +5237,7 @@ async function renderTshockConsole(view) {
     <div class="fold-body">
       <div class="kv-grid" id="tAccInfo"><div class="info">读取中…</div></div>
       <div class="search-row" style="margin-top:12px">
-        <input id="tPwd" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
+        <input id="tPwd" type="password" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
         <button class="btn primary" id="tPwdSave">保存密码</button>
       </div>
       <div class="tabs" id="tModes" style="margin-top:10px">
@@ -4984,8 +5259,8 @@ async function renderTshockConsole(view) {
 
   <div class="card">
     <h3><span class="dot"></span>服务器输出 <span class="sub">stdout / stderr 实时</span></h3>
-    ${cmdTargetBar('这个输入框发给')}
-    <div class="console-out" id="srvOut"><div class="info">服务器还没被面板启动。回到上面选好世界点「启动选中世界」，日志会一行行滚到这里；已经开着的旧进程，点「刷新状态」也能接上。</div></div>
+    ${cmdTargetBar('当前世界')}
+    <div class="console-out" id="srvOut"><div class="info">服务器还没被面板启动。选好世界点「开启这个世界」，日志会一行行滚到这里；已经开着的旧进程，点「刷新状态」也能接上。</div></div>
     <div class="search-row" style="margin-top:10px">
       <input id="srvInput" class="mono" placeholder="直接给服务器敲一行，例如 save / exit / say 维护一下" autocomplete="off" />
       <button class="btn primary" id="srvSend">发送</button>
@@ -4997,21 +5272,8 @@ async function renderTshockConsole(view) {
   </div>
 
   <div class="card">
-    <h3><span class="dot"></span>服务器控制台 <span class="sub">/v3/server/rawcmd</span></h3>
-    ${cmdTargetBar('下面这些命令发给')}
-    <div class="console-out" id="out">${S.consoleLog.map((l) => `<div class="${l.cls}">${esc(l.text)}</div>`).join('') || '<div class="info">在这里执行服务器命令，等同在 TShock 控制台里敲。输入 /help 看全部命令。</div>'}</div>
-    <div class="search-row" style="margin-top:12px">
-      <input id="cmdInput" class="mono" placeholder="/playing　或　/save" autocomplete="off" />
-      <button class="btn primary" id="runCmd">执行</button>
-    </div>
-    <div class="qc-wrap" id="qcTs">
-      ${QC.map(
-        ([k, list]) =>
-          `<div class="qc-row"><span class="qc-k">${esc(k)}</span>${list
-            .map((c) => `<button class="btn small ghost" data-cmd="${esc(c)}">${esc(c)}</button>`)
-            .join('')}</div>`
-      ).join('')}
-    </div>
+    <h3><span class="dot"></span>发命令 <span class="sub">命令框统一在「世界管理」页，只有一个，不会发错服</span></h3>
+    <div class="btn-row"><a class="btn primary" href="#/world">去「世界管理」命令框</a></div>
     <div class="ai-line">
       <div class="ai-line-head"><b>AI 一句话</b><span>说人话，它翻成命令，你点了才执行</span></div>
       <div class="search-row">
@@ -5020,15 +5282,11 @@ async function renderTshockConsole(view) {
       </div>
       <div id="aiResult"></div>
     </div>
-    <div class="btn-row" style="margin-top:10px">
-      <button class="btn small ghost" id="clearOut">清屏</button>
-    </div>
-    <div class="note">危险命令（/off、/su、/sudo）也能在这里执行，但面板不会拦你——这是你自己服务器的控制台。</div>
   </div>`;
 
-  let cfgDirty = false;
-  view.addEventListener('input', (e) => {
-    if (e.target && (e.target.id === 'srvMaxPlayers' || e.target.id === 'srvPassword')) cfgDirty = true;
+  const startCtl = bindStartServerCard(view, startList, () => {
+    [1500, 4000, 8000].forEach((ms) => setTimeout(() => { loadLog(); loadProc(); }, ms));
+    if (window.__plazaNetCheck) setTimeout(() => window.__plazaNetCheck(true), 4500);
   });
   const renderProc = (d) => {
     const box = $('#procInfo');
@@ -5045,61 +5303,31 @@ async function renderTshockConsole(view) {
       ? `<div><span class="k">生成中</span><span class="v"><span class="pill warn">正在建「${esc(d.createName || '世界')}」</span>${d.pendingSteps ? ` 还剩 ${d.pendingSteps} 步菜单要答` : ' 等它生成完'}</span></div>`
       : '';
     box.innerHTML = `
-      <div><span class="k">状态</span><span class="v">${tag} ${d.pids && d.pids.length ? `PID ${d.pids.join(', ')}${d.managed ? '（面板托管）' : ''}` : ''}</span></div>
+      <div><span class="k">状态</span><span class="v">${tag}</span></div>
       ${gen}
       <div><span class="k">已运行</span><span class="v">${up}</span></div>
-      <div><span class="k">${esc(d.serverPort || 7777)} 端口</span><span class="v">${d.serverPortOpen ? '在听（能进游戏）' : '没在听'}</span></div>
-      <div><span class="k">${esc(d.restPort || 7878)} REST</span><span class="v">${d.restPortOpen ? '在听（面板能连）' : '没在听'}</span></div>
-      <div><span class="k">世界存档</span><span class="v">${d.worlds ? `${d.worlds} 个：${esc((d.worldList || []).slice(0, 4).map((w) => w.name).join('、'))}` : '还没有'}</span></div>
-      <div><span class="k">世界目录</span><span class="v mono">${esc(d.worldsDir || '未设置')}</span></div>
-      <div><span class="k">终端</span><span class="v">${d.winpty ? 'winpty（能替你应答菜单、能发命令）' : '普通管道（不能应答菜单，只能看日志）'}</span></div>
-      <div><span class="k">服务器目录</span><span class="v mono">${esc(d.dir || '未设置')}</span></div>`;
+      <div><span class="k">游戏端口</span><span class="v">${esc(d.serverPort || 7777)} · ${d.serverPortOpen ? '能进游戏' : '还没开'}</span></div>
+      <details style="grid-column:1/-1;margin-top:4px"><summary class="mini muted" style="cursor:pointer">技术信息（路径 / PID / REST，一般不用看）</summary>
+        <div class="kv-grid" style="margin-top:10px">
+          <div><span class="k">PID</span><span class="v">${d.pids && d.pids.length ? esc(d.pids.join(', ')) + (d.managed ? '（面板托管）' : '') : '—'}</span></div>
+          <div><span class="k">REST</span><span class="v">${esc(d.restPort || 7878)} · ${d.restPortOpen ? '在听（面板能连）' : '没在听'}</span></div>
+          <div><span class="k">世界存档</span><span class="v">${d.worlds ? `${d.worlds} 个：${esc((d.worldList || []).slice(0, 4).map((w) => w.name).join('、'))}` : '还没有'}</span></div>
+          <div><span class="k">世界目录</span><span class="v mono">${esc(d.worldsDir || '未设置')}</span></div>
+          <div><span class="k">服务器目录</span><span class="v mono">${esc(d.dir || '未设置')}</span></div>
+          <div><span class="k">终端</span><span class="v">${d.winpty ? 'winpty' : '普通管道'}</span></div>
+        </div>
+      </details>`;
     const scope = $('#worldScopeHint');
-    if (scope) {
-      const nm = d.instanceName || d.instanceId || '当前实例';
-      scope.innerHTML = `<span>当前实例「${esc(nm)}」的世界单独存放，不会和其他服的存档混用</span> · <span>上面的下拉只列本机世界文件，其他世界在各自机器上，从上方服务器列表切换</span> · <a href="#/world">去世界页分类/移入 →</a>`;
-    }
+    if (scope) scope.textContent = '上面状态是本机进程；选远程世界开启时走那台机器的启动通道，日志去那台机器看。';
     const hb = $('#procHintBox');
     if (hb) hb.innerHTML = procHint(d);
-    const mpEl = $('#srvMaxPlayers');
-    if (mpEl && !cfgDirty) mpEl.value = d.maxPlayers || 16;
-    const pwEl = $('#srvPassword');
-    if (pwEl && !cfgDirty) {
-      pwEl.value = '';
-      pwEl.placeholder = d.hasServerPassword ? '进服密码已设置（留空不改）' : '进服密码（留空不设）';
-      pwEl.dataset.hasPassword = d.hasServerPassword ? '1' : '';
-      const clr = $('#srvClearPw');
-      if (clr) clr.hidden = !d.hasServerPassword;
-    }
   };
 
-  const createWorld = async () => {
-    const body = {
-      createWorld: true,
-      size: Number(($('#wSize') || {}).value || 2),
-      diff: Number(($('#wDiff') || {}).value || 1),
-      evil: Number(($('#wEvil') || {}).value || 2),
-      name: (($('#wName') || {}).value || 'Terraria').trim() || 'Terraria',
-      seed: (($('#wSeed') || {}).value || '').trim(),
-      seedType: Number((($('#wSeedType') || {}).value || '0')),
-    };
-    srvWrite(`[面板] 开始生成世界：${body.name}（大小 ${body.size} / 难度 ${body.diff} / 邪恶 ${body.evil}${body.seed ? ` / 种子 ${body.seed}` : ''}）`, 'cmd');
-    S.askPick = null;
-    const r = await api('/api/server/proc/launch', { body });
-    if (r.ok) {
-      srvSeq = 0;
-      srvOut.innerHTML = '';
-      srvWrite(`[面板] ${r.note}`, 'cmd');
-      [1500, 3000, 6000].forEach((ms) => setTimeout(() => { loadLog(); loadProc(); }, ms));
-    } else {
-      srvWrite(`[面板] 建世界失败：${r.error}`, 'err');
-    }
-  };
 
   const srvOut = $('#srvOut');
   let srvSeq = 0;
   let srvAutoScroll = true;
-  srvOut.addEventListener('scroll', () => {
+  if (srvOut) srvOut.addEventListener('scroll', () => {
     srvAutoScroll = srvOut.scrollHeight - srvOut.scrollTop - srvOut.clientHeight < 40;
   });
 
@@ -5125,21 +5353,6 @@ async function renderTshockConsole(view) {
     srvSeq = seq;
   };
 
-  const refreshWorldSelect = (list) => {
-    const sel = $('#srvWorld');
-    if (!sel) return;
-    const cur = sel.value;
-    const items = list || [];
-    if (!items.length) {
-      sel.innerHTML = '<option value="">（还没有世界）</option>';
-      return;
-    }
-    sel.innerHTML = items
-      .map((w) => `<option value="${esc(w.name)}"${w.name === cur ? ' selected' : ''}>${esc(w.name)}</option>`)
-      .join('');
-    if (!cur && items.length) sel.value = items[0].name;
-  };
-
   const loadProc = async () => {
     let r;
     try {
@@ -5153,20 +5366,9 @@ async function renderTshockConsole(view) {
       return;
     }
     renderProc(r.data);
-    refreshWorldSelect(r.data.worldList || []);
-    fillSeedTypes(r.data.seedTypes || []);
     renderAsk(r.data.ask);
   };
 
-  /** 把服务端给的种子清单填进下拉框（只填一次，别把用户的选择冲掉） */
-  const fillSeedTypes = (list) => {
-    const sel = $('#wSeedType');
-    if (!sel || !list.length || sel.dataset.filled === '1') return;
-    sel.dataset.filled = '1';
-    sel.innerHTML =
-      '<option value="0">种子类型：生成时让我在面板里点</option>' +
-      list.map((s) => `<option value="${s.n}">${s.n}. ${esc(s.name)}</option>`).join('');
-  };
 
   /** 服务器停在「选择世界种子」这一屏时，把 10 个选项摆出来让用户点 */
   const renderAsk = (ask) => {
@@ -5341,8 +5543,7 @@ async function renderTshockConsole(view) {
     const div = document.createElement('div');
     div.className = cls || '';
     div.textContent = text;
-    out.appendChild(div);
-    out.scrollTop = out.scrollHeight;
+    if (out) { out.appendChild(div); out.scrollTop = out.scrollHeight; }
   };
 
   const run = async (cmd) => {
@@ -5359,62 +5560,31 @@ async function renderTshockConsole(view) {
   };
 
   view.addEventListener('click', async (e) => {
-    if (e.target.id === 'procLaunch') {
-      const w = ($('#srvWorld') || {}).value || '';
-      if (!w) {
-        srvWrite('[面板] 还没有世界，先用下面的「新建世界」生成一个', 'err');
-        return;
-      }
-      const r = await api('/api/server/proc/launch', { body: { world: w } });
-      if (r.ok) {
-        srvWrite(`[面板] ${r.note || '已启动'}`, 'cmd');
-        [1500, 4000, 8000].forEach((ms) => setTimeout(() => { loadLog(); loadProc(); }, ms));
-        // 起来了就顺手看一眼外面的朋友能不能连进来
-        if (window.__plazaNetCheck) setTimeout(() => window.__plazaNetCheck(true), 4500);
-      } else {
-        srvWrite(`[面板] 启动失败：${r.error}`, 'err');
-      }
-    }
-    if (e.target.id === 'procStop') {
-      const r = await api('/api/server/proc/stop', { body: { force: false } });
-      srvWrite(`[面板] ${r.ok ? r.note : '✗ ' + r.error}`, r.ok ? 'cmd' : 'err');
-      setTimeout(loadProc, 3000);
-      setTimeout(loadLog, 2500);
-    }
-    if (e.target.id === 'procForce') {
-      const r = await api('/api/server/proc/stop', { body: { force: true } });
+ if (e.target.id === 'procStop') {
+   const cur = startCtl.selected();
+   if (!cur) return toast('先选世界', '', 'err');
+   const ok = await confirmDialog({ title: `停止「${cur.name || cur.id}」？`, body: '会先存档再停止，正在玩的玩家会被断开。', okText: '停止', danger: true});
+   if (!ok) return;
+   let r = await api('/api/servers/instance-action', { body: { id: cur.id, action: 'stop' } });
+   if (!r.ok && r.data && r.data.needConfirm) {
+     const ok2 = await confirmDialog({ title: '还有人在线', body: esc(r.error || ''), okText: '还是停止', danger: true });
+     if (ok2) r = await api('/api/servers/instance-action', { body: { id: cur.id, action: 'stop', confirmPlayers: true } });
+   }
+   if (r.ok) { cur.running = false; startCtl.refresh(); }
+   srvWrite(`[面板] ${r.ok ? (r.note || '已停止') : '✗ ' + r.error}`, r.ok ? 'cmd' : 'err');
+   toast(r.ok ? '已停止' : '停止失败', r.ok ? (r.note || '') : (r.error || ''), r.ok ? '' : 'err');
+   setTimeout(loadProc, 3000);
+   setTimeout(loadLog, 2500);
+ }
+ if (e.target.id === 'procForce') {
+   const ok = await confirmDialog({ title: '强制结束这个世界？', body: '不存档直接杀进程，最近进度可能丢。只在正常停止没反应时用。', okText: '强制结束', danger: true});
+   if (!ok) return;
+   const r = await api('/api/server/proc/stop', { body: { force: true}});
       srvWrite(`[面板] ${r.ok ? r.note : '✗ ' + r.error}`, r.ok ? 'cmd' : 'err');
       setTimeout(loadProc, 1500);
       setTimeout(loadLog, 1500);
     }
-    if (e.target.id === 'srvSaveCfg') {
-      const sid = (S.info && S.info.activeServer) || '';
-      if (!sid) return;
-      const mpEl = $('#srvMaxPlayers');
-      const pwEl = $('#srvPassword');
-      const n = Number(String((mpEl && mpEl.value) || '').trim() || '16');
-      if (!Number.isInteger(n) || n < 1 || n > 255) return toast('人数不对', '玩家上限填 1 到 255 的整数', 'err');
-      const body = { id: sid, maxPlayers: n };
-      if (pwEl && pwEl.value) body.serverPassword = pwEl.value;
-      const r = await api('/api/servers/update', { body });
-      if (!r.ok) return toast('保存失败', r.error, 'err');
-      cfgDirty = false;
-      toast('开服设置已保存', '下次启动自动用面板里的人数、端口和密码');
-      loadProc();
-      return;
-    }
-    if (e.target.id === 'srvClearPw') {
-      const sid = (S.info && S.info.activeServer) || '';
-      if (!sid) return;
-      const r = await api('/api/servers/update', { body: { id: sid, serverPassword: '' } });
-      if (!r.ok) return toast('保存失败', r.error, 'err');
-      cfgDirty = false;
-      toast('开服设置已保存', '下次启动自动用面板里的人数、端口和密码');
-      loadProc();
-      return;
-    }
     if (e.target.id === 'procRefresh') loadProc();
-    if (e.target.id === 'wCreate') await createWorld();
     if (e.target.id === 'srvSend') {
       const el = $('#srvInput');
       const line = (el.value || '').trim();
@@ -5504,7 +5674,7 @@ async function renderTshockConsole(view) {
     }
     if (e.target.id === 'clearOut') {
       S.consoleLog = [];
-      out.innerHTML = '';
+      if (out) out.innerHTML = '';
     }
   });
   view.addEventListener('keydown', (e) => {
@@ -5529,7 +5699,7 @@ async function renderTshockConsole(view) {
       });
     }
   });
-  out.scrollTop = out.scrollHeight;
+  if (out) out.scrollTop = out.scrollHeight;
   setTimeout(loadLog, 300);
 }
 
@@ -5580,9 +5750,11 @@ async function renderVanilla(view, opts = {}) {
         <option value="2">大师</option>
         <option value="3">旅途</option>
       </select>
-      <input id="vwSeed" placeholder="种子（留空＝随机）" style="max-width:170px" autocomplete="off" />
-      <button class="btn primary" id="vwCreate">建世界</button>
-    </div>
+ <button class="btn primary" id="vwCreate">建世界</button>
+</div>
+<details style="margin-top:8px"><summary class="mini muted" style="cursor:pointer">高级：种子（不填就随机）</summary>
+<div class="search-row" style="margin-top:8px"><input id="vwSeed" placeholder="种子（留空＝随机）" style="max-width:220px" autocomplete="off" /></div>
+</details>
 
     <div class="note">原版服新建世界靠 <code>-world</code> + <code>autocreate</code>：这里会临时写一份 config 扔给服务端，<b>难度</b>和<b>种子</b>都写进去了（邪恶只能随机，官方没有这个开关）。建的时候原版服必须先「停止」，建好会自动把 <code>serverconfig.txt</code> 指向新世界，点上面「启动」就进去；进度打在下面的「服务器输出」里，小世界一般 40 秒到 2 分钟。<br>种子这里只认普通数字：<code>12345</code>、<code>999</code> 这种能原样生效；<code>05162020</code>（醉酒）、<code>for the worthy</code>、<code>get fixed boi</code> 这些彩蛋号服务端会当没填、重掷一个随机种子（都实测过）。想玩那几张彩蛋图，就在游戏里建好世界，把 <code>.wld</code> 丢进服务器的 <code>Worlds</code> 文件夹，列表里点「设为默认」。</div>
     <div id="vwList" style="margin-top:10px"><div class="mini muted">读取世界列表…</div></div>
@@ -5596,7 +5768,7 @@ async function renderVanilla(view, opts = {}) {
     <div class="fold-body">
       <div class="kv-grid" id="vAccInfo"><div class="info">读取中…</div></div>
       <div class="search-row" style="margin-top:12px">
-        <input id="vPwd" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
+        <input id="vPwd" type="password" placeholder="设一个进服密码；清空再保存＝取消密码" autocomplete="off" />
         <button class="btn primary" id="vPwdSave">保存密码</button>
       </div>
       <div class="tabs" id="vModes" style="margin-top:10px">
@@ -5619,7 +5791,7 @@ async function renderVanilla(view, opts = {}) {
 
   <div class="card">
     <h3><span class="dot"></span>服务器输出 <span class="sub">stdout / stderr 实时</span></h3>
-    ${cmdTargetBar('这个输入框发给')}
+    ${cmdTargetBar('当前世界')}
     <div class="console-out" id="vOut"><div class="info">读日志中…</div></div>
     <div class="search-row" style="margin-top:10px">
       <input id="vInput" class="mono" placeholder="原版命令，不带斜杠：save / say 你好 / time noon" autocomplete="off" />
@@ -5642,7 +5814,7 @@ async function renderVanilla(view, opts = {}) {
   const out = $('#vOut');
   let seq = 0;
   let autoScroll = true;
-  out.addEventListener('scroll', () => {
+  if (out) out.addEventListener('scroll', () => {
     autoScroll = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
   });
 
@@ -5851,8 +6023,10 @@ async function renderVanilla(view, opts = {}) {
       [1500, 4000].forEach((ms) => setTimeout(loadStatus, ms));
       return;
     }
-    if (t.id === 'vStop' || t.id === 'vForce') {
-      const force = t.id === 'vForce';
+ if (t.id === 'vStop' || t.id === 'vForce') {
+const force = t.id === 'vForce';
+const ok = await confirmDialog({ title: force? '强制结束原版服？': '停止原版服？', body: force? '不存档直接结束，最近进度可能丢。': '会先存档再停止，正在玩的玩家会被断开。', okText: force? '强制结束': '停止', danger: true});
+if (!ok) return;
       const r = await api('/api/vanilla/stop', { body: { force } });
       if (r.ok) {
         toast('已停止', r.note);
@@ -5879,13 +6053,8 @@ async function renderVanilla(view, opts = {}) {
       if (!name) return toast('先起个名字', '世界名不能为空', 'err');
       const sizeCn = { 1: '小', 2: '中', 3: '大' }[size] || '小';
       const diffCn = { 0: '普通', 1: '专家', 2: '大师', 3: '旅途' }[difficulty] || '普通';
-      const ok = await confirmDialog({
-        title: '建世界',
-        body: `要生成「${esc(name)}」（${sizeCn}世界 · ${diffCn}${seed ? ' · 种子 ' + esc(seed) : ''}）吗？<br>建的时候原版服不能开着，建好会自动把 serverconfig 指过去。`,
-        okText: '开始生成',
-        danger: false
-      });
-      if (!ok) return;
+      // 建世界不弹确认；大小/难度只用于下面的提示文案
+      void sizeCn; void diffCn;
       t.disabled = true;
       const r = await api('/api/vanilla/world/create', { body: { name, size, difficulty, seed } });
       if (!r.ok) {
@@ -5998,13 +6167,14 @@ async function renderVanilla(view, opts = {}) {
 }
 
 async function renderCommands(view) {
+  if (!window.TSHOCK_COMMANDS) await ensureScript('/data/commands.js?v=69');
   const cats = window.TSHOCK_COMMAND_CATS || ['全部'];
   if (!S.cmdCat) S.cmdCat = '全部';
   if (!S.cmdQuery) S.cmdQuery = '';
 
   view.innerHTML = `
   <div class="card">
-    ${cmdTargetBar('点“执行”会把命令发给')}
+    ${cmdTargetBar('当前世界（执行发给它）')}
     <div class="search-row">
       <input id="cmdSearch" placeholder="搜命令或说明，例如 give / 时间 / 封禁" value="${esc(S.cmdQuery)}" />
     </div>
@@ -6108,7 +6278,7 @@ async function loadAutoRestart() {
   const r = await api('/api/autorestart');
   if (!body.isConnected) return;
   if (!r.ok) {
-    body.innerHTML = '<div class="empty">读取失败</div>';
+    body.innerHTML = `<div class="empty">读取失败：${esc(r.error || '未知错误')}</div>`;
     return;
   }
   const s = r.settings || {};
@@ -6127,7 +6297,16 @@ async function loadAutoRestart() {
     <span>下次预计：<b>${s.enabled ? (r.nextAt ? esc(fmtTime(r.nextAt)) : '面板跑满 1 分钟后开始计时') : '已关闭'}</b></span>
     <span>累计重启：<b>${esc(r.count || 0)}</b> 次</span>
     ${r.lastSkip ? `<span>上次跳过：<b>${esc(r.lastSkip)}</b>${r.lastSkipAt ? '（' + esc(fmtTime(r.lastSkipAt)) + '）' : ''}</span>` : ''}
-  </div>`;
+  </div>
+  ${(r.instances || []).length ? `<details style="margin-top:10px"><summary style="cursor:pointer">逐台重启计划（${r.instances.length} 台，点开看）</summary>
+  <table style="margin-top:8px"><thead><tr><th>服务器</th><th>下次重启</th><th>上次重启</th><th>跳过原因</th><th class="right">单独禁用</th></tr></thead><tbody>
+  ${r.instances.map((x) => `<tr><td><b>${esc(x.name)}</b>${x.machine ? `<br><span class="mini muted">${esc(x.machine)}</span>` : ''}</td><td>${x.disabled ? '已单独禁用' : (x.nextDue ? esc(fmtTime(x.nextDue)) : '还没排上')}</td><td class="muted">${x.lastRestart ? esc(fmtTime(x.lastRestart)) : '还没有'}</td><td class="muted mini">${esc(x.lastSkip || '-')}</td><td class="right"><label class="ab-on"><input type="checkbox" data-ar-disable="${esc(x.id)}" ${x.disabled ? 'checked' : ''} /> 禁用</label></td></tr>`).join('')}
+  </tbody></table></details>` : ''}
+  <div class="note">「现在重启一次」只重启当前选中的那台；逐台计划里勾「禁用」的不会被定时重启。</div>`;
+  $$('[data-ar-disable]', body).forEach((cb) => cb.addEventListener('change', async () => {
+    const rr = await api('/api/autorestart', { body: { toggleInstanceId: cb.dataset.arDisable, instanceDisabled: cb.checked } });
+    rr.ok ? (toast(cb.checked ? '已单独禁用' : '已恢复定时重启', ''), loadAutoRestart()) : toast('失败', rr.error || '', 'err');
+  }));
 }
 
 
@@ -6163,19 +6342,97 @@ function gameHost() {
 }
 
 
+/* 连接串自动识别：粘 ssh root@1.2.3.4 -p 2222 / root@1.2.3.4:2222 / ssh://root@1.2.3.4:2222
+ * 就能拆出地址、账号、端口，前面的格子不用再填。私钥本身不含地址，只粘私钥拆不出地址。 */
+function parseSshConn(text) {
+  const raw = String(text || '');
+  const outside = raw.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, ' ');
+  const out = {};
+  const okHost = (h) => /^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$/.test(h || '');
+  const okUser = (u) => /^[A-Za-z_][A-Za-z0-9_-]*$/.test(u || '');
+  const setPort = (p) => { const n = Number(p); if (Number.isInteger(n) && n >= 1 && n <= 65535) out.port = n; };
+  let m = outside.match(/ssh:\/\/(?:([^@\s/:]+)@)?([^\s/:]+)(?::(\d{1,5}))?/i);
+  if (m) { if (okUser(m[1])) out.user = m[1]; if (okHost(m[2])) out.host = m[2]; setPort(m[3]); }
+  if (!out.host) {
+    m = outside.match(/(?:^|[\s'"])([A-Za-z_][A-Za-z0-9_-]*)@([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)(?::(\d{1,5}))?(?=$|[\s'"])/);
+    if (m) { if (okUser(m[1])) out.user = m[1]; if (okHost(m[2])) out.host = m[2]; setPort(m[3]); }
+  }
+  const pm = outside.match(/(?:^|\s)-p\s*(\d{1,5})(?=$|\s)/);
+  if (pm) setPort(pm[1]);
+  const lm = outside.match(/(?:^|\s)-l\s+([A-Za-z_][A-Za-z0-9_-]*)(?=$|\s)/);
+  if (lm && okUser(lm[1])) out.user = lm[1];
+  if (!out.host && /(?:^|\s)ssh(?:\s|$)/.test(outside)) {
+    const toks = outside.trim().split(/\s+/);
+    for (let i = 0; i < toks.length; i++) {
+      if (['-i', '-p', '-l', '-o', '-F', '-J'].includes(toks[i])) { i++; continue; }
+      const bareHost = toks[i].replace(/^['"]|['"]$/g, '');
+      if (i > 0 && okHost(bareHost) && /[0-9.]/.test(bareHost) && bareHost !== 'ssh') { out.host = bareHost; break; }
+    }
+  }
+  if (!out.host && /(?:^|\s)ssh(?:\s|$)/.test(outside)) {
+    const hm = outside.match(/(?:^|\s)([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?):(\d{1,5})(?=$|\s)/);
+    if (hm && okHost(hm[1])) { out.host = hm[1]; setPort(hm[2]); }
+  }
+  return out;
+}
+function extractPrivateKey(text) {
+  const m = String(text || '').match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/);
+  return m ? m[0] : '';
+}
+/* 把识别结果填回表单；名称只在没起过名时用地址顶上 */
+function applyRmConn(box, text) {
+  if (!box) return {};
+  const p = parseSshConn(text);
+  const set = (sel, v) => { const el = box.querySelector(sel); if (el && v) el.value = v; };
+  set('.rm-host', p.host); set('.rm-user', p.user); set('.rm-port', p.port ? String(p.port) : '');
+  const nameEl = box.querySelector('.rm-name');
+  if (nameEl && p.host && (!nameEl.value.trim() || ['远程机器', '远程服务器'].includes(nameEl.value.trim()))) nameEl.value = p.host;
+  const hint = box.querySelector('.rm-conn-out');
+  if (hint) {
+    hint.textContent = p.host
+      ? `已自动识别：${p.user || 'root'}@${p.host}:${p.port || 22}，前面的格子不用填了，保存即可`
+      : (extractPrivateKey(text) ? '私钥已识别。私钥里没有地址，还差在下面补一个地址，其余不填就默认' : '');
+  }
+  return p;
+}
+
+/* SSH 三档状态（后端 sshState 为准，旧数据按字段兜底）：
+ * none=未配（缺地址或私钥，只能管当前机器） untested=已填未测通 ok=已测通（改地址/账号/钥匙后自动降回 untested） */
+function sshStateOf(m) {
+  if (!m || m.local) return 'local';
+  if (['none', 'untested', 'ok'].includes(m.sshState)) return m.sshState;
+  return m.host && (m.hasKey || m.hasPassword) ? 'untested' : 'none';
+}
+function sshTagHtml(m) {
+  const st = sshStateOf(m);
+  if (st === 'ok') {
+    const when = m.sshTestOkAt ? ' · ' + new Date(m.sshTestOkAt).toLocaleString() + ' 测通' : '';
+    return `<span class="tag green" style="flex:none" title="测试连接通过${esc(when)}">SSH 已测通 · 可管远程</span>`;
+  }
+  if (st === 'untested') return '<span class="tag gold" style="flex:none" title="地址和私钥/密码已填，但还没测试连接通过">SSH 已填 · 还没测通</span>';
+  return '<span class="tag red" style="flex:none" title="没配 SSH，面板只能管当前这台机器">SSH 未配 · 只能管当前机器</span>';
+}
+function sshSummaryText(machines) {
+  const remote = (machines || []).filter((m) => !m.local);
+  if (!remote.length) return '还没加远程机器';
+  const c = { ok: 0, untested: 0, none: 0 };
+  for (const m of remote) c[sshStateOf(m)]++;
+  return `${remote.length} 台远程 · SSH 已测通 ${c.ok}` + (c.untested ? ` · 已填未测 ${c.untested}` : '') + (c.none ? ` · 未配 ${c.none}` : '');
+}
+
 /* 设置页混合布局（参考 GitHub Settings 左侧目录+右侧内容、1Panel 分组导航）：
  * 桌面端目录+内容双栏，手机端目录列表点进子页面（#/settings/<子页>，返回键退回列表）；
  * 轻设置（游戏地址/插件入口/关于）留在总览，重的进子页面，面板安全单独危险区。 */
 const SETTINGS_SUBS = [
   { group: '服务器', items: [
-    { id: 'connect', card: 'connectCard', title: '接入当前服务器', desc: '改目录、开 REST、换令牌' },
-    { id: 'remote', card: 'remoteMachinesCard', title: '远程机器', desc: '世界在别的机器上时填 SSH 远程启停' },
-    { id: 'firewall', card: 'autoFirewallCard', title: '自动放行端口', desc: '开服时自动在本机防火墙放行' },
+    { id: 'remote', card: 'remoteMachinesCard', title: '远程机器', desc: '连接后自动检测 TShock/世界；没配 SSH 只能管当前机器' },
+    { id: 'firewall', card: 'autoFirewallCard', title: '自动放行端口', desc: '只管面板所在机器的防火墙' },
     { id: 'restart', card: 'arCard', title: '定时自动重启', desc: '每台错峰重启，有人在线顺延' },
   ] },
   { group: '面板', items: [
-    { id: 'paths', card: 'pathsCard', title: '服务器根目录与存档位置', desc: '根目录、世界与人物存档位置' },
+    { id: 'paths', card: 'pathsCard', title: '服务器根目录与存档位置', desc: '按云服务器分别设置' },
     { id: 'ai', card: 'aiCard', title: 'AI 助手', desc: '填接口地址和模型就能用' },
+    { id: 'diagnose', card: 'diagnoseCard', title: '诊断', desc: '环境检查 · 导出诊断包' },
   ] },
   { group: '安全', items: [
     { id: 'security', card: 'securityCard', title: '面板安全', desc: '面板密码与监听范围，改错可能进不来', danger: true },
@@ -6188,11 +6445,13 @@ function settingsSubId() {
 function applySettingsLayout(view, info) {
   const sub = settingsSubId();
   const flat = SETTINGS_SUBS.flatMap((g) => g.items);
-  const cur = flat.find((x) => x.id === sub) || null;
+  let cur = flat.find((x) => x.id === sub) || null;
+  const illegalSub = sub && !cur ? sub : '';
+  const liteAi = sub === 'ai' && S.edition === 'lite';
+  if (liteAi) cur = null;
   const ts = info.tshock || {};
   const statusOf = (id) => {
-    if (id === 'connect') return ts.hasToken ? '已连接' : '还没连接';
-    if (id === 'remote') return ((info.servers || []).length || 0) + ' 个世界';
+    if (id === 'remote') return S.remoteMachineCount != null ? S.remoteMachineCount + ' 台机器' : '';
     if (id === 'firewall') return info.autoFirewallMode === 'all' ? '放行全部游戏端口' : info.autoFirewallMode === 'selected' ? '只放行选中的端口' : '不自动放行';
     if (id === 'security') return info.passwordEnabled === false ? '没设密码' : '已设密码';
     return '';
@@ -6201,15 +6460,23 @@ function applySettingsLayout(view, info) {
   nav.className = 'set-nav';
   nav.setAttribute('aria-label', '设置目录');
   nav.innerHTML =
-    `<a class="set-nav-item${cur ? '' : ' active'}" href="#/settings"><span class="set-nav-main"><b>总览</b><span class="mini muted">游戏地址和常用入口</span></span><span class="set-chev">›</span></a>` +
+    `<a class="set-nav-item${cur ? '' : ' active'}"${cur ? '' : ' aria-current="page"'} href="#/settings"><span class="set-nav-main"><b>总览</b><span class="mini muted">游戏地址和常用入口</span></span><span class="set-chev">›</span></a>` +
     SETTINGS_SUBS.map((g) =>
       `<div class="set-nav-group">${esc(g.group)}</div>` +
-      g.items.map((x) =>
-        `<a class="set-nav-item${cur && cur.id === x.id ? ' active' : ''}${x.danger ? ' danger' : ''}" href="#/settings/${x.id}"><span class="set-nav-main"><b>${esc(x.title)}</b><span class="mini muted">${esc(x.desc)}</span>${statusOf(x.id) ? `<span class="mini set-status">${esc(statusOf(x.id))}</span>` : ''}</span><span class="set-chev">›</span></a>`
+      g.items.filter((x) => !(S.edition === 'lite' && x.id === 'ai')).map((x) =>
+        `<a class="set-nav-item${cur && cur.id === x.id ? ' active' : ''}${x.danger ? ' danger' : ''}"${cur && cur.id === x.id ? ' aria-current="page"' : ''} href="#/settings/${x.id}"><span class="set-nav-main"><b>${esc(x.title)}</b><span class="mini muted">${esc(x.desc)}</span><span class="mini set-status" data-status-for="${x.id}">${esc(statusOf(x.id))}</span></span><span class="set-chev">›</span></a>`
       ).join('')
     ).join('');
   const main = document.createElement('div');
   main.className = 'set-main';
+  if (illegalSub || liteAi) {
+    const note = document.createElement('div');
+    note.className = 'note warn';
+    note.innerHTML = liteAi
+      ? 'AI 助手在轻量版里不可用（没有 AI 引擎），已回到设置总览。'
+      : `没有「${esc(illegalSub)}」这个设置子页，链接可能写错了，已回到设置总览。从左边目录选一项进去。`;
+    main.appendChild(note);
+  }
   const back = document.createElement('div');
   back.className = 'set-back';
   back.innerHTML = `<a class="btn small ghost" href="#/settings">‹ 返回设置</a><b>${esc(cur ? cur.title : '')}</b>`;
@@ -6222,7 +6489,7 @@ function applySettingsLayout(view, info) {
   layout.appendChild(main);
   view.appendChild(layout);
   // 显隐：总览显示轻设置，子页面只显示对应卡
-  const overviewIds = ['detectBox', 'gameHostCard', 'pluginsLinkCard', 'aboutCard'];
+  const overviewIds = ['settingsStatusBar', 'detectBox', 'gameHostCard', 'pluginsLinkCard', 'aboutCard'];
   [...main.children].forEach((el) => {
     if (el === back) { el.hidden = !cur; return; }
     if (el === grid) {
@@ -6236,16 +6503,17 @@ function applySettingsLayout(view, info) {
       el.style.gridTemplateColumns = 'minmax(0,1fr)';
       return;
     }
-    if (!cur) { el.hidden = !overviewIds.includes(el.id); return; }
+    if (!cur) { el.hidden = !(overviewIds.includes(el.id) || el.classList.contains('note')); return; }
     el.hidden = el.id !== cur.card;
   });
   if (cur) {
     const card = main.querySelector('#' + cur.card);
-    if (card) card.classList.remove('is-collapsed');
+    if (card) { card.classList.remove('is-collapsed'); const h = card.querySelector('h3.c-toggle'); if (h) h.setAttribute('aria-expanded', 'true'); }
     const t = $('#pageTitle'); if (t) t.textContent = cur.title;
     const ps = $('#pageSub'); if (ps) ps.textContent = cur.desc;
   }
   window.scrollTo(0, 0);
+  scheduleCardCollapse();
 }
 
 async function renderSettings(view) {
@@ -6279,41 +6547,17 @@ async function renderSettings(view) {
         </label>`).join('');
 
   view.innerHTML = `
-  <div id="detectBox"></div>
-  <div class="card" id="connectCard">
-    <h3><span class="dot"></span>接入当前服务器 <span class="sub">改目录 / 开 REST / 换令牌（新建实例去「总控制台」）</span></h3>
-    <div class="steps">
-      <div class="step">
-        <b>1 · 找到服务器目录</b>
-        <div class="search-row" style="margin:8px 0 0">
-          <input id="tsDir" value="${esc(ts.dir || '')}" placeholder="D:\\Games\\TShock" />
-          <button class="btn primary" id="tsBrowse"><span class="btn-ic">${icon('folderOpen')}</span>选择文件夹</button>
-          <button class="btn" id="tsDetect">检测</button>
-        </div>
-        <div id="tsDirResult" class="mini muted" style="margin-top:8px">点「选择文件夹」在目录列表里选，选完会自动检测；也可以手动粘路径。</div>
-      </div>
-      <div class="step">
-        <b>2 · 打开 REST 接口</b>
-        <p class="mini muted" style="margin:6px 0 8px">面板是靠 TShock 自带的 REST 接口干活的，默认是关的。这一步会改 <code>tshock/config.json</code>（改前自动备份），改完要重启服务器。</p>
-        <button class="btn" id="tsEnable">一键开启 REST（7878）</button>
-      </div>
-      <div class="step">
-        <b>3 · 连接服务器</b>
-        <p class="mini muted" style="margin:6px 0 8px">连接状态：${ts.longTerm ? '<span class="tag green">已连接 · 长期令牌，重启游戏也不用重连</span>' : ts.hasToken ? '<span class="tag gold">已连接 · 令牌未确认长期</span>' : '<span class="tag">还没连接</span>'}</p>
-        ${ts.hasToken ? `
-        <details>
-          <summary class="mini" style="cursor:pointer">重新连接 / 换令牌（平时不用点）</summary>
-          <div style="margin-top:10px">${tokenFormHtml(ts)}</div>
-        </details>` : `
-        <div class="note"><b>第一次用？</b>面板靠令牌管理服务器，令牌要用游戏里的管理员账号换。没有管理员账号二选一：
-          <br/><b>方法一（推荐）</b>：下面填一个账号名和密码，点「一键创建服主账号并连接」，面板直接在游戏账号库里建好并连上，不用进游戏。${ts.localDb ? '' : '<span class="tag gold">当前实例不在本机，此方法不可用</span>'}
-          <br/><b>方法二</b>：进游戏，在聊天框输入 <code>/setup</code> 按提示设管理员账号密码（或在服务器控制台执行 <code>user add 账号 密码 superadmin</code>），再回来填下面点「连接并保存」。
-        </div>
-        ${tokenFormHtml(ts)}`}
-      </div>
+  <div class="card" id="settingsStatusBar" style="margin-bottom:16px">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+      <b style="flex:none">现在的状态</b>
+      <span class="tag ${ts.hasToken ? 'green' : 'gold'}">${ts.hasToken ? '当前服务器已连接' : '当前服务器还没连接'}</span>
+      <span class="tag ${info.passwordEnabled === false ? 'red' : 'green'}">${info.passwordEnabled === false ? '面板没设密码' : '面板已设密码'}</span>
+      <span class="mini muted" id="settingsSshSummary" style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">远程机器 SSH 状态读取中…</span>
+      <a class="btn small" href="#/settings/remote" style="flex:none">去配 SSH / 管远程机器</a>
     </div>
+    <div class="mini muted" style="margin-top:6px">只管面板这台不用 SSH、本机不用填私钥；要管别的云服务器，先配 SSH 并点「测试连接」测通，没测通之前面板只能管当前机器。</div>
   </div>
-
+  <div id="detectBox"></div>
   <div class="card" style="margin-top:16px" id="gameHostCard">
     <h3><span class="dot"></span>游戏地址 <span class="sub">玩家在游戏里填的域名 / 公网 IP，和面板地址分开</span></h3>
     <label class="field"><span>游戏域名 <span class="mini muted">（不要带 http:// 和端口；面板挂 panel. 子域名时，这里填主域名）</span></span>
@@ -6327,8 +6571,8 @@ async function renderSettings(view) {
   </div>
 
   <div class="card" style="margin-top:16px" id="autoFirewallCard">
-    <h3><span class="dot"></span>自动放行端口 <span class="sub">开服时自动在本机防火墙放行，先选好再保存</span></h3>
-    <div class="note">开服时自动在本机防火墙放行选中的端口，没选的不放行；云服务器还要在云控制台开安全组/云防火墙。</div>
+    <h3><span class="dot"></span>自动放行端口 <span class="sub">只管面板所在机器的防火墙，先选好再保存</span></h3>
+    <div class="note">开服时自动在面板所在机器的防火墙放行选中的端口；世界在远程机器时，那台的端口要在它自己的防火墙和云控制台安全组里放行，面板单独部署时这里可以不选。</div>
     ${info.needsLogin ? '<div class="note">登录后显示当前选择，参观模式只能看不能改。</div>' : ''}
     <label style="display:flex;gap:8px;align-items:center;padding:6px 0;flex-wrap:wrap">
       <input type="radio" name="afwMode" value="none" ${afwMode === 'none' ? 'checked' : ''} /> <b>不自动放行</b>
@@ -6355,15 +6599,76 @@ async function renderSettings(view) {
   </div>
 
   <div class="card" style="margin-top:16px" id="remoteMachinesCard" data-c-col-ready="1">
-    <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0"><span class="dot"></span><span style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">远程机器 <span class="sub">世界在别的机器上时，填它的 SSH，面板就能远程启停和自动重启</span></span><button class="btn small ghost" id="rmCardToggle" type="button" aria-expanded="true">收起</button></h3>
+    <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0"><span class="dot"></span><span style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">远程机器 <span class="sub">面板可以单独部署在一台没有世界的机器上，世界都在别的云服务器也行：填 SSH 就能远程启停、建世界和自动重启</span></span><button class="btn small ghost" id="rmCardToggle" type="button" aria-expanded="true">收起</button></h3>
     <div id="rmCardBody">
-    <div class="note">流程：加一台机器 → 生成密钥对，把公钥加到目标机 <code>~/.ssh/authorized_keys</code>（或粘贴已有私钥）→ 填启动/停止/状态命令 → 把实例绑到这台机器 → 点测试连接。命令里可用 <code>{service}</code>（实例的服务名）、<code>{world}</code>（世界标识）占位。私钥只存在面板数据目录的单独文件里（权限 600），不会显示出来。</div>
+    <div class="note" style="font-weight:600">核心：先配 SSH 才能管远程机器。没配 SSH，面板只能管当前这台机器；配好 SSH 后才能远程启停、建世界、一键部署。</div>
+    <div class="note">流程：加一台机器 → 生成密钥对，把公钥加到目标机 <code>~/.ssh/authorized_keys</code>（或粘贴已有私钥）→ 启动/停止/状态命令不填就默认，一般不用改 → 点测试连接，连接成功面板会自动检测这台上面的 TShock 和世界，有就自动加成服务器，没有会提示一键部署。命令里可用 <code>{service}</code>（实例的服务名）、<code>{world}</code>（世界标识）占位。私钥只存在面板数据目录的单独文件里（权限 600），不会显示出来。</div>
     <div class="note" style="border-color:var(--gold,#c9a227)">警告：这里存的私钥默认等于目标机的完整登录权限。建议给面板在目标机建专用低权限用户，并用受限 authorized_keys 只放行启停/状态命令。</div>
     <div id="rmList"><div class="mini muted">读取中…</div></div>
     <div class="btn-row" style="margin-top:10px">
       <button class="btn" id="rmAdd" type="button">+ 添加远程机器</button>
     </div>
     <div id="rmBindBox" style="margin-top:14px"></div>
+    <div id="localConnectBox" style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+      <h4 style="margin:0 0 4px">面板这台（本机服务器，不用 SSH、不用填私钥）</h4>
+      <div class="mini muted" style="margin-bottom:8px">本机有世界会自动加入机器列表；下面是本机改目录、开 REST、换令牌。远程机器不用在这里填，连接成功会自动检测它上面的 TShock 和世界并加入。</div>
+    <div class="steps">
+      <div class="step">
+        <b>1 · 找到服务器目录</b>
+        <div class="search-row" style="margin:8px 0 0">
+          <input id="tsDir" value="${esc(ts.dir || '')}" placeholder="服务端目录路径" />
+          <button class="btn primary" id="tsBrowse"><span class="btn-ic">${icon('folderOpen')}</span>选择文件夹</button>
+          <button class="btn" id="tsDetect">检测</button>
+        </div>
+        <div id="tsDirResult" class="mini muted" style="margin-top:8px">点「选择文件夹」在目录列表里选，选完会自动检测；也可以手动粘路径。</div>
+      </div>
+      <div class="step">
+        <b>2 · 打开 REST 接口</b>
+        <p class="mini muted" style="margin:6px 0 8px">面板是靠 TShock 自带的 REST 接口干活的，默认是关的。这一步会改 <code>tshock/config.json</code>（改前自动备份），改完要重启服务器。</p>
+        <button class="btn" id="tsEnable">一键开启 REST（7878）</button>
+      </div>
+      <div class="step">
+        <b>3 · 连接服务器</b>
+        <p class="mini muted" style="margin:6px 0 8px">连接状态：${ts.longTerm ? '<span class="tag green">已连接 · 长期令牌，重启游戏也不用重连</span>' : ts.hasToken ? '<span class="tag gold">已连接 · 令牌未确认长期</span>' : '<span class="tag">还没连接</span>'}</p>
+        ${ts.hasToken ? `
+        <details>
+          <summary class="mini" style="cursor:pointer">重新连接 / 换令牌（平时不用点）</summary>
+          <div style="margin-top:10px">${tokenFormHtml(ts)}</div>
+        </details>` : `
+        <div class="note"><b>第一次用？</b>面板靠令牌管理服务器，令牌要用游戏里的管理员账号换。没有管理员账号二选一：
+          <br/><b>方法一（推荐）</b>：下面填一个账号名和密码，点「一键创建服主账号并连接」，面板直接在游戏账号库里建好并连上，不用进游戏。${ts.localDb ? '' : '<span class="tag gold">当前实例不在本机，此方法不可用</span>'}
+          <br/><b>方法二</b>：进游戏，在聊天框输入 <code>/setup</code> 按提示设管理员账号密码（或在服务器控制台执行 <code>user add 账号 密码 superadmin</code>），再回来填下面点「连接并保存」。
+        </div>
+        ${tokenFormHtml(ts)}`}
+      </div>
+    </div>
+    </div>
+    <div id="rmDeployBox" style="margin-top:14px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+        <h4 style="margin:0;flex:1 1 auto;min-width:0">一键部署新世界到远程机器</h4>
+        <button class="btn small ghost" id="depToggle" type="button" aria-expanded="true">收起</button>
+      </div>
+      <div id="depBody" style="margin-top:8px">
+      <div class="note">选好机器和版本，面板经 SSH 在那台机器上装 TShock、建世界、开 REST，再自动绑回面板。不会覆盖已有世界。Windows 机器要先开 OpenSSH Server（设置 → 应用 → 可选功能 → OpenSSH 服务器，启动服务），面板用 PowerShell 部署。</div>
+      <div class="search-row">
+        <select id="depMachine"><option value="">先选远程机器</option></select>
+        <select id="depOs"><option value="linux">Linux 机器</option><option value="windows">Windows 机器</option></select>
+        <select id="depVersion"><option value="v6.2.2">TShock v6.2.2</option></select>
+      </div>
+      <div class="search-row">
+        <input id="depWorld" placeholder="世界名，例如 新世界" autocomplete="off" />
+        <input id="depPort" type="number" placeholder="游戏端口（默认 7777）" autocomplete="off" />
+        <input id="depSeed" placeholder="种子（留空随机）" autocomplete="off" />
+      </div>
+      <label class="field"><span>插件（可选）</span><select id="depPlugins"><option value="none">不装插件</option><option value="custom">自己填插件下载链接</option></select></label>
+      <textarea id="depPluginUrls" class="hide" rows="3" placeholder="每行一个插件 dll 的 https 直链"></textarea>
+      <div class="btn-row">
+        <button class="btn primary" id="depStart" type="button">一键部署</button>
+        <button class="btn ghost" id="depDry" type="button">先干跑校验</button>
+      </div>
+      <div id="depProgress" class="mini muted" style="margin-top:8px"></div>
+      </div>
+    </div>
     </div>
   </div>
 
@@ -6398,10 +6703,15 @@ async function renderSettings(view) {
         <option value="machine">整台电脑（权限最大，慎用）</option>
       </select>
     </label>
+    <div class="grid g2" style="gap:10px">
+      <label class="field"><span>温度 <span class="mini muted">（0 最稳，2 最发散）</span></span><input id="aiTemp" type="number" min="0" max="2" step="0.1" value="0.3" /></label>
+      <label class="field"><span>超时秒数</span><input id="aiTimeout" type="number" min="5" max="600" step="5" value="60" /></label>
+    </div>
     <div class="btn-row">
       <button class="btn primary" id="aiSave">3 · 保存并启用</button>
       <button class="btn" id="aiToggle">开关</button>
       <button class="btn ghost" id="aiTest">测试连通</button>
+      <button class="btn danger" id="aiClearKey">清除已存 Key</button>
     </div>
 
     <div class="ep-wrap">
@@ -6468,15 +6778,24 @@ async function renderSettings(view) {
   </div>
 
   <div class="card" style="margin-top:16px" id="pluginsLinkCard">
-    <h3><span class="dot"></span>插件 <span class="sub">已经单独成页</span></h3>
-    <div class="note">插件分两套：<a href="#/plugins">面板插件</a> 是给面板自己加功能（面板插件页）；<a href="#/store">TShock 插件</a> 管服务端 .dll。</div>
+    <h3><span class="dot"></span>插件 <span class="sub">TShock 插件与面板插件在同一页两个页签</span></h3>
+    <div class="note">插件分两套，都在<a href="#/plugins/tshock">插件页</a>的两个页签里：<a href="#/plugins/tshock">TShock 插件</a> 管服务端 .dll，<a href="#/plugins/panel">面板插件</a> 给面板自己加功能。</div>
   </div>
 
   <div class="grid g2" style="margin-top:16px" id="pathsSecurityGrid">
     <div class="card" id="pathsCard">
-      <h3><span class="dot"></span>服务器根目录与存档位置</h3>
-      <label class="field"><span>服务器根目录（选版本 / 建实例 / 扫描都只能在这个文件夹里面）</span>
-        <div class="pick-row"><input id="pRoot" value="${esc(info.rootDir || '')}" placeholder="例如 /opt/terraria-backends" /><button class="btn small" data-pick="pRoot" data-pick-root="1">选择</button></div>
+      <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0"><span class="dot"></span><span style="flex:1 1 0;min-width:0;overflow-wrap:anywhere">服务器根目录与存档位置 <span class="sub">每台云服务器的目录都不一样，按机器分别设置；点每台机器那一行展开改目录</span></span><button class="btn small ghost" id="pathsCardToggle" type="button" aria-expanded="${(() => { try { return localStorage.getItem('plaza.pathsCardCollapsed') === '1' ? 'false' : 'true'; } catch { return 'true'; } })()}">${(() => { try { return localStorage.getItem('plaza.pathsCardCollapsed') === '1' ? '展开' : '收起'; } catch { return '收起'; } })()}</button></h3>
+      <div id="pathsCardBody"${(() => { try { return localStorage.getItem('plaza.pathsCardCollapsed') === '1' ? ' hidden' : ''; } catch { return ''; } })()}>
+      <div class="mp-machine">
+        <button class="mp-head" type="button" data-mp-toggle="local" aria-expanded="${pathsMachineCollapsed('local') ? 'false' : 'true'}" title="点一下收起 / 展开">
+          <span class="mp-title">本机（面板所在的机器${(info.servers || []).some((x) => !x.remote) ? '' : ' · 可选'}）</span>
+          <span class="mp-summary mini muted">${(info.servers || []).some((x) => !x.remote) ? '本机世界：' + esc((info.servers || []).filter((x) => !x.remote).map((x) => x.name).join('、')) : '这台没有世界，目录不用填'}${info.rootDir ? ' · ' + esc(info.rootDir) : ''}</span>
+          <span class="mp-state">${pathsMachineCollapsed('local') ? '展开' : '收起'}</span>
+        </button>
+        <div class="mp-body"${pathsMachineCollapsed('local') ? ' hidden' : ''}>
+      <div class="mini muted" style="margin-bottom:8px">${(info.servers || []).some((x) => !x.remote) ? '本机世界：' + esc((info.servers || []).filter((x) => !x.remote).map((x) => x.name).join('、')) : '面板这台没有世界也可以，下面本机目录不用填；世界在远程云服务器，就填下面各台自己的目录。'}</div>
+      <label class="field"><span>本机服务器根目录（选版本 / 建实例 / 扫描都只能在这个文件夹里面）</span>
+        <div class="pick-row"><input id="pRoot" value="${esc(info.rootDir || '')}" placeholder="例如 /opt/terraria" /><button class="btn small" data-pick="pRoot" data-pick-root="1">选择</button></div>
       </label>
       <label class="field"><span>世界存档目录（.wld，留空 = 默认 ${esc((info.defaultPaths || {}).worlds || '根目录/Worlds')}）</span>
         <div class="pick-row"><input id="pWorlds" value="${esc(paths.worlds || '')}" placeholder="留空用默认位置" /><button class="btn small" data-pick="pWorlds">选择</button></div>
@@ -6487,8 +6806,12 @@ async function renderSettings(view) {
       <label class="field"><span>插件目录（ServerPlugins）</span>
         <div class="pick-row"><input id="pPlugins" value="${esc(paths.plugins || '')}" placeholder="...\\TShock-6.2.1...\\ServerPlugins" /><button class="btn small" data-pick="pPlugins">选择</button></div>
       </label>
-      <button class="btn primary" id="savePaths">保存目录</button>
-      <div class="note">根目录改完保存即生效（校验存在且可写）；世界 / 人物位置只能选根目录里面的文件夹，留空恢复默认。换根目录时旧存档位置不在新根里面会自动回到默认位置。</div>
+      <button class="btn primary" id="savePaths">保存本机目录</button>
+      <div class="note">本机根目录改完保存即生效（校验存在且可写）；世界 / 人物位置只能选根目录里面的文件夹，留空恢复默认。换根目录时旧存档位置不在新根里面会自动回到默认位置。</div>
+        </div>
+      </div>
+      <div id="machinePathsBox"><div class="mini muted" style="margin-top:14px">其他云服务器的目录读取中…</div></div>
+      </div>
     </div>
 
     <div class="card danger-zone" id="securityCard">
@@ -6496,7 +6819,8 @@ async function renderSettings(view) {
       <label class="ab-on" style="margin-bottom:10px"><input type="checkbox" id="pwdOn" ${info.passwordEnabled === false ? '' : 'checked'} /> 打开面板要输密码</label>
       <div class="note" id="pwdNote"></div>
       <div id="pwdBody">
-        <label class="field"><span>新的面板密码</span><input id="newPass" type="password" placeholder="至少 4 位" autocomplete="new-password" /></label>
+        <label class="field"><span>当前面板密码</span><input id="curPass" type="password" placeholder="改密码要先填现在的密码" autocomplete="current-password" /></label>
+        <label class="field"><span>新的面板密码</span><input id="newPass" type="password" placeholder="至少 10 位" autocomplete="new-password" /></label>
         <button class="btn" id="savePass">修改密码</button>
       </div>
       <div class="note danger">面板默认对整个局域网开着（0.0.0.0），手机和另一台电脑能直接管这台服，所以密码要够强。只在自己这台机器用，就把下面「监听范围」改回「只有本机」。</div>
@@ -6504,7 +6828,7 @@ async function renderSettings(view) {
       <label class="field" style="margin-top:12px"><span>监听范围 <span class="mini muted">（改完要重启面板；游戏服务器不受影响）</span></span>
         <select id="panelBind">
           <option value="lan" ${info.lanOpen ? 'selected' : ''}>整个局域网（手机 / 另一台电脑能远程开面板）</option>
-          <option value="local" ${info.lanOpen ? '' : 'selected'}>只有本机（最安全，远程打不开）</option>
+          <option value="local" ${info.lanOpen ? '' : 'selected'}>只有本机（外面直连打不开，只能走域名 443 转发打开，最安全）</option>
         </select>
       </label>
       <button class="btn" id="saveBind">保存监听范围</button>
@@ -6512,6 +6836,7 @@ async function renderSettings(view) {
     </div>
   </div>
 
+  <div id="diagnoseCard"></div>
   <div class="card" style="margin-top:16px" id="aboutCard">
     <h3><span class="dot"></span>关于</h3>
     <div class="kv">
@@ -6870,12 +7195,19 @@ async function renderSettings(view) {
       if (!baseUrl) return toast('还差一点', '先填 baseURL，模型可以后选', 'err');
       if (!/^https?:\/\//i.test(baseUrl)) return toast('地址格式不对', 'baseURL 要以 http:// 或 https:// 开头', 'err');
       const protocol = ($('#aiProtocol') || {}).value || 'openai';
-      const r = await api('/api/ai/config', { body: { protocol, baseUrl, model, apiKey, enabled: !!model, toolScope: ($('#aiScope') || {}).value || 'server' } });
+      const r = await api('/api/ai/config', { body: { protocol, baseUrl, model, apiKey, enabled: !!model, toolScope: ($('#aiScope') || {}).value || 'server', temperature: Number(($('#aiTemp') || {}).value), timeoutMs: Number(($('#aiTimeout') || {}).value) * 1000 } });
       if (!r.ok) return toast('保存失败', r.error, 'err');
       $('#aiKey').value = '';
       if (model) toast('已保存并启用', 'AI 助手已开启，点「测试连通」验一下');
       else toast('已保存草稿', '地址和 Key 已存，选好模型再点保存就启用');
       loadAI();
+      return;
+    }
+    if (e.target.id === 'aiClearKey') {
+      const ok = await confirmDialog({ title: '清除已存 Key', body: '清掉面板里存的 AI API Key？之后要重新填才能用。', okText: '清除' });
+      if (!ok) return;
+      const r = await api('/api/ai/config', { body: { clearKey: true } });
+      r.ok ? (toast('已清除 Key', ''), loadAI()) : toast('失败', r.error, 'err');
       return;
     }
     if (e.target.id === 'aiToggle') {
@@ -6926,6 +7258,34 @@ async function renderSettings(view) {
       if (input) input.value = '';
       return;
     }
+    if (e.target.id === 'arSave' || e.target.id === 'arNow') {
+      const runNow = e.target.id === 'arNow';
+      const on = $('#arOn');
+      const every = Number(($('#arEvery') || {}).value || 6);
+      const idle = $('#arIdle');
+      e.target.disabled = true;
+      const r = await api('/api/autorestart', {
+        body: { enabled: on ? on.checked : true, everyHours: every, idleOnly: idle ? idle.checked : true, runNow },
+      });
+      e.target.disabled = false;
+      if (!r.ok && !runNow) return toast('保存失败', r.error || '', 'err');
+      if (runNow) {
+        r.ok ? toast('已重启', r.note || '服务器重启完成') : toast('没重启', r.note || r.error || '跳过', 'err');
+      } else {
+        toast('已保存', on && on.checked ? `每 ${every} 小时检查一次` : '自动重启已关闭');
+      }
+      loadAutoRestart();
+      return;
+    }
+    if (e.target.id === 'depToggle') {
+      const body = $('#depBody');
+      const collapsed = !(body && body.hidden);
+      if (body) body.hidden = collapsed;
+      e.target.textContent = collapsed ? '展开' : '收起';
+      e.target.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      try { localStorage.setItem('plaza.rmDeployCollapsed', collapsed ? '1' : '0'); } catch {}
+      return;
+    }
     if (e.target.id === 'rmCardToggle') {
       const body = $('#rmCardBody');
       const collapsed = !(body && body.hidden);
@@ -6949,9 +7309,42 @@ async function renderSettings(view) {
       if (last) last.textContent = collapsed ? '展开' : '收起';
       try {
         const map = JSON.parse(localStorage.getItem('plaza.rmCollapsed') || '{}');
-        if (collapsed) map[box.dataset.rm] = 1; else delete map[box.dataset.rm];
+        map[box.dataset.rm] = collapsed ? 1 : 0;
         localStorage.setItem('plaza.rmCollapsed', JSON.stringify(map));
       } catch {}
+      return;
+    }
+
+    if (e.target.id === 'depPlugins') return;
+    if (e.target.id === 'depStart' || e.target.id === 'depDry') {
+      const dryRun = e.target.id === 'depDry';
+      const machineId = ($('#depMachine', view) || {}).value || '';
+      const worldName = (($('#depWorld', view) || {}).value || '').trim();
+      if (!machineId) return toast('先选机器', '选一台远程机器再部署', 'err');
+      if (!worldName) return toast('先填世界名', '给新世界起个名字', 'err');
+      if (!dryRun) {
+        const ok = await confirmDialog({ title: '一键部署到这台机器？', body: '面板会经 SSH 在目标机下载 TShock、建世界并启动，不覆盖已有世界。', okText: '开始部署' });
+        if (!ok) return;
+      }
+      const pluginUrls = ($('#depPlugins', view) || {}).value === 'custom'
+        ? (($('#depPluginUrls', view) || {}).value || '').split(/\n+/).map((x) => x.trim()).filter(Boolean) : [];
+      const r = await api('/api/remote-machines/deploy', { body: {
+        machineId, os: ($('#depOs', view) || {}).value || 'linux', version: ($('#depVersion', view) || {}).value || 'v6.2.2',
+        worldName, port: Number((($('#depPort', view) || {}).value || '').trim()) || 7777,
+        seed: (($('#depSeed', view) || {}).value || '').trim(), pluginUrls, dryRun,
+      } });
+      const prog = $('#depProgress', view);
+      if (!r.ok) { if (prog) prog.textContent = r.error || '部署没开始'; return toast('部署没开始', r.error || '', 'err'); }
+      const jobId = r.data.jobId;
+      const poll = async () => {
+        const sr = await api('/api/remote-machines/deploy/status?id=' + encodeURIComponent(jobId));
+        if (!sr.ok || !document.body.contains(view)) return;
+        const job = sr.data;
+        if (prog) prog.innerHTML = job.steps.map((x) => `${x.ok ? '✓' : '✕'} ${esc(x.name)}${x.note ? '：' + esc(x.note) : ''}`).join('<br>') + (job.state === 'running' ? '<br>部署中…' : job.state === 'done' ? '<br>部署完成，去总控制台「全部世界」里看这个世界。' : '<br>部署失败，改好后可重试。');
+        if (job.state === 'running') setTimeout(poll, 2500);
+        else if (job.state === 'done' && !job.dryRun) loadRemoteMachines();
+      };
+      poll();
       return;
     }
     if (e.target.id === 'rmAdd') {
@@ -7015,31 +7408,44 @@ async function renderSettings(view) {
       }
       const r = await api('/api/remote-machines/bind', { body: { bindings } });
       if (!r.ok) return toast('没保存', r.error || '', 'err');
+      rmBindSaved = JSON.stringify(rmBindState);
       toast('已保存', '实例绑定已保存');
       await loadRemoteMachines();
       return;
     }
     const rmBox = e.target.closest('.rm-machine');
-    if (rmBox && (e.target.closest('.rm-save') || e.target.closest('.rm-gen') || e.target.closest('.rm-test') || e.target.closest('.rm-del') || e.target.closest('.rm-preset') || e.target.closest('.rm-restricted') || e.target.closest('.rm-restricted-copy'))) {
+    if (rmBox && (e.target.closest('.rm-save') || e.target.closest('.rm-gen') || e.target.closest('.rm-test') || e.target.closest('.rm-scan') || e.target.closest('.rm-del') || e.target.closest('.rm-preset') || e.target.closest('.rm-restricted') || e.target.closest('.rm-restricted-copy'))) {
       const id = rmBox.dataset.rm;
       const out = rmBox.querySelector('.rm-out');
       if (e.target.closest('.rm-preset')) return;
       if (e.target.closest('.rm-save')) {
+        const connText = (rmBox.querySelector('.rm-conn') || {}).value || '';
+        const keyText = rmBox.querySelector('.rm-key').value.trim();
+        const hostText = rmBox.querySelector('.rm-host').value.trim();
+        const parsed = { ...parseSshConn(keyText), ...parseSshConn(hostText), ...parseSshConn(connText) };
+        const host = parseSshConn(hostText).host || (hostText && !/[@\s]/.test(hostText) ? hostText : '') || parsed.host || '';
+        const userText = rmBox.querySelector('.rm-user').value.trim();
+        const portText = rmBox.querySelector('.rm-port').value.trim();
+        const nameText = rmBox.querySelector('.rm-name').value.trim();
         const body = {
           id,
-          name: rmBox.querySelector('.rm-name').value.trim(),
-          host: rmBox.querySelector('.rm-host').value.trim(),
-          port: Number(rmBox.querySelector('.rm-port').value || 22),
-          user: rmBox.querySelector('.rm-user').value.trim() || 'root',
+          conn: connText.trim(),
+          name: nameText && !['远程机器', '远程服务器'].includes(nameText) ? nameText : (host || nameText),
+          host,
+          port: Number(portText) || parsed.port || 22,
+          user: userText && userText !== 'root' ? userText : (parsed.user || userText || 'root'),
           startCmd: rmBox.querySelector('.rm-start').value.trim(),
           stopCmd: rmBox.querySelector('.rm-stop').value.trim(),
           statusCmd: rmBox.querySelector('.rm-status').value.trim(),
           proxy: rmBox.querySelector('.rm-proxy').value.trim(),
-          privateKey: rmBox.querySelector('.rm-key').value.trim(),
+          privateKey: extractPrivateKey(keyText) || extractPrivateKey(connText) || keyText,
+          authMethod: (rmBox.querySelector('.rm-auth') || {}).value || 'key',
+          sshPassword: (rmBox.querySelector('.rm-ssh-password') || {}).value || '',
+          clearPassword: !!((rmBox.querySelector('.rm-clear-password') || {}).checked),
         };
         const r = await api('/api/remote-machines', { body });
         if (!r.ok) return toast('没保存', r.error || '', 'err');
-        toast('已保存', '远程机器已保存');
+        toast('已保存', body.host ? `远程机器已保存：${body.user}@${body.host}:${body.port}。点「测试连接并自动检测」，有 TShock/世界会自动加入` : '远程机器已保存，还差地址：粘连接串或补一个地址');
         await loadRemoteMachines();
         return;
       }
@@ -7052,11 +7458,24 @@ async function renderSettings(view) {
         await loadRemoteMachines();
         return;
       }
+      if (e.target.closest('.rm-scan')) {
+        if (out) out.textContent = '检测中…正在扫这台上面的 TShock 和世界';
+        const r = await api('/api/remote-machines/scan', { body: { id } });
+        const scan = r.data && r.data.scan;
+        toast(r.ok ? '检测完成' : '没检测成', r.ok ? (r.note || '') : (r.error || ''), r.ok ? '' : 'err');
+        await loadRemoteMachines();
+        showScanResult(id, scan, r.ok ? r.note : r.error);
+        return;
+      }
       if (e.target.closest('.rm-test')) {
-        if (out) out.textContent = '测试中…';
+        if (out) out.textContent = '测试中…通了会自动检测这台上面的 TShock 和世界';
         const r = await api('/api/remote-machines/test', { body: { id } });
-        if (out) out.textContent = r.ok ? (r.note || 'SSH 通了') : (r.error || '没通');
+        const scan = r.data && r.data.scan;
         toast(r.ok ? '通了' : '没通', r.ok ? (r.note || '') : (r.error || ''), r.ok ? '' : 'err');
+        await loadRemoteMachines(); // 刷新三档标签 + 自动加入的服务器
+        const fresh = document.querySelector(`.rm-machine[data-rm="${id}"] .rm-out`);
+        if (fresh) fresh.textContent = r.ok ? (r.note || 'SSH 通了') : (r.error || '没通');
+        if (r.ok) showScanResult(id, scan, '');
         return;
       }
       if (e.target.closest('.rm-restricted-copy')) {
@@ -7092,7 +7511,7 @@ async function renderSettings(view) {
         return;
       }
       if (e.target.closest('.rm-del')) {
-        const ok = await confirmDialog({ title: '删除这台远程机器？', body: '绑定的实例会解绑，存的私钥也会删掉。', okText: '删除', danger: true });
+        const ok = await confirmDialog({ title: '删除这台远程机器？', body: '绑定的实例会解绑，存的私钥和 SSH 密码也会删掉。', okText: '删除', danger: true });
         if (!ok) return;
         const r = await api('/api/remote-machines/delete', { body: { id } });
         if (!r.ok) return toast('没删掉', r.error || '', 'err');
@@ -7110,6 +7529,17 @@ async function renderSettings(view) {
       S.info.autoFirewallMode = r.mode;
       S.info.autoFirewallPorts = r.ports || [];
       toast('已保存', '自动放行设置已保存');
+      return;
+    }
+    const mpSave = e.target.closest && e.target.closest('[data-mp-save]');
+    if (mpSave) {
+      const box = mpSave.closest('[data-mp-machine]');
+      const val = (f) => { const el = box && box.querySelector('[data-mp-field="' + f + '"]'); return el ? el.value.trim() : ''; };
+      mpSave.disabled = true;
+      const r = await api('/api/settings/machine-paths', { body: { machineId: mpSave.dataset.mpSave, rootDir: val('rootDir'), worldsDir: val('worldsDir'), playersDir: val('playersDir'), pluginsDir: val('pluginsDir') } });
+      mpSave.disabled = false;
+      if (!r.ok) return toast('没保存', r.error || '保存失败', 'err');
+      toast('已保存', '这台云服务器的目录已保存' + (r.bound ? '，已同步到它上面的 ' + r.bound + ' 个世界' : ''));
       return;
     }
     if (e.target.id === 'savePaths') {
@@ -7131,10 +7561,19 @@ async function renderSettings(view) {
       return;
     }
     if (e.target.id === 'savePass') {
-      const password = $('#newPass').value.trim();
-      if (password.length < 4) return toast('太短', '至少 4 位', 'err');
-      const r = await api('/api/password', { body: { password } });
-      r.ok ? toast('已修改', '下次登录用新密码') : toast('失败', r.error, 'err');
+      const password = $('#newPass').value;
+      const currentPassword = ($('#curPass') || {}).value || '';
+      const firstSet = !!(S.info && S.info.mustSetPassword);
+      if (!firstSet && !currentPassword) return toast('先填当前密码', '改密码要先填现在的面板密码', 'err');
+      if (password.length < 10) return toast('太短', '新密码至少 10 位', 'err');
+      const body = firstSet ? { password } : { password, currentPassword };
+      const r = await api('/api/password', { body });
+      if (r.ok) {
+        $('#newPass').value = '';
+        const cur = $('#curPass'); if (cur) cur.value = '';
+        if (S.info) S.info.mustSetPassword = false;
+        toast('已修改', r.kicked ? `下次登录用新密码，已踢掉 ${r.kicked} 个其他会话` : '下次登录用新密码');
+      } else toast('失败', r.error, 'err');
     }
   });
 
@@ -7149,6 +7588,10 @@ async function renderSettings(view) {
       if (sel && [...sel.options].some((o) => o.value === e.target.value.trim())) sel.value = e.target.value.trim();
     }
     if (e.target.id === 'epBase' || e.target.id === 'epKey') epScheduleFetch();
+    if (e.target.closest && e.target.closest('.rm-conn, .rm-key, .rm-host')) {
+      const box = e.target.closest('.rm-machine');
+      if (box) applyRmConn(box, e.target.value);
+    }
   });
   view.addEventListener('change', (e) => {
     if (e.target.name === 'afwMode') {
@@ -7176,7 +7619,7 @@ async function renderSettings(view) {
         const ok = await confirmDialog({
           title: '关掉面板密码？',
           body: `<p>关掉之后，只要能打开面板地址的人（<span class="mono">${
-            S.info && S.info.lanOpen ? '局域网地址' : '本机 127.0.0.1:8791'
+            S.info && S.info.lanOpen ? '局域网地址' : '本机地址'
           }</span>）都能直接启停服务器、装插件、看备份，一下都不用输密码。</p>
           <p class="mini muted">自己一个人在家的电脑上关掉没问题；回头想开，再点一下这个开关，原来那个密码还在。</p>`,
           okText: '确定关闭',
@@ -7204,28 +7647,10 @@ async function renderSettings(view) {
       await saveAutoBest({ everyMin: Number(e.target.value) });
       return;
     }
-    if (e.target.id === 'arSave' || e.target.id === 'arNow') {
-      const runNow = e.target.id === 'arNow';
-      const on = $('#arOn');
-      const every = Number(($('#arEvery') || {}).value || 6);
-      const idle = $('#arIdle');
-      e.target.disabled = true;
-      const r = await api('/api/autorestart', {
-        body: { enabled: on ? on.checked : true, everyHours: every, idleOnly: idle ? idle.checked : true, runNow },
-      });
-      e.target.disabled = false;
-      if (!r.ok && !runNow) return toast('保存失败', r.error || '', 'err');
-      if (runNow) {
-        r.ok ? toast('已重启', r.note || '服务器重启完成') : toast('没重启', r.note || r.error || '跳过', 'err');
-      } else {
-        toast('已保存', on && on.checked ? `每 ${every} 小时检查一次` : '自动重启已关闭');
-      }
-      loadAutoRestart();
-      return;
-    }
   });
 
-  loadDetect();
+  const setSub = settingsSubId();
+  if (!setSub) loadDetect(); // 环境自检只在总览显示，子页不拉
   /* ---- 远程机器设置 ---- */
   const RM_PRESETS = {
     systemd: { startCmd: 'systemctl start {service}', stopCmd: 'systemctl stop {service}', statusCmd: 'systemctl is-active {service}' },
@@ -7234,41 +7659,72 @@ async function renderSettings(view) {
   let rmData = { machines: [], instances: [] };
   const rmCollapsedMap = () => { try { const x = JSON.parse(localStorage.getItem('plaza.rmCollapsed') || '{}'); return x && typeof x === 'object' ? x : {}; } catch { return {}; } };
   const rmMachineHtml = (m) => {
-    const collapsed = !!rmCollapsedMap()[m.id];
+    if (m.local) return `
+    <div class="rm-machine" data-rm="local" style="border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px;min-width:0">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+        <b style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">${esc(m.name || '本机')}</b>
+        <span class="tag green" style="flex:none">本机 · 自动检测加入</span>
+      </div>
+      <div class="mini muted" style="margin-top:6px">面板所在机器，检测到本机世界就自动加入机器列表，不用填 SSH、不用添加。世界：${esc((m.worlds || []).map((w) => w.name).join('、') || '无')}</div>
+    </div>`;
+    const collapsed = rmCollapsedMap()[m.id] === 1; // 远程页默认展开每台机器，用户明确收起过才记住
+    // 命令模板：三条都空 = 不填就默认；与预设一致就选中预设；其余是自己填的，别误报默认
+    const cmdPreset = !(m.startCmd || m.stopCmd || m.statusCmd) ? ''
+      : (m.startCmd === RM_PRESETS.systemd.startCmd && m.stopCmd === RM_PRESETS.systemd.stopCmd && m.statusCmd === RM_PRESETS.systemd.statusCmd) ? 'systemd'
+      : (m.startCmd === RM_PRESETS.script.startCmd && !m.stopCmd && !m.statusCmd) ? 'script' : 'custom';
     return `
     <div class="rm-machine${collapsed ? ' rm-collapsed' : ''}" data-rm="${esc(m.id)}" style="border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px;min-width:0">
       <button class="rm-toggle" type="button" aria-expanded="${collapsed ? 'false' : 'true'}" title="点一下收起 / 展开" style="display:flex;align-items:center;gap:8px;width:100%;min-width:0;background:none;border:0;color:inherit;cursor:pointer;padding:2px 0;text-align:left;font:inherit">
         <span class="rm-chev" aria-hidden="true">${collapsed ? '▸' : '▾'}</span>
         <b style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">${esc(m.name || '远程机器')}</b>
-        <span class="tag ${m.hasKey ? 'green' : ''}" style="flex:none">${m.hasKey ? '已配置私钥' : '还没配私钥'}</span>
+        ${sshTagHtml(m)}
         ${m.host ? `<span class="mini muted" style="flex:0 1 auto;min-width:0;overflow-wrap:anywhere">${esc(m.host)}</span>` : ''}
         <span class="mini muted" style="flex:none">${collapsed ? '展开' : '收起'}</span>
       </button>
       <div class="rm-body"${collapsed ? ' hidden' : ''}>
+      <label class="field" style="margin-top:10px"><span>连接串 / 私钥 <span class="mini muted">（粘这里就行，下面的可不填）</span></span><textarea class="rm-conn" rows="2" placeholder="ssh root@1.2.3.4 -p 22，或 root@1.2.3.4:2222，或直接粘私钥" autocomplete="off"></textarea></label>
+      <div class="mini muted">粘连接串自动识别地址、账号、端口；名称不填自动用地址，端口不填默认 22，账号不填默认 root，命令不填就默认。私钥本身不含地址，只粘私钥的话只需在下面补一个地址。</div>
+      <div class="mini rm-conn-out" style="margin-top:4px"></div>
       <div class="grid g2" style="gap:10px;margin-top:10px">
-        <label class="field"><span>名称</span><input class="rm-name" value="${esc(m.name || '')}" placeholder="例如 阿里云" autocomplete="off" /></label>
-        <label class="field"><span>地址（IP 或域名）</span><input class="rm-host" value="${esc(m.host || '')}" placeholder="例如 1.2.3.4" autocomplete="off" /></label>
-        <label class="field"><span>SSH 端口</span><input class="rm-port" type="number" min="1" max="65535" value="${esc(String(m.port || 22))}" autocomplete="off" /></label>
-        <label class="field"><span>账号</span><input class="rm-user" value="${esc(m.user || 'root')}" autocomplete="off" /></label>
+        <label class="field"><span>名称 <span class="mini muted">（不填就默认）</span></span><input class="rm-name" value="${esc(m.name || '')}" placeholder="不填就默认：自动用地址" autocomplete="off" /></label>
+        <label class="field"><span>地址（IP 或域名）<span class="mini muted">（连接串里有就不用填）</span></span><input class="rm-host" value="${esc(m.host || '')}" placeholder="例如 1.2.3.4" autocomplete="off" /></label>
+        <label class="field"><span>SSH 端口 <span class="mini muted">（不填就默认 22）</span></span><input class="rm-port" type="number" min="1" max="65535" value="${esc(String(m.port || ''))}" placeholder="不填就默认 22" autocomplete="off" /></label>
+        <label class="field"><span>账号 <span class="mini muted">（不填就默认 root）</span></span><input class="rm-user" value="${esc(m.user || '')}" placeholder="不填就默认 root" autocomplete="off" /></label>
       </div>
-      <label class="field"><span>命令模板</span>
+      <label class="field"><span>命令模板 <span class="mini muted">（不填就默认，一般不用改）</span></span>
         <select class="rm-preset">
-          <option value="">自己填</option>
-          <option value="systemd">systemd 服务（systemctl）</option>
-          <option value="script">启动脚本（停止走游戏内 /exit）</option>
+          <option value=""${cmdPreset === '' ? ' selected' : ''}>不填就默认（推荐，systemd 服务）</option>
+          <option value="systemd"${cmdPreset === 'systemd' ? ' selected' : ''}>systemd 服务（systemctl）</option>
+          <option value="script"${cmdPreset === 'script' ? ' selected' : ''}>启动脚本（停止走游戏内 /exit）</option>
+          <option value="custom"${cmdPreset === 'custom' ? ' selected' : ''}>自己填（下面已填的命令）</option>
         </select>
       </label>
-      <label class="field"><span>启动命令</span><input class="rm-start" value="${esc(m.startCmd || '')}" placeholder="systemctl start {service}" autocomplete="off" /></label>
-      <label class="field"><span>停止命令 <span class="mini muted">（留空 = 用 REST /exit 存档退出）</span></span><input class="rm-stop" value="${esc(m.stopCmd || '')}" placeholder="systemctl stop {service}" autocomplete="off" /></label>
-      <label class="field"><span>状态命令 <span class="mini muted">（输出 active / inactive）</span></span><input class="rm-status" value="${esc(m.statusCmd || '')}" placeholder="systemctl is-active {service}" autocomplete="off" /></label>
-      <label class="field"><span>代理 <span class="mini muted">（可选；目标机只在内网/组网里时填，如 Tailscale 的 SOCKS5）</span></span><input class="rm-proxy" value="${esc(m.proxy || '')}" placeholder="socks5://127.0.0.1:1055" autocomplete="off" /></label>
-      <div class="mini muted">私钥：${m.hasKey ? '已配置' + (m.fingerprint ? ' · 指纹 ' + esc(m.fingerprint) : '') : '还没配'}</div>
-      ${m.publicKey ? `<label class="field"><span>公钥（加到目标机 ~/.ssh/authorized_keys）</span><textarea class="rm-pub" rows="2" readonly>${esc(m.publicKey)}</textarea></label>` : ''}
-      <label class="field"><span>粘贴已有私钥 <span class="mini muted">（留空不改；无密码的私钥）</span></span><textarea class="rm-key" rows="2" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autocomplete="off"></textarea></label>
+      <div class="mini muted" style="margin:-2px 0 6px">下面启动 / 停止 / 状态命令都可以不填，空着就用默认；只有这台机器的启动方式和默认不一样时才自己填。</div>
+      <label class="field"><span>启动命令 <span class="mini muted">（不填就默认）</span></span><input class="rm-start" value="${esc(m.startCmd || '')}" placeholder="不填就默认：systemctl start {service}" autocomplete="off" /></label>
+      <label class="field"><span>停止命令 <span class="mini muted">（不填就默认：用 REST /exit 存档退出）</span></span><input class="rm-stop" value="${esc(m.stopCmd || '')}" placeholder="不填就默认：REST /exit 存档退出" autocomplete="off" /></label>
+      <label class="field"><span>状态命令 <span class="mini muted">（不填就默认，输出 active / inactive）</span></span><input class="rm-status" value="${esc(m.statusCmd || '')}" placeholder="不填就默认：systemctl is-active {service}" autocomplete="off" /></label>
+      <label class="field"><span>代理 <span class="mini muted">（不填就默认：直连，不走代理；目标机只在内网/组网里时才填，如 Tailscale 的 SOCKS5）</span></span><input class="rm-proxy" value="${esc(m.proxy || '')}" placeholder="不填就默认：直连，例如 socks5://127.0.0.1:1055" autocomplete="off" /></label>
+      <label class="field"><span>SSH 登录方式 <span class="mini muted">（私钥和密码二选一，填一个就行）</span></span>
+        <select class="rm-auth">
+          <option value="key" ${m.authMethod !== 'password' ? 'selected' : ''}>私钥登录（推荐）</option>
+          <option value="password" ${m.authMethod === 'password' ? 'selected' : ''}>密码登录</option>
+        </select>
+      </label>
+      <div class="rm-auth-key" ${m.authMethod === 'password' ? 'hidden' : ''}>
+        <div class="mini muted">私钥：${m.hasKey ? '已配置' + (m.fingerprint ? ' · 指纹 ' + esc(m.fingerprint) : '') : '还没配'}</div>
+        ${m.publicKey ? `<label class="field"><span>公钥（加到目标机 ~/.ssh/authorized_keys）</span><textarea class="rm-pub" rows="2" readonly>${esc(m.publicKey)}</textarea></label>` : ''}
+        <label class="field"><span>粘贴已有私钥 <span class="mini muted">（也可粘上面那个框；不填就默认：不改已有的；无密码的私钥）</span></span><textarea class="rm-key" rows="2" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autocomplete="off"></textarea></label>
+      </div>
+      <div class="rm-auth-password" ${m.authMethod === 'password' ? '' : 'hidden'}>
+        <label class="field"><span>SSH 密码 <span class="mini muted">（${m.hasPassword ? '已保存，加密存放、不显示；留空不改，填新密码覆盖' : '填这台机器的 SSH 登录密码，加密保存、不显示'}）</span></span><input class="rm-ssh-password" type="password" placeholder="${m.hasPassword ? '已保存（留空不改）' : 'SSH 登录密码'}" autocomplete="new-password" /></label>
+        ${m.hasPassword ? '<label class="mini muted" style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="rm-clear-password" /> 清除已保存的密码（保存后生效）</label>' : ''}
+        <div class="mini muted">密码登录不用配私钥。密码加密存在面板数据目录（权限 600），不会显示出来；目标机要允许密码登录。</div>
+      </div>
       <div class="btn-row">
         <button class="btn small primary rm-save" type="button">保存这台机器</button>
         <button class="btn small rm-gen" type="button">生成密钥对</button>
-        <button class="btn small rm-test" type="button">测试连接</button>
+        <button class="btn small rm-test" type="button">测试连接并自动检测</button>
+        <button class="btn small rm-scan" type="button">重新检测这台</button>
         <button class="btn small ghost rm-restricted" type="button">受限钥匙示例</button>
         <button class="btn small ghost rm-del" type="button">删除</button>
       </div>
@@ -7280,10 +7736,13 @@ async function renderSettings(view) {
         <textarea class="rm-restricted-out mono" rows="4" readonly style="overflow-wrap:anywhere;width:100%;box-sizing:border-box;margin-top:6px"></textarea>
       </div>
       <div class="mini rm-out" style="margin-top:6px"></div>
+      <div class="mini rm-scan-out" style="margin-top:6px">${m.lastScan ? esc(m.lastScan.found ? `上次自动检测：${m.lastScan.tshockCount} 套 TShock、${m.lastScan.worldCount} 个世界` : '上次自动检测：没找到 TShock 和世界，可一键部署') : ''}</div>
       </div>
     </div>`;
   };
   let rmBindState = {};
+  let rmBindSaved = '';
+  const rmBindDirty = () => JSON.stringify(rmBindState) !== rmBindSaved;
   const syncRmBindFromDom = () => {
     document.querySelectorAll('.rm-world-chip').forEach((chip) => {
       const st = rmBindState[chip.dataset.bind];
@@ -7303,11 +7762,11 @@ async function renderSettings(view) {
           ${bound ? `<button class="btn small ghost rm-chip-remove" type="button" data-bind="${esc(inst.id)}">移除</button>` : ''}
         </div>
         <details style="margin-top:4px;min-width:0">
-          <summary class="mini muted" style="cursor:pointer">高级（一般不用填）</summary>
-          <div class="mini muted" style="margin:6px 0">服务名是 systemd 服务名、世界标识是启动脚本参数，命令模板里用到才需要填，已填好的不用动。</div>
+          <summary class="mini muted" style="cursor:pointer">高级（不填就默认）</summary>
+          <div class="mini muted" style="margin:6px 0">服务名、世界标识都可以不填：不填就默认，世界标识按世界登记推导、服务名按 terraria-世界标识推导；命令模板里用到才需要对上，已填好的不用动。</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;min-width:0">
-            <label class="field" style="flex:1 1 160px;min-width:0"><span>服务名（systemd 服务名）</span><input class="rm-bind-service" style="min-width:0;max-width:100%;box-sizing:border-box" value="${esc(st.serviceName || '')}" placeholder="例如 terraria-zenith" autocomplete="off" /></label>
-            <label class="field" style="flex:1 1 160px;min-width:0"><span>世界标识（启动脚本参数）</span><input class="rm-bind-world" style="min-width:0;max-width:100%;box-sizing:border-box" value="${esc(st.worldKey || '')}" placeholder="例如 zenith" autocomplete="off" /></label>
+            <label class="field" style="flex:1 1 160px;min-width:0"><span>服务名（systemd 服务名）<span class="mini muted">（不填就默认）</span></span><input class="rm-bind-service" style="min-width:0;max-width:100%;box-sizing:border-box" value="${esc(st.serviceName || '')}" placeholder="不填就默认：terraria-{世界标识}" autocomplete="off" /></label>
+            <label class="field" style="flex:1 1 160px;min-width:0"><span>世界标识（启动脚本参数）<span class="mini muted">（不填就默认）</span></span><input class="rm-bind-world" style="min-width:0;max-width:100%;box-sizing:border-box" value="${esc(st.worldKey || '')}" placeholder="不填就默认：按世界登记推导" autocomplete="off" /></label>
           </div>
         </details>
       </div>`;
@@ -7316,19 +7775,29 @@ async function renderSettings(view) {
     const bind = $('#rmBindBox', view);
     if (!bind) return;
     let bindCollapsed = false;
-    try { bindCollapsed = localStorage.getItem('plaza.rmBindCollapsed') === '1'; } catch {}
+    try { bindCollapsed = localStorage.getItem('plaza.rmBindCollapsed') === '1'; } catch { bindCollapsed = false; } // 远程页默认展开绑定区
     const insts = rmData.instances || [];
     const unbound = insts.filter((x) => !(rmBindState[x.id] && rmBindState[x.id].machineId));
-    const addRow = (mid) => unbound.length ? `
+    // 选项只列这台机器已有的世界（按世界登记的所在机器匹配），别台/本机的世界不出现在这台的下拉里
+    const rmMachineKey = (v) => String(v || '').replace(/[（(][^）)]*[）)]\s*$/, '').trim().toLowerCase();
+    const addRow = (mid, mName) => {
+      const target = rmMachineKey(mName);
+      const candidates = unbound.filter((x) => {
+        const own = rmMachineKey(x.machine);
+        return own && target && (own === target || own.startsWith(target) || target.startsWith(own));
+      });
+      if (!candidates.length) return '<div class="mini muted" style="margin-top:8px">这台机器上没有可加入的世界（选项只列这台机器已有的世界）</div>';
+      return `
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0;margin-top:8px">
           <select class="rm-group-add-sel" style="flex:1 1 160px;min-width:0;max-width:100%">
             <option value="">选择要加进来的世界</option>
-            ${unbound.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}
+            ${candidates.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}
           </select>
           <button class="btn small rm-group-add" type="button">加入这台机器</button>
-        </div>` : '';
+        </div>`;
+    };
     const groupCollapsedMap = (() => { try { const x = JSON.parse(localStorage.getItem('plaza.rmBindGroupCollapsed') || '{}'); return x && typeof x === 'object' ? x : {}; } catch { return {}; } })();
-    const groupDefaultCollapsed = (rmData.machines.length + 1) >= 4;
+    const groupDefaultCollapsed = false; // 远程页默认展开每台机器的绑定分组
     const groupHtml = (mid, title, list, bound, hint) => {
       const key = mid || '__local__';
       const collapsed = key in groupCollapsedMap ? !!groupCollapsedMap[key] : groupDefaultCollapsed;
@@ -7337,15 +7806,15 @@ async function renderSettings(view) {
         <button class="rm-group-toggle" type="button" aria-expanded="${collapsed ? 'false' : 'true'}" title="点一下收起 / 展开" style="display:flex;align-items:center;gap:8px;width:100%;min-width:0;background:none;border:0;color:inherit;cursor:pointer;padding:2px 0;text-align:left;font:inherit">
           <span class="rm-group-chev" aria-hidden="true" style="flex:none">${collapsed ? '▸' : '▾'}</span>
           <b style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">${esc(title)}</b>
-          <span class="mini muted" style="flex:none"><span>跑着</span> ${list.length} <span>个世界</span></span>
+          <span class="mini muted" style="flex:none">${list.length} <span>个实例</span></span>
           <span class="mini muted rm-group-state" style="flex:none">${collapsed ? '展开' : '收起'}</span>
         </button>
         <div class="rm-group-body"${collapsed ? ' hidden' : ''}>
         ${hint ? `<div class="mini muted" style="margin:4px 0 0">${hint}</div>` : ''}
         <div style="display:grid;gap:8px;margin-top:8px;min-width:0">
-          ${list.length ? list.map((x) => rmWorldChip(x, bound)).join('') : '<div class="mini muted">还没绑世界</div>'}
+          ${list.length ? list.map((x) => rmWorldChip(x, bound)).join('') : '<div class="mini muted">这里还没有实例</div>'}
         </div>
-        ${bound ? addRow(mid) : ''}
+        ${bound ? addRow(mid, title) : ''}
         </div>
       </div>`;
     };
@@ -7355,11 +7824,23 @@ async function renderSettings(view) {
         <button class="btn small ghost" id="rmBindToggle" type="button" aria-expanded="${bindCollapsed ? 'false' : 'true'}">${bindCollapsed ? '展开' : '收起'}</button>
       </div>
       <div id="rmBindBody"${bindCollapsed ? ' hidden' : ''}>
-      <div class="mini muted" style="margin:4px 0 8px">按机器看：每台云服务器下面是它跑的世界。加错了点世界旁边的「移除」，再加到对的机器，最后点「保存绑定」。</div>` +
+      <div class="mini muted" style="margin:4px 0 8px">按机器看：每台机器下面是绑在它上面的世界，每台的下拉选项只列这台机器已有的世界。加错了点世界旁边的「移除」，最后点「保存绑定」；没保存的改动会保留并标出来。</div>` +
       rmData.machines.map((m) => groupHtml(m.id, m.name || m.id, insts.filter((x) => rmBindState[x.id] && rmBindState[x.id].machineId === m.id), true, '')).join('') +
-      groupHtml('', '本机 / 未绑定', unbound, false, '这些世界在本机跑，或还没选机器；要远程管就把它们加到上面某台机器。') +
-      `<div class="btn-row" style="margin-top:10px"><button class="btn small primary" id="rmBindSave" type="button">保存绑定</button></div>
+      (unbound.length ? groupHtml('', '还没绑机器的世界', unbound, false, '这些世界还没绑到任何机器；把它们加到上面对应的机器，再点「保存绑定」。') : '') +
+      `<div class="btn-row" style="margin-top:10px"><button class="btn small primary" id="rmBindSave" type="button">保存绑定</button>${rmBindDirty() ? '<span class="tag gold">有未保存的绑定改动</span>' : ''}</div>
       </div>`;
+  };
+  const showScanResult = (id, scan, fallbackText) => {
+    const box = document.querySelector(`.rm-machine[data-rm="${id}"] .rm-scan-out`);
+    if (box) box.textContent = (scan && (scan.note || scan.error)) || fallbackText || '';
+    if (scan && scan.needDeploy) {
+      const depSel = $('#depMachine', view);
+      if (depSel) depSel.value = id;
+      const depBody = $('#depBody', view); if (depBody) depBody.hidden = false;
+      const depBox = $('#rmDeployBox', view);
+      if (depBox) depBox.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      toast('这台还没装 TShock', '已帮你选好这台机器，在一键部署里填世界名就能装', 'warn');
+    }
   };
   const loadRemoteMachines = async () => {
     const box = $('#rmList', view);
@@ -7369,44 +7850,140 @@ async function renderSettings(view) {
       if (!document.body.contains(view)) return;
       if (!r.ok) { box.innerHTML = `<div class="mini muted">${esc(r.error || '登录后才能看远程机器设置')}</div>`; return; }
       rmData = r.data || rmData;
-      box.innerHTML = rmData.machines.map(rmMachineHtml).join('') || '<div class="mini muted">还没有远程机器，点下面添加。</div>';
+      box.innerHTML = rmData.machines.map(rmMachineHtml).join('') || '<div class="mini muted">还没有机器：面板这台有世界会自动出现在这里；世界在别的云服务器，点下面添加。</div>';
+      const keepDirty = rmBindSaved && rmBindDirty() ? JSON.parse(JSON.stringify(rmBindState)) : null;
       rmBindState = {};
       for (const inst of rmData.instances || []) {
-        rmBindState[inst.id] = { machineId: inst.remoteMachineId || '', serviceName: inst.serviceName || '', worldKey: inst.worldKey || '' };
+        rmBindState[inst.id] = { machineId: inst.machineId || inst.remoteMachineId || '', serviceName: inst.serviceName || '', worldKey: inst.worldKey || '' };
       }
+      rmBindSaved = JSON.stringify(rmBindState);
+      if (keepDirty) {
+        for (const id of Object.keys(keepDirty)) if (rmBindState[id]) rmBindState[id] = keepDirty[id];
+        toast('绑定改动已保留', '刚才没保存的绑定改动还在，确认后点「保存绑定」', 'warn');
+      }
+      S.remoteMachineCount = (rmData.machines || []).length;
+      const stEl = document.querySelector('[data-status-for="remote"]');
+      if (stEl) stEl.textContent = sshSummaryText(rmData.machines);
+      const barEl = $('#settingsSshSummary', view);
+      if (barEl) barEl.textContent = sshSummaryText(rmData.machines);
       renderRmBind();
+      const depSel = $('#depMachine', view);
+      if (depSel) depSel.innerHTML = '<option value="">先选远程机器</option>' + rmData.machines.filter((m) => !m.local).map((m) => `<option value="${esc(m.id)}">${esc(m.name || m.id)}（${esc(m.host || '还没填地址')}）</option>`).join('');
+      api('/api/tshock/versions').then((vr) => {
+        const vs = $('#depVersion', view);
+        if (vs && vr.ok && vr.data.versions.length) vs.innerHTML = vr.data.versions.map((x) => `<option value="${esc(x.tag)}">TShock ${esc(x.tag)}</option>`).join('');
+      }).catch(() => {});
     } catch {
-      if (document.body.contains(view)) box.innerHTML = '<div class="mini muted">远程机器读取失败</div>';
+      if (document.body.contains(view)) box.innerHTML = '<div class="mini muted">远程机器读取失败：网络或面板异常，刷新页面重试</div>';
     }
   };
   const applyRmCardCollapse = () => {
-    let collapsed = false;
+    let collapsed = false; // 远程页默认展开整卡；用户明确收起过（记 1）才收起
     try { collapsed = localStorage.getItem('plaza.rmCardCollapsed') === '1'; } catch {}
+    const depBody = $('#depBody', view); const depBtn = $('#depToggle', view);
+    let depCollapsed = false;
+    try { depCollapsed = localStorage.getItem('plaza.rmDeployCollapsed') === '1'; } catch {}
+    if (depBody) depBody.hidden = depCollapsed;
+    if (depBtn) { depBtn.textContent = depCollapsed ? '展开' : '收起'; depBtn.setAttribute('aria-expanded', depCollapsed ? 'false' : 'true'); }
     const body = $('#rmCardBody', view);
     const btn = $('#rmCardToggle', view);
     if (body) body.hidden = collapsed;
     if (btn) { btn.textContent = collapsed ? '展开' : '收起'; btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true'); }
   };
   applyRmCardCollapse();
-  loadRemoteMachines();
+  if (setSub === 'remote') loadRemoteMachines(); // 隐藏的子页不拉接口，进远程机器子页才读
+  if (!setSub) { // 总览状态条：拉一次远程机器填 SSH 三档汇总（失败就如实说，不编）
+    api('/api/remote-machines').then((r) => {
+      const barEl = $('#settingsSshSummary', view);
+      if (!barEl || !document.body.contains(view)) return;
+      if (r && r.ok && r.data) {
+        barEl.textContent = sshSummaryText(r.data.machines);
+        S.remoteMachineCount = (r.data.machines || []).length;
+        const stEl = document.querySelector('[data-status-for="remote"]');
+        if (stEl) stEl.textContent = sshSummaryText(r.data.machines);
+      } else barEl.textContent = '登录后显示远程机器 SSH 状态';
+    }).catch(() => { const barEl = $('#settingsSshSummary', view); if (barEl) barEl.textContent = '远程机器 SSH 状态读取失败，刷新重试'; });
+  }
+  const loadMachinePaths = async () => {
+    const box = $('#machinePathsBox', view);
+    if (!box) return;
+    try {
+      const r = await api('/api/remote-machines');
+      if (!document.body.contains(view)) return;
+      const machines = ((r.ok && r.data && r.data.machines) || []).filter((m) => !m.local); // 本机目录在上面一组，这里只列远程
+      if (!r.ok || machines.some((m) => String(m.id).startsWith('demo-'))) {
+        box.innerHTML = '<div class="mini muted" style="margin-top:14px">登录后这里会按台列出其他云服务器的目录。</div>';
+        return;
+      }
+      if (!machines.length) {
+        box.innerHTML = '<div class="mini muted" style="margin-top:14px">还没有其他云服务器；去「远程机器」添加后，这里会按台列出各自的目录。</div>';
+        return;
+      }
+      const instances = (r.data && r.data.instances) || [];
+      const field = (label, name, value, ph) => `<label class="field"><span>${label}</span><input data-mp-field="${name}" class="mono" value="${esc(value || '')}" placeholder="${esc(ph)}" autocomplete="off" /></label>`;
+      box.innerHTML = machines.map((m) => {
+        const worlds = instances.filter((x) => x.remoteMachineId === m.id).map((x) => x.name);
+        const mpCol = pathsMachineCollapsed(m.id);
+        return `<div class="mp-machine" data-mp-machine="${esc(m.id)}">
+          <button class="mp-head" type="button" data-mp-toggle="${esc(m.id)}" aria-expanded="${mpCol ? 'false' : 'true'}" title="点一下收起 / 展开">
+            <span class="mp-title">${esc(m.name || m.id)}${m.host ? ' <span class="mini muted">' + esc(m.host) + '</span>' : ''}</span>
+            <span class="mp-summary mini muted">世界：${esc(worlds.join('、') || '还没绑定世界')}${m.rootDir ? ' · ' + esc(m.rootDir) : ' · 不填就默认：自动找'}</span>
+            <span class="mp-state">${mpCol ? '展开' : '收起'}</span>
+          </button>
+          <div class="mp-body"${mpCol ? ' hidden' : ''}>
+          <div class="mini muted" style="margin-bottom:8px">这台上面的世界：${esc(worlds.join('、') || '还没绑定世界')}。下面填的是这台机器上的路径，都可以不填，不填就默认：面板自动找常见位置。</div>
+          ${field('这台的服务器根目录（不填就默认）', 'rootDir', m.rootDir, '不填就默认：自动找，例如 ~/terraria-backends')}
+          ${field('这台的世界存档目录（.wld）（不填就默认）', 'worldsDir', m.worldsDir, '不填就默认：自动找，例如 ~/terraria-backends/data/worlds')}
+          ${field('这台的人物存档目录（.plr）（不填就默认）', 'playersDir', m.playersDir, '不填就默认：自动找，例如 ~/terraria-backends/data/players')}
+          ${field('这台的插件目录（ServerPlugins）（不填就默认）', 'pluginsDir', m.pluginsDir, '不填就默认：自动找')}
+          <button class="btn primary" type="button" data-mp-save="${esc(m.id)}">保存这台的目录</button>
+          </div>
+        </div>`;
+      }).join('');
+    } catch {
+      if (document.body.contains(view)) box.innerHTML = '<div class="mini muted" style="margin-top:14px">其他云服务器目录读取失败，刷新页面重试</div>';
+    }
+  };
+  if (setSub === 'paths') loadMachinePaths();
   view.addEventListener('change', (e) => {
+    const authSel = e.target.closest && e.target.closest('.rm-auth');
+    if (authSel) {
+      const box = authSel.closest('.rm-machine');
+      if (box) {
+        const keyBox = box.querySelector('.rm-auth-key'); const pwBox = box.querySelector('.rm-auth-password');
+        if (keyBox) keyBox.hidden = authSel.value === 'password';
+        if (pwBox) pwBox.hidden = authSel.value !== 'password';
+      }
+      return;
+    }
+    if (e.target.closest && e.target.closest('.rm-bind-service, .rm-bind-world')) { syncRmBindFromDom(); renderRmBind(); return; }
+    if (e.target.id === 'depPlugins') {
+      const ta = $('#depPluginUrls', view);
+      if (ta) ta.classList.toggle('hide', e.target.value !== 'custom');
+      return;
+    }
     const sel = e.target.closest('.rm-preset');
-    if (!sel || !RM_PRESETS[sel.value]) return;
+    if (!sel) return;
     const box = sel.closest('.rm-machine');
     if (!box) return;
+    if (sel.value === '') { // 不填就默认：三条命令清掉空着，保存后按默认模板走
+      box.querySelector('.rm-start').value = '';
+      box.querySelector('.rm-stop').value = '';
+      box.querySelector('.rm-status').value = '';
+      return;
+    }
+    if (!RM_PRESETS[sel.value]) return; // 自己填：不动下面已填的命令
     box.querySelector('.rm-start').value = RM_PRESETS[sel.value].startCmd;
     box.querySelector('.rm-stop').value = RM_PRESETS[sel.value].stopCmd;
     box.querySelector('.rm-status').value = RM_PRESETS[sel.value].statusCmd;
   });
 
   applySettingsLayout(view, info);
-  loadAI();
-  loadEps();
-  loadAutoBest();
-  loadAutoRestart();
+  if (setSub === 'ai' && S.edition !== 'lite') { loadAI(); loadEps(); loadAutoBest(); setTimeout(() => scanPoll(false), 700); }
+  if (setSub === 'restart') loadAutoRestart();
+  if (setSub === 'diagnose') renderDiagnose($('#diagnoseCard', view));
   paintPwd(S.info);
   S.epEdit = '';
-  setTimeout(() => scanPoll(false), 700);
 }
 
 
@@ -7540,13 +8117,24 @@ function bindPanelPluginsEvents(view) {
   });
 }
 
-async function renderPlugins(view) {
+async function renderPlugins(view, forceTab) {
+  const sub = (location.hash || '').replace('#/plugins/', '').split('?')[0];
+  const tab = forceTab || (sub === 'panel' ? 'panel' : 'tshock');
   view.innerHTML = `
-  <div class="note">这一页是<b>面板插件</b>：一个文件夹 + 一段 js，给面板自己加功能（定时做事、接自己的服务、改页面数据），不用改面板代码，也不会碰游戏服务端。<br>
-    <b>TShock 插件</b>是另一套：服务端 <code>.dll</code>，管「游戏里有什么功能」，在 <a href="#/store">TShock 插件</a> 页装。</div>
+  <div class="tabs" style="margin-bottom:14px">
+    <a class="tab ${tab === 'tshock' ? 'active' : ''}" href="#/plugins/tshock" style="text-decoration:none">TShock 插件<span class="mini muted"> · 服务端 .dll，管游戏里有什么功能</span></a>
+    <a class="tab ${tab === 'panel' ? 'active' : ''}" href="#/plugins/panel" style="text-decoration:none">面板插件<span class="mini muted"> · 给面板自己加功能，不碰游戏服务端</span></a>
+  </div>
+  <div id="pluginTabBody"></div>`;
+  const body = view.querySelector('#pluginTabBody');
+  if (tab === 'tshock') return renderStore(body);
+  body.innerHTML = `
+  <div class="note">这一页签是<b>面板插件</b>：一个文件夹 + 一段 js，给面板自己加功能（定时做事、接自己的服务、改页面数据），不用改面板代码，也不会碰游戏服务端。<br>
+    <b>TShock 插件</b>是另一套：服务端 <code>.dll</code>，管「游戏里有什么功能」，切到上面「TShock 插件」页签装。</div>
   ${panelPluginsCardHtml()}
   `;
-  bindPanelPluginsEvents(view);
+  bindPanelPluginsEvents(body);
+  ensureScript('/builtin-plugins.js?v=6');
   loadPanelPlugins();
   api('/api/panel-plugins/example')
     .then((r) => {
@@ -7573,11 +8161,12 @@ function warnIfLanOpen() {
 }
 
 /* --------------------------- 首启向导（P4-1） ---------------------------
- * 只在「一次都没配好过」时出现。三步：管什么服 → 服务端在哪 → 确认。
- * 不求花哨，只求一个没用过这软件的人能照着点完，然后看见自己的地址。
+ * 只在「一次都没配好过」时出现。三步：管几台+管什么服 → 按分流走 → 确认。
+ * SSH 分流：只管面板这台不用 SSH、不用填私钥，直接选服务端目录；
+ * 要管别的云服务器先配 SSH（没配只能管当前机器），向导带去远程机器页。
  */
 
-const WIZ = { step: 1, type: 'tshock', tsDir: '', vDir: '', dirs: [], scanning: false, err: '' };
+const WIZ = { step: 1, scope: 'local', type: 'tshock', tsDir: '', vDir: '', dirs: [], scanning: false, err: '' };
 
 async function maybeWizard() {
   // 参观模式（没登录）不弹首启向导：向导最后要保存配置，没登录也保存不了，徒增困惑
@@ -7592,6 +8181,7 @@ async function maybeWizard() {
   if (d.onboarded) return;
   if (d.hasTshock || d.hasVanilla) return; // 已经配好，别再打扰
   WIZ.step = 1;
+  WIZ.scope = 'local';
   WIZ.tsDir = '';
   WIZ.vDir = '';
   WIZ.err = '';
@@ -7616,13 +8206,32 @@ function paintWizard() {
       <button class="wiz-pick${WIZ.type === id ? ' on' : ''}" data-wiz="type" data-val="${id}">
         <b>${title}</b><span class="mini muted">${sub}</span>${tag ? `<span class="tag gold">${tag}</span>` : ''}
       </button>`;
+    const scopePick = (id, title, sub, tag) => `
+      <button class="wiz-pick${WIZ.scope === id ? ' on' : ''}" data-wiz="scope" data-val="${id}">
+        <b>${title}</b><span class="mini muted">${sub}</span>${tag ? `<span class="tag gold">${tag}</span>` : ''}
+      </button>`;
     body = `
-      <p class="muted">先说你打算开哪一种。选错了也能在「设置」里改，不用重来。</p>
+      <p class="muted">先说面板要管几台机器。这决定要不要配 SSH，选错了也能在「设置」里改。</p>
+      <div class="wiz-grid">
+        ${scopePick('local', '只管面板这台', '世界就开在这台机器上。不用 SSH、不用填私钥，下一步选服务端目录就行。', '最简单')}
+        ${scopePick('remote', '还要管别的云服务器', '世界在别的云服务器上（面板可以单独部署）。要先配 SSH 并测试连接测通，没配 SSH 面板只能管当前这台。', '先配 SSH')}
+      </div>
+      <p class="muted" style="margin-top:14px">再说你打算开哪一种服。</p>
       <div class="wiz-grid">
         ${pick('tshock', 'TShock 服务器', '带插件、能管权限、能装经济/商店。大多数人的选择。', '推荐')}
         ${pick('vanilla', '原版服务器', '官方服务端，手机和电脑同版本能直连。版本新、不改玩法。', '')}
         ${pick('both', '两个都要', '两个端口各开一个，互不影响（7777 / 7778）。', '')}
       </div>`;
+  } else if (WIZ.step === 2 && WIZ.scope === 'remote') {
+    body = `
+      <p class="muted">管远程机器的第一件事是配 SSH，没配好之前面板只能管当前这台。顺序是这样：</p>
+      <div class="wiz-sum">
+        <div><span class="mini muted">第 1 步</span><b>添加远程机器，填那台的地址和账号</b></div>
+        <div><span class="mini muted">第 2 步</span><b>生成密钥对，把公钥加到目标机 ~/.ssh/authorized_keys</b></div>
+        <div><span class="mini muted">第 3 步</span><b>点「测试连接」，显示「SSH 已测通」才算配好</b></div>
+        <div><span class="mini muted">第 4 步</span><b>一键部署装 TShock 建世界，或把已有世界绑到这台机器</b></div>
+      </div>
+      <div class="note">命令模板不填就默认，一般不用改。本机不用填私钥，私钥只用来连远程机器。点下一步确认后，直接带你去「远程机器」页配。</div>`;
   } else if (WIZ.step === 2) {
     const rows = WIZ.dirs.length
       ? WIZ.dirs
@@ -7633,9 +8242,9 @@ function paintWizard() {
           .join('')
       : '';
     body = `
-      <p class="muted">面板要知道服务端在哪。选过一次就记住了，以后不用再选。</p>
+      <p class="muted">只管这台不用 SSH、不用填私钥。面板要知道服务端在哪，选过一次就记住了。</p>
       <div class="search-row" style="margin:10px 0">
-        <input id="wizTsDir" class="mono" placeholder="例如 D:\\Games\\TShock" value="${esc(WIZ.tsDir)}" />
+        <input id="wizTsDir" class="mono" placeholder="服务端目录路径" value="${esc(WIZ.tsDir)}" />
         <button class="btn" data-wiz="scan">${WIZ.scanning ? '扫描中…' : '自动扫描'}</button>
         <button class="btn ghost" data-wiz="browse">选文件夹</button>
       </div>
@@ -7644,12 +8253,13 @@ function paintWizard() {
       ${WIZ.type !== 'vanilla' ? '' : '<div class="note">原版服务端目录等会儿在「设置」里选也一样，这里可以先跳过。</div>'}`;
   } else {
     body = `
-      <p class="muted">就这样。点完成后进总控制台，那里启动服务器。</p>
+      <p class="muted">${WIZ.scope === 'remote' ? '就这样。点完成后直接去配 SSH，测通了就能管远程机器。' : '就这样。点完成后进总控制台，那里启动服务器。'}</p>
       <div class="wiz-sum">
+        <div><span class="mini muted">管几台</span><b>${WIZ.scope === 'remote' ? '面板这台 + 别的云服务器（先配 SSH）' : '只管面板这台（不用 SSH）'}</b></div>
         <div><span class="mini muted">管哪种服</span><b>${WIZ.type === 'tshock' ? 'TShock' : WIZ.type === 'vanilla' ? '原版' : '两个都要'}</b></div>
-        <div><span class="mini muted">服务端目录</span><b class="mono mini">${esc(WIZ.tsDir || '（没选，之后在设置里选）')}</b></div>
+        ${WIZ.scope === 'remote' ? '' : `<div><span class="mini muted">服务端目录</span><b class="mono mini">${esc(WIZ.tsDir || '（没选，之后在设置里选）')}</b></div>`}
       </div>
-      <div class="note">下一步：总控制台 →「启动服务器」。还没有世界的话，会先让你新建一个（大小 / 难度 / 名字）。</div>`;
+      <div class="note">${WIZ.scope === 'remote' ? '下一步：远程机器页添加机器 → 生成密钥对 → 测试连接显示「SSH 已测通」→ 一键部署或绑定世界。' : '下一步：总控制台 →「启动服务器」。还没有世界的话，会先让你新建一个（大小 / 难度 / 名字）。'}</div>`;
   }
   box.innerHTML = `
   <div class="wiz-card">
@@ -7662,7 +8272,7 @@ function paintWizard() {
       <button class="btn ghost" data-wiz="skip">跳过，我自己配</button>
       <div class="row-actions">
         ${WIZ.step > 1 ? '<button class="btn ghost" data-wiz="back">上一步</button>' : ''}
-        <button class="btn primary" data-wiz="${WIZ.step === 3 ? 'finish' : 'next'}">${WIZ.step === 3 ? '完成，去总控制台' : '下一步'}</button>
+        <button class="btn primary" data-wiz="${WIZ.step === 3 ? 'finish' : 'next'}">${WIZ.step === 3 ? (WIZ.scope === 'remote' ? '完成，去配 SSH' : '完成，去总控制台') : '下一步'}</button>
       </div>
     </div>
   </div>`;
@@ -7678,6 +8288,12 @@ function bindWizard() {
     const act = b.dataset.wiz;
     if (act === 'type') {
       WIZ.type = b.dataset.val;
+      paintWizard();
+      return;
+    }
+    if (act === 'scope') {
+      WIZ.scope = b.dataset.val;
+      WIZ.err = '';
       paintWizard();
       return;
     }
@@ -7699,7 +8315,7 @@ function bindWizard() {
       paintWizard();
       let r;
       try {
-        r = await api('/api/detect/auto');
+        r = await api('/api/detect/auto?force=1');
       } catch (err) {
         r = { ok: false, error: err.message };
       }
@@ -7720,7 +8336,7 @@ function bindWizard() {
     if (act === 'next') {
       const input = $('#wizTsDir');
       if (input) WIZ.tsDir = input.value.trim();
-      if (WIZ.step === 2 && WIZ.type !== 'vanilla' && !WIZ.tsDir) {
+      if (WIZ.step === 2 && WIZ.scope === 'local' && WIZ.type !== 'vanilla' && !WIZ.tsDir) {
         WIZ.err = '还没选服务端目录。点「自动扫描」或「选文件夹」。';
         paintWizard();
         return;
@@ -7752,8 +8368,13 @@ function bindWizard() {
       closeWizard();
       S.info = await api('/api/info');
       await refreshInfo();
-      location.hash = '#/console';
-      toast('配好了', '去点「启动服务器」');
+      if (WIZ.scope === 'remote') {
+        location.hash = '#/settings/remote';
+        toast('先配 SSH', '添加远程机器，测试连接显示「SSH 已测通」就能管远程了');
+      } else {
+        location.hash = '#/console';
+        toast('配好了', '去点「启动服务器」');
+      }
     }
   });
 }
@@ -7837,7 +8458,9 @@ async function loadUpdateBadge() {
   el.hidden = false;
   el.textContent = '有新版本 v' + v;
   el.title = (r.latest && r.latest.notes) || '';
-  el.href = (r.latest && (r.latest.page || r.latest.url)) || '#';
+  const page = r.latest && (r.latest.page || r.latest.url);
+  if (!page) { el.hidden = true; return; }
+  el.href = page;
   el.target = '_blank';
   el.rel = 'noopener';
 }
@@ -7864,11 +8487,11 @@ async function loadEps() {
   let r;
   try {
     r = await api('/api/ai/endpoints');
-  } catch {
-    r = { ok: false };
+  } catch (e) {
+    r = { ok: false, error: (e && e.message) || '' };
   }
   if (!r.ok) {
-    box.innerHTML = '<div class="info">读不到 API 列表</div>';
+    box.innerHTML = `<div class="info">读不到 API 列表：${esc(r.error || '未知错误')}</div>`;
     return;
   }
   S.eps = r.data || { endpoints: [] };
@@ -8147,6 +8770,8 @@ async function loadAI() {
   if ($('#aiModelSelect') && r.baseUrl) aiFillModels();
   if ($('#aiScope')) $('#aiScope').value = r.toolScope || 'server';
   if ($('#aiProtocol') && r.protocol) $('#aiProtocol').value = r.protocol;
+  if ($('#aiTemp') && typeof r.temperature === 'number') $('#aiTemp').value = r.temperature;
+  if ($('#aiTimeout') && r.timeoutMs) $('#aiTimeout').value = Math.round(r.timeoutMs / 1000);
   const tail = r.hasKey ? ` · Key 尾号 ${esc(r.keyTail)}` : ' · 无 Key（本机模型）';
   const proto = r.protocolLabel || r.protocol || 'OpenAI 兼容';
   if (r.enabled && r.configured) {
@@ -8212,11 +8837,21 @@ if (logoutTopBtn) logoutTopBtn.addEventListener('click', doLogout);
 
 /* 窄屏抽屉：☰ 开，点遮罩/点菜单项关 */
 const appShell = $('#app');
-$('#navToggle').addEventListener('click', () => appShell.classList.toggle('nav-open'));
-$('#navMask').addEventListener('click', () => appShell.classList.remove('nav-open'));
+function setDrawer(open) {
+  appShell.classList.toggle('nav-open', !!open);
+  const t = $('#navToggle');
+  if (t) t.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+window.__plazaCloseDrawer = () => setDrawer(false);
+$('#navToggle').addEventListener('click', () => setDrawer(!appShell.classList.contains('nav-open')));
+const _tabMore = $('#tabMore');
+if (_tabMore) _tabMore.addEventListener('click', () => setDrawer(true));
+$('#navMask').addEventListener('click', () => setDrawer(false));
 document.addEventListener('click', (e) => {
-  if (e.target.closest && e.target.closest('.nav-item')) appShell.classList.remove('nav-open');
+  if (e.target.closest && e.target.closest('.nav-item')) setDrawer(false);
 });
+window.addEventListener('hashchange', () => setDrawer(false));
+window.addEventListener('resize', () => { if (window.innerWidth > 980) setDrawer(false); });
 
 /* 宽屏：左侧栏目可收起成图标条，记住选择（下次打开还是收着的） */
 const NAV_COLLAPSE_KEY = 'plazaNavCollapsed';
@@ -8253,46 +8888,96 @@ document.addEventListener('keydown', (e) => {
     closeModal(false);
     return;
   }
-  if (appShell.classList.contains('nav-open')) appShell.classList.remove('nav-open');
+  if (appShell.classList.contains('nav-open')) setDrawer(false);
 });
 
-/* 返回守卫：面板内第一次返回 -> 总控制台+提示，2.5秒内第二次 -> 退出到登录页。
-   登录页（未进面板）返回直接回主页（配置的 homeUrl / 主域名 / 同 IP:80），不卡不反复提示。 */
+/* 返回守卫：手机边缘滑动/浏览器返回键在面板内逐级返回（子页面→上一页→总控制台），
+   到总控制台再退只提示、不退出；只有点退出按钮才退出登录。
+   关键坑：部分浏览器（含安卓 WebView）点链接改 hash 前进时也触发 popstate，
+   不能把 popstate 一律当返回。做法：自己维护路由栈，按目标 hash 与栈的关系
+   区分前进（新页面，入栈放行）/后退（回到栈里上一页，出栈）/原地（守卫记录）。 */
 (function backGuard() {
-  let armedAt = 0, exitAt = 0;
-  // 栏目点击是 hash 跳转；部分安卓浏览器点 hash 链接也会触发 popstate，
-  // 曾被误判为按返回键（点任何栏目都跳总控制台+提示）。用 hashchange
-  // 记录区分：刚发生 hash 跳转的 popstate 是栏目点击，不是真返回。
-  let navAt = 0, navHash = '', prevNavHash = '', suppressNav = false;
+  let stack = [];
+  let expected = ''; // 程序主动改 hash 的目标，其 popstate 不当返回处理
+  let expectedUntil = 0;
+  let lastToastAt = 0;
   function inApp() { return !$('#app').classList.contains('hide'); }
+  function cur() { return location.hash || '#/console'; }
+  function parentOf(h) {
+    if (/^#\/settings\//.test(h || '')) return '#/settings';
+    return '#/console';
+  }
+  function syncStack(h) {
+    if (!h) return;
+    if (stack[stack.length - 1] === h) return;
+    if (stack[stack.length - 2] === h) { stack.pop(); return; }
+    stack.push(h);
+  }
   function arm() {
-    try { history.pushState({ plazaGuard: 1 }, '', location.href); armedAt = Date.now(); } catch {}
+    const h = cur();
+    if (!stack.length) stack = [h];
+    // 同一页只补一条守卫记录，重复 arm 不叠
+    if (history.state && history.state.plazaGuard && stack[stack.length - 1] === h) return;
+    try { history.pushState({ plazaGuard: 1 }, '', location.href); } catch {}
   }
   window.__plazaArmBack = arm;
+  function navTo(h, resetStack) {
+    expected = h;
+    expectedUntil = Date.now() + 800;
+    if (resetStack) stack = [h]; else syncStack(h);
+    if (location.hash !== h) location.hash = h;
+    else render();
+  }
+  // 给新手引导等「开着遮罩还要切页」的程序跳转用：直接改 location.hash 会触发
+  // popstate，守卫会误判成按返回键、把引导关掉（第一步点下一步就没了就是这么来的）
+  window.__plazaNavTo = navTo;
   window.addEventListener('hashchange', () => {
-    if (suppressNav) { suppressNav = false; return; }
-    navAt = Date.now();
-    prevNavHash = navHash;
-    navHash = location.hash;
+    const h = location.hash || '';
+    if (h) syncStack(h);
+    if (h && h === expected) expected = ''; // 程序跳转已落地，期望窗口提前结束
   });
-  window.addEventListener('popstate', (e) => {
-    // 延迟一小会儿判定：若紧接着/刚才是 hashchange，说明是栏目点击
-    setTimeout(() => {
-      if (Date.now() - navAt < 250 && location.hash === navHash) { arm(); return; }
-      if (e && e.state && e.state.plazaGuard) { arm(); return; }
-      if (Date.now() - armedAt < 800 && Date.now() >= exitAt) { arm(); return; }
-      if (location.hash === '#/settings' && prevNavHash.indexOf('#/settings/') === 0) { arm(); return; }
-      if (!inApp()) { goHome(); return; }
-      const modal = $('#modal');
-      if (modal && !modal.classList.contains('hide')) { closeModal(false); arm(); return; }
-      if (!$('#login').classList.contains('hide')) { closeLoginOverlay(); arm(); return; }
-      if (Date.now() < exitAt) { exitAt = 0; doLogout(); return; }
-      suppressNav = location.hash !== '#/console';
-      location.hash = '#/console';
-      exitAt = Date.now() + 2500;
-      toast('再退一次退出控制台', '已回到总控制台');
-      arm();
-    }, 60);
+  window.addEventListener('popstate', () => {
+    const dest = location.hash || '';
+    if (!inApp()) { goHome(); return; } // 登录页返回回主页，不卡
+    // 程序主动跳转触发的 popstate：放行，只同步栈。注意这种 popstate 触发时
+    // location.hash 还停在旧页（dest 是出发页不是目标页），所以只要期望窗口内
+    // 有程序跳转在进行就放行，不能要求 dest === expected
+    if (expected && Date.now() < expectedUntil) { expected = ''; return; } // 栈已由 navTo 同步，别拿旧页 dest 再同步会把新页弹出栈
+    const top = stack[stack.length - 1] || '#/console';
+    const modal = $('#modal');
+    const forcePw = !!document.getElementById('forcePw1');
+    const drawerOpen = appShell.classList.contains('nav-open');
+    const wizardOpen = !$('#wizard').classList.contains('hide');
+    const srvWizard = document.getElementById('srvWizard');
+    const srvWizardOpen = !!(srvWizard && !srvWizard.classList.contains('hide'));
+    const tourOpen = !!document.querySelector('.tour-mask');
+    const overlayOpen = forcePw || drawerOpen || wizardOpen || srvWizardOpen || tourOpen || (modal && !modal.classList.contains('hide')) || !$('#login').classList.contains('hide');
+    if (overlayOpen) {
+      // 弹窗/参观登录框开着按返回：先关它，页面不动（把 hash 恢复成当前页）
+      if (forcePw) { /* 首次设密不可关 */ }
+      else if (modal && !modal.classList.contains('hide')) closeModal(false);
+      else if (tourOpen && window.PlazaTour && window.PlazaTour.close) window.PlazaTour.close();
+      else if (drawerOpen) setDrawer(false);
+      else if (wizardOpen) closeWizard();
+      else if (srvWizardOpen) srvWizard.classList.add('hide');
+      else closeLoginOverlay();
+      try { history.pushState({ plazaGuard: 1 }, '', location.pathname + location.search + top); } catch {}
+      return;
+    }
+    if (dest && dest !== top) {
+      // 前进点击（新页面）或后退到上一页：都放行，栈同步即可，渲染交给 hashchange
+      syncStack(dest);
+      return;
+    }
+    // dest 与当前页相同（退到守卫记录）或无 hash（退到面板入口前）
+    if (/^#\/settings\//.test(top)) { navTo(parentOf(top), true); return; }
+    if (top !== '#/console') { navTo('#/console', true); return; }
+    // 已在总控制台：补守卫记录留在面板，只提示不退出
+    try { history.pushState({ plazaGuard: 1 }, '', location.href); } catch {}
+    if (Date.now() - lastToastAt > 2500) {
+      lastToastAt = Date.now();
+      toast('总控制台', '已回到总控制台');
+    }
   });
 })();
 

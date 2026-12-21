@@ -32,7 +32,7 @@
     '/i18n-a.js?v=1','/i18n-b.js?v=1','/i18n-c.js?v=1','/i18n-d.js?v=1',
     '/i18n-e.js?v=1','/i18n-f.js?v=1','/i18n-g.js?v=1','/i18n-h.js?v=1',
     '/i18n-i.js?v=1','/i18n-j.js?v=2','/i18n-k.js?v=4','/i18n-l.js?v=2',
-    '/i18n-m.js?v=2','/i18n-n.js?v=3','/i18n-o.js?v=3','/i18n-p.js?v=1','/i18n-q.js?v=2','/i18n-r.js?v=1','/i18n-s.js?v=1','/i18n-t.js?v=1','/i18n-u.js?v=1','/i18n-v.js?v=2','/i18n-w.js?v=1'
+    '/i18n-m.js?v=2','/i18n-n.js?v=3','/i18n-o.js?v=3','/i18n-p.js?v=1','/i18n-q.js?v=2','/i18n-r.js?v=1','/i18n-s.js?v=1','/i18n-t.js?v=1','/i18n-u.js?v=1','/i18n-v.js?v=2','/i18n-w.js?v=1','/i18n-x.js?v=1','/i18n-y.js?v=1','/i18n-z.js?v=2'
   ];
   var dictsLoaded = false;
   var dictsLoading = null;

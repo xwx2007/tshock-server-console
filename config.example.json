@@ -1,6 +1,6 @@
 {
   "panelPort": 8791,
-  "panelHost": "0.0.0.0",
+  "panelHost": "127.0.0.1",
   "gameHost": "",
   "publicHost": "",
   "autoFirewallMode": "none",
@@ -44,5 +44,8 @@
   "onboarded": false,
   "panelPasswordSet": false,
   "homeUrl": "",
-  "trustedProxy": false
+  "trustedProxy": false,
+  "sentryDsn": "",
+  "allowedHosts": [],
+  "classesRestPath": ""
 }

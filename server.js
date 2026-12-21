@@ -46,13 +46,15 @@ const { createManager } = require('./lib/panelplugins');
 const { createBuiltinPlugins } = require('./lib/builtinplugins');
 const library = require('./lib/library');
 const ownerAccount = require('./lib/owner');
+const sentry = require('./lib/sentry');
+const charadminAdapter = require('./lib/charadmin-adapter');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 const AUDIT_PATH = path.join(DATA_DIR, 'audit.log');
-const VERSION = '1.2.8';
+const VERSION = require('./package.json').version; // 版本单源：只改 package.json
 
 /* ---- 兜底：任何一处没接住的异常都不许把整个面板（连带两个游戏服）带走 ---- */
 const PANEL_LOG = path.join(DATA_DIR, 'panel.log');
@@ -88,6 +90,7 @@ function logLine(tag, text) {
 }
 process.on('uncaughtException', (e) => {
   logLine('uncaught', (e && (e.stack || e.message)) || String(e));
+  try { sentry.captureException(e, { tags: { kind: 'uncaughtException' } }); } catch {}
   try {
     console.error('[未捕获异常，已记录并继续运行]', e && e.message);
   } catch {
@@ -96,6 +99,7 @@ process.on('uncaughtException', (e) => {
 });
 process.on('unhandledRejection', (e) => {
   logLine('reject', (e && (e.stack || e.message)) || String(e));
+  try { sentry.captureException(e instanceof Error ? e : new Error(String(e)), { tags: { kind: 'unhandledRejection' } }); } catch {}
 });
 
 const CLI = parseArgs(process.argv.slice(2));
@@ -124,6 +128,30 @@ function randomPassword() {
   return s;
 }
 
+/* 占位/常见弱密码：示例值和人人能猜的都不许当面板密码（首启随机临时密码顶替，
+   设置密码接口直接拒收）。比对不分大小写、去首尾空格。 */
+const PLACEHOLDER_PASSWORDS = new Set(['', '换成你自己的密码', '换成你自己的', '改成你自己的强密码',
+  '改成你自己的密码', '改成你自己的', '请改成你自己的密码', '请换成你自己的密码', '示例密码',
+  '你的密码', '强密码', 'change-me', 'changeme', 'change_me', 'change-this-password',
+  'your-password', 'your_password', 'yourpassword', 'set-a-strong-password', 'strong-password',
+  'please-change-me', 'please-change', 'example-password', 'sample-password', 'placeholder',
+  'password', 'password123', 'admin', 'admin123', 'administrator', 'letmein', 'default',
+  '123456', '12345678', '123456789', '1234567890', '111111', '000000', 'qwerty', 'abc123',
+  'terraria', 'tshock', 'panel', 'test', 'demo', 'root', 'user', '123456789a', 'a123456789']);
+function isPlaceholderPassword(pw) {
+  const v = String(pw || '').trim().toLowerCase();
+  if (PLACEHOLDER_PASSWORDS.has(v)) return true;
+  // 示例文案类：只要是「改成/换成…密码」这种说明书口吻，一律不当真密码
+  return /^(改成|换成|请改|请换|设置|输入).{0,12}密码$/.test(v) || /^change[-_ ]?(me|this|your)/.test(v);
+}
+function panelPasswordProblem(pw) {
+  const v = String(pw || '');
+  if (v.length < 10) return '新密码至少 10 位';
+  if (v.length > 256) return '新密码太长（最多 256 位）';
+  if (isPlaceholderPassword(v)) return '这个密码太常见（占位/弱密码），换一个只有你知道的';
+  return '';
+}
+
 /* 游戏域名清洗：只留主机名（去协议/路径/端口），非法返回 ''。
    游戏地址和面板地址是两回事：面板常挂 panel. 子域名，玩家填的应是游戏域名。 */
 function cleanHost(raw) {
@@ -140,53 +168,95 @@ function cleanHost(raw) {
   return h;
 }
 
+const CONFIG_LAST_GOOD = CONFIG_PATH + '.last-good';
+function atomicWriteFile(file, text) {
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
+  try {
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    try { fs.writeFileSync(fd, text, 'utf8'); fs.fsyncSync(fd);} finally { fs.closeSync(fd);}
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600);} catch {}
+    try { const dfd = fs.openSync(path.dirname(file), 'r'); try { fs.fsyncSync(dfd);} finally { fs.closeSync(dfd);}} catch {}
+  } catch (e) {
+    try { fs.unlinkSync(tmp);} catch {}
+    throw e;
+  }
+}
 function writeConfigFile(cfg) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(CONFIG_PATH, 0o600); } catch {}
+  const text = JSON.stringify(cfg, null, 2);
+  JSON.parse(text); // 写之前先自证可解析，绝不把坏 JSON 落盘
+  atomicWriteFile(CONFIG_PATH, text);
+  // last-good 只在新配置成功落盘后更新，永远指向一份能解析的配置
+  try { atomicWriteFile(CONFIG_LAST_GOOD, text);} catch (e) { logLine('config', 'last-good 更新失败：' + e.message);}
 }
 
 function loadConfig() {
   let cfg = null;
-  try {
-    cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-  } catch {
-    cfg = null;
+  let recovered = false;
+  if (fs.existsSync(CONFIG_PATH)) {
+    try {
+      cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+      if (!cfg || typeof cfg!== 'object' || Array.isArray(cfg)) throw new Error('config.json 不是 JSON 对象');
+    } catch (e) {
+      // 解析失败绝不静默重置成空配置（那会丢全部服务器/密码）：先把坏文件原样留档，
+      // 再用 last-good 恢复；连 last-good 都没有就拒绝启动，等人来修。
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const corruptCopy = CONFIG_PATH + '.corrupt-' + stamp;
+      try { fs.copyFileSync(CONFIG_PATH, corruptCopy); fs.chmodSync(corruptCopy, 0o600);} catch {}
+    try {
+      cfg = JSON.parse(fs.readFileSync(CONFIG_LAST_GOOD, 'utf8'));
+      if (!cfg || typeof cfg!== 'object' || Array.isArray(cfg)) throw new Error('last-good 不是 JSON 对象');
+      recovered = true;
+      logLine('config', 'config.json 解析失败（' + e.message + '），已用 last-good 恢复；坏文件留档 ' + path.basename(corruptCopy));
+      console.error('[面板] config.json 解析失败，已用 config.json.last-good 恢复，坏文件留档为 ' + path.basename(corruptCopy));
+    } catch {
+      console.error('[面板] config.json 解析失败（' + e.message + '）且没有可用的 config.json.last-good。已把坏文件留档为 ' + path.basename(corruptCopy) + '，请修好 config.json 后再启动；面板不会自动重置配置。');
+      process.exit(1);
+    }
+    }
   }
-  const fresh = !cfg;
+  const fresh =!cfg;
   cfg = cfg || {};
   // 命令行 --port 优先级最高：演示脚本靠它跟正式面板（8791）错开端口，
   // 以前这里写成「config 优先」，于是 --port 8793 被 config.json 的 8791 盖掉，
   // 演示模式实际起在 8792，脚本打开的 8793 是空的。
   cfg.panelPort = Number(CLI.port || cfg.panelPort || 8787);
-  // 默认放开到局域网：这个面板是给「自己手机、自己另一台电脑、远程桌面」开的，
-  // 只绑 127.0.0.1 的话人在外面就完全进不来。密码默认是随机的强密码，
-  // 真要收紧成只本机，设置页「面板安全」里一键切回 127.0.0.1。
-  cfg.panelHost = String(cfg.panelHost || '0.0.0.0');
+  // 默认只听本机（start 即安全）：手机/局域网访问去设置页「监听范围」显式放开，
+  // 或走反代域名。配置里写了白名单外的值一律回落本机，防手改配置把面板裸奔公网。
+  cfg.panelHost = ['127.0.0.1', 'localhost', '::1', '0.0.0.0', '::'].includes(String(cfg.panelHost || ''))
+    ? String(cfg.panelHost) : '127.0.0.1';
   // 游戏域名默认取旧配置 publicHost；两者都没有时前端自动推导，绝不拿面板子域名当游戏地址
   cfg.publicHost = cleanHost(cfg.publicHost);
   cfg.gameHost = cleanHost(cfg.gameHost) || cfg.publicHost;
   // 首次使用强制设置密码：示例里的占位值/空密码都不可登录，换成随机密码，
   // 登录后（启动窗口或 config.json 里看）强制弹出设置自己的密码，设完 panelPasswordSet=true。
   // 已有配置里是非占位的正式密码时视为已设置（线上老用户绝不被弹、绝不被锁）。
-  const PLACEHOLDER_PASSWORDS = new Set(['', '换成你自己的密码', 'change-me', 'changeme', 'password']);
   const rawPassword = String(cfg.panelPassword || '');
   if (typeof cfg.panelPasswordSet !== 'boolean') {
-    cfg.panelPasswordSet = !fresh && !PLACEHOLDER_PASSWORDS.has(rawPassword);
+    cfg.panelPasswordSet = !fresh && !isPlaceholderPassword(rawPassword);
   }
-  if (CLI.password) { cfg.panelPassword = CLI.password; cfg.panelPasswordSet = true; }
-  else if (PLACEHOLDER_PASSWORDS.has(rawPassword)) {
+  if (CLI.password && !isPlaceholderPassword(CLI.password)) { cfg.panelPassword = CLI.password; cfg.panelPasswordSet = true; }
+  else if (isPlaceholderPassword(rawPassword) || CLI.password) {
     cfg.panelPassword = randomPassword();
     cfg.panelPasswordSet = false;
   }
   // panelPasswordSet=false 且已有随机临时密码时保留原临时密码，重启不换，免得窗口里记的失效
   cfg.homeUrl = String(cfg.homeUrl || '').trim();
+  // Sentry 报错上报（可选）：填 DSN 才开，留空完全不加载；也可走环境变量 SENTRY_DSN
+  cfg.sentryDsn = String(cfg.sentryDsn || '').trim();
   cfg.trustedProxy = cfg.trustedProxy === true;
+  // 写请求 Host 白名单（可选）：自定义域名不在 publicHost/homeUrl 域名下时填这里，如 ["panel.example.com"]
+  cfg.allowedHosts = (Array.isArray(cfg.allowedHosts) ? cfg.allowedHosts : [])
+    .map((h) => cleanHost(h)).filter(Boolean).slice(0, 20);
+  // 职业插件 REST 路径（可选）：装了职业类插件且路径不是通用 /classes 时填，如 "/myplugin/classes"
+  cfg.classesRestPath = /^\/[A-Za-z0-9/_-]{1,80}$/.test(String(cfg.classesRestPath || '').trim())
+    ? String(cfg.classesRestPath).trim() : '';
   // 面板密码开关：关掉之后打开页面直接进，不用输密码（家里自用方便）
   // 但「开到局域网 + 不要密码」等于把服务器交给整个网段，所以这种组合下面会被强制打开
   cfg.panelPasswordEnabled = cfg.panelPasswordEnabled !== false;
-  if (!cfg.panelPasswordEnabled && String(cfg.panelHost) !== '127.0.0.1') {
+  if (!cfg.panelPasswordEnabled && (String(cfg.panelHost) !== '127.0.0.1' || cfg.trustedProxy)) {
     cfg.panelPasswordEnabled = true;
-    console.log('[面板] 监听范围是局域网却关着密码，已自动把密码打开（不然同网段谁都能管这台服）');
+    console.log('[面板] 面板对局域网/反向代理开放却关着密码，已自动把密码打开（不然谁都能管这台服）');
   }
   cfg.tshock = Object.assign({ host: '127.0.0.1', restPort: 7878, serverPort: 7777, token: '', mode: 'auto', dir: '' }, cfg.tshock || {});
   cfg.paths = Object.assign({ worlds: '', players: '', plugins: '', backups: path.join(DATA_DIR, 'backups') }, cfg.paths || {});
@@ -250,7 +320,7 @@ function loadConfig() {
   cfg.rootDir = resolvePath(String(cfg.rootDir || '').trim());
   const isDir = (p) => { try { return !!p && fs.statSync(p).isDirectory(); } catch { return false; } };
   if (!isDir(cfg.rootDir)) {
-    const dirs = (cfg.servers || []).map((x) => x.dir).filter(Boolean).map((p) => path.resolve(p));
+    const dirs = (cfg.servers || []).filter((x) => !x.remote).map((x) => x.dir).filter(Boolean).map((p) => path.resolve(p));
     let common = dirs.length ? dirs[0].split(path.sep) : [];
     for (const d of dirs.slice(1)) {
       const parts = d.split(path.sep);
@@ -274,41 +344,49 @@ function loadConfig() {
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) fs.mkdirSync(p, { recursive: true });
     } catch {}
   }
-  if (fresh || migrated || dirsChanged || rootChanged || !cfg.panelPasswordSet) writeConfigFile(cfg);
-  return cfg;
+  if (fresh || migrated || dirsChanged || rootChanged || recovered ||!cfg.panelPasswordSet) writeConfigFile(cfg);
+  else {
+    // 老配置第一次跑新版时也补一份 last-good，之后 config 坏了有得恢复
+    try { if (!fs.existsSync(CONFIG_LAST_GOOD)) atomicWriteFile(CONFIG_LAST_GOOD, JSON.stringify(cfg, null, 2));} catch {}
+  }
+return cfg;
 }
 
-/** 老配置没有 servers 时，把它现有的 tshock / vanilla 两段各转成一条；返回是否真的迁移过 */
+/** 老配置没有 servers 时，只把真正配过的 tshock / vanilla 转成条目。
+ * 面板可独立部署：没配本机服务端就允许零实例，绝不造假的本机世界。
+ * 已有 servers 数组（哪怕为空）一律尊重；旧版造的空壳默认条目清掉。 */
 function migrateServers(cfg) {
   let changed = false;
-  if (!Array.isArray(cfg.servers) || !cfg.servers.length) {
+  if (!Array.isArray(cfg.servers)) {
     changed = true;
-    cfg.servers = [
-      {
-        id: 'tshock-1',
-        name: 'TShock 主服',
-        type: 'tshock',
+    cfg.servers = [];
+    if (cfg.tshock.dir || cfg.tshock.token || cfg.tshock.user) {
+      cfg.servers.push({
+        id: 'tshock-1', name: 'TShock 主服', type: 'tshock',
         host: cfg.tshock.host || '127.0.0.1',
         serverPort: Number(cfg.tshock.serverPort || 7777),
         restPort: Number(cfg.tshock.restPort || 7878),
-        token: cfg.tshock.token || '',
-        dir: cfg.tshock.dir || '',
-      },
-      {
-        id: 'vanilla-1',
-        name: '原版服',
-        type: 'vanilla',
-        host: '127.0.0.1',
-        port: Number(cfg.vanilla.port || 7778),
-        dir: cfg.vanilla.dir || '',
-        exe: cfg.vanilla.exe || '',
-        configFile: cfg.vanilla.configFile || 'serverconfig.txt',
-      },
-    ];
-    cfg.activeServer = 'tshock-1';
+        token: cfg.tshock.token || '', dir: cfg.tshock.dir || '',
+      });
+    }
+    if (cfg.vanilla.dir && fs.existsSync(cfg.vanilla.dir)) {
+      cfg.servers.push({
+        id: 'vanilla-1', name: '原版服', type: 'vanilla', host: '127.0.0.1',
+        port: Number(cfg.vanilla.port || 7778), dir: cfg.vanilla.dir || '',
+        exe: cfg.vanilla.exe || '', configFile: cfg.vanilla.configFile || 'serverconfig.txt',
+      });
+    }
+  } else {
+    const before = cfg.servers.length;
+    cfg.servers = cfg.servers.filter((x) => !(
+      !x.remote && !x.dir && !x.token && !x.libraryId && !x.remoteMachineId &&
+      ((x.id === 'tshock-1' && (x.name || '') === 'TShock 主服') ||
+       (x.id === 'vanilla-1' && (x.name || '') === '原版服'))
+    ));
+    if (cfg.servers.length !== before) changed = true;
   }
-  if (!cfg.servers.some((s) => s.id === cfg.activeServer)) {
-    cfg.activeServer = cfg.servers[0].id;
+  if (!cfg.servers.some((x) => x.id === cfg.activeServer)) {
+    cfg.activeServer = cfg.servers.length ? cfg.servers[0].id : '';
     changed = true;
   }
   return changed;
@@ -330,7 +408,7 @@ function normalizeWorldsDir(dir) {
   return /[\\/]Worlds$/i.test(abs) ? abs : path.join(abs, 'Worlds');
 }
 function instanceWorldsDir(s) {
-  if (!s) return '';
+  if (!s || s.remote) return ''; // 远程世界目录在那台机器上，本机路径一律不冒充
   return normalizeWorldsDir(s.worldsDir) || (s.dir ? path.join(s.dir, 'Worlds') : '');
 }
 function centralDataDir(cfg) {
@@ -347,6 +425,7 @@ function instanceDataDirOf(cfg, s) {
   return path.join(centralDataDir(cfg), 'instances', (s && s.id) || 'default');
 }
 function instanceSaveDir(s) {
+  if (!s || s.remote) return '';
   if (s && s.dataDir) return path.resolve(String(s.dataDir));
   const wd = instanceWorldsDir(s);
   return wd ? path.dirname(wd) : '';
@@ -377,6 +456,17 @@ function ensureInstanceWorldDirs(cfg) {
   let changed = false;
   for (const s of cfg.servers || []) {
     if (!s.id) continue;
+    if (s.remote) {
+      // 远程实例不落本机集中目录：清掉旧版投影/新增时写进去的本机路径，不在本机建它的目录
+      for (const k of ['dataDir', 'worldsDir', 'playersDir']) {
+        const v = String(s[k] || '');
+        if (v && (v === centralWorldsDir(cfg) || v === centralPlayersDir(cfg) ||
+            v.startsWith(path.join(centralDataDir(cfg), 'instances') + path.sep))) {
+          delete s[k]; changed = true;
+        }
+      }
+      continue;
+    }
     const dataDir = instanceDataDirOf(cfg, s);
     if (String(s.dataDir || '') !== dataDir) { s.dataDir = dataDir; changed = true; }
     if (!s.worldsDir) { s.worldsDir = centralWorldsDir(cfg); changed = true; }
@@ -390,41 +480,52 @@ function ensureInstanceWorldDirs(cfg) {
   return changed;
 }
 
-/** 把「当前选中那条」投影进 tshock / vanilla 两段 */
+/** 把「当前选中那条」投影进 tshock / vanilla 两段。
+ * 投影隔离：远程实例只投影 REST 身份（host/端口/令牌），它的目录在远程机器上，
+ * 绝不写进本机 tshock.dir / paths（否则本机文件/插件/进程操作会落到假路径上）；
+ * 零实例时投影清空，不留上一台的残影。paths 永远是本机设置。 */
 function applyActiveServer(cfg) {
   const s = activeServerOf(cfg);
-  if (!s) return;
   const resolvePath = (p) => (!p ? p : path.isAbsolute(p) ? p : path.resolve(ROOT, p));
-  s.dir = resolvePath(s.dir);
+  if (!s) {
+    cfg.tshock.host = '127.0.0.1'; cfg.tshock.serverPort = 7777; cfg.tshock.restPort = 7878;
+    cfg.tshock.token = ''; cfg.tshock.dir = '';
+    cfg.vanilla.dir = ''; cfg.vanilla.dataDir = ''; cfg.vanilla.worldsDir = '';
+    return;
+  }
+  if (!s.remote) s.dir = resolvePath(s.dir);
   if (s.type === 'vanilla') {
-    if (s.dir) cfg.vanilla.dir = s.dir;
+    cfg.vanilla.dir = s.remote ? '' : (s.dir || '');
     cfg.vanilla.port = Number(s.port || cfg.vanilla.port || 7778);
     if (s.exe) cfg.vanilla.exe = s.exe;
     if (s.configFile) cfg.vanilla.configFile = s.configFile;
-    cfg.vanilla.dataDir = s.dataDir || '';
-    cfg.vanilla.worldsDir = s.worldsDir || '';
+    cfg.vanilla.dataDir = s.remote ? '' : (s.dataDir || '');
+    cfg.vanilla.worldsDir = s.remote ? '' : (s.worldsDir || '');
   } else {
     cfg.tshock.host = s.host || '127.0.0.1';
     cfg.tshock.serverPort = Number(s.serverPort || 7777);
     cfg.tshock.restPort = Number(s.restPort || 7878);
     cfg.tshock.token = s.token || '';
-    if (s.dir) {
-      cfg.tshock.dir = s.dir;
+    cfg.tshock.dir = s.remote ? '' : (s.dir || '');
+    if (!s.remote && s.dir) {
       cfg.paths.plugins = s.dataDir ? path.join(s.dataDir, 'ServerPlugins') : path.join(s.dir, 'ServerPlugins');
     }
   }
-  if (s.dir || s.worldsDir) cfg.paths.worlds = instanceWorldsDir(s);
-  if (s.playersDir) cfg.paths.players = s.playersDir;
+  if (!s.remote) {
+    if (s.dir || s.worldsDir) cfg.paths.worlds = instanceWorldsDir(s);
+    if (s.playersDir) cfg.paths.players = s.playersDir;
+  }
 }
 
 let config = loadConfig();
+sentry.init({ dsn: config.sentryDsn, release: 'tshock-server-console@' + VERSION });
 library.init(DATA_DIR);
 // 固定服主：已有实例先各补一次（新实例在新增/启动时再补）
-try { ownerAccount.ensureOwnerForServers(config.servers, DATA_DIR, logLine); } catch {}
+try { ownerAccount.ensureOwnerForServers((config.servers || []).filter((x) => !x.remote), DATA_DIR, logLine); } catch {}
 /* 首次启动：把已经配好的 TShock / 原版目录自动登记进服务器库（按目录幂等，不会重复登记） */
 (async () => {
   for (const s of config.servers || []) {
-    if (!s.dir || !fs.existsSync(s.dir)) continue;
+    if (s.remote || !s.dir || !fs.existsSync(s.dir)) continue;
     try {
       await library.add({ dir: s.dir, kind: s.type === 'vanilla' ? 'vanilla' : 'tshock', detectedBy: 'scan' });
     } catch (err) {
@@ -447,23 +548,26 @@ function syncActiveServer(cfg) {
   const s = activeServerOf(cfg);
   if (!s) return;
   if (s.type === 'vanilla') {
-    s.dir = cfg.vanilla.dir;
+    if (!s.remote) {
+      s.dir = cfg.vanilla.dir;
+      s.exe = cfg.vanilla.exe;
+      s.configFile = cfg.vanilla.configFile;
+      if (cfg.vanilla.dataDir) s.dataDir = cfg.vanilla.dataDir;
+    }
     s.port = cfg.vanilla.port;
-    s.exe = cfg.vanilla.exe;
-    s.configFile = cfg.vanilla.configFile;
-    if (cfg.vanilla.dataDir) s.dataDir = cfg.vanilla.dataDir;
   } else {
     s.host = cfg.tshock.host;
     s.serverPort = cfg.tshock.serverPort;
     s.restPort = cfg.tshock.restPort;
     s.token = cfg.tshock.token;
-    s.dir = cfg.tshock.dir;
+    if (!s.remote) s.dir = cfg.tshock.dir;
   }
-  if (cfg.paths && cfg.paths.worlds) {
+  // 本机 paths 只回写本机实例；远程实例的目录走 remote*Dir，绝不被本机路径污染
+  if (!s.remote && cfg.paths && cfg.paths.worlds) {
     const wd = normalizeWorldsDir(cfg.paths.worlds);
     if (wd && wd !== s.worldsDir) s.worldsDir = wd;
   }
-  if (cfg.paths && cfg.paths.players) s.playersDir = cfg.paths.players;
+  if (!s.remote && cfg.paths && cfg.paths.players) s.playersDir = cfg.paths.players;
 }
 
 function initPanelPlugins() {
@@ -654,8 +758,21 @@ function noteLoginFail(ip) {
     e.count = 0;
     e.firstAt = now;
   }
+  // LRU：刷新插入顺序；超上限只淘汰最旧的（优先淘汰没在锁定的），绝不全清——
+  // 全清等于攻击者刷满 5000 个 IP 就能把自己的锁定记录一起抹掉。
+  loginFails.delete(ip);
   loginFails.set(ip, e);
-  if (loginFails.size > 5000) loginFails.clear();
+  if (loginFails.size > 5000) {
+    const now2 = Date.now();
+    for (const [k, v] of loginFails) {
+      if (loginFails.size <= 5000) break;
+      if (k !== ip && !(v.lockUntil > now2)) loginFails.delete(k);
+    }
+    for (const k of loginFails.keys()) {
+      if (loginFails.size <= 5000) break;
+      if (k !== ip) loginFails.delete(k);
+    }
+  }
 }
 function isHttpsReq(req) {
   const ra = (req.socket && req.socket.remoteAddress) || '';
@@ -667,6 +784,94 @@ function isHttpsReq(req) {
 /** 面板密码是否生效（关掉之后接口不再要登录态） */
 function passwordOn() {
   return config.panelPasswordEnabled !== false;
+}
+
+/** 请求是不是经反向代理进来的：带 X-Forwarded-For/Proto/Host 或 Forwarded 头。
+ *  面板只听 127.0.0.1 时，能带这些头进来的要么是本机反代（公网流量），
+ *  要么是本机进程——两种都不该享受「关密码免登录」。 */
+function isProxiedReq(req) {
+  const h = (req && req.headers) || {};
+  return !!(h['x-forwarded-for'] || h['x-forwarded-proto'] || h['x-forwarded-host'] || h.forwarded);
+}
+function isLoopbackReq(req) {
+  const ra = (req && req.socket && req.socket.remoteAddress) || '';
+  return ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
+}
+/** 对这个请求而言密码是否生效：配置里关了密码，但请求经反代进来时自动按开着算，
+ *  未登录的公网请求只配参观演示数据，拿不到免密全权。 */
+function passwordOnFor(req) {
+  return passwordOn() || isProxiedReq(req);
+}
+
+/** 写请求的 Host 白名单（防 DNS rebinding：攻击者域名解析到 127.0.0.1 时，
+ *  Origin 与 Host 一致、Sec-Fetch-Site 也是 same-origin，只有 Host 能分辨）。
+ *  放行：本机名/IP 字面量、.local、配置的游戏/主页域名及其子域、allowedHosts、
+ *  以及本机反代透传的 X-Forwarded-Host（浏览器伪造不了这个头，只有本机反代能带）。 */
+function writeHostAllowed(req) {
+  const hostHeader = String((req.headers && req.headers.host) || '').trim().toLowerCase();
+  if (!hostHeader) return false;
+  let hostname = hostHeader;
+  if (hostname.startsWith('[')) { const e = hostname.indexOf(']'); hostname = e > 0 ? hostname.slice(1, e) : ''; }
+  else hostname = hostname.split(':')[0];
+  hostname = hostname.replace(/\.+$/, '');
+  if (!hostname) return false;
+  if (hostname === 'localhost' || hostname.endsWith('.local')) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) return true; // IP 字面量
+  const configured = [config.publicHost, config.gameHost, ...(config.allowedHosts || [])];
+  try { if (config.homeUrl) configured.push(new URL(config.homeUrl).hostname); } catch {}
+  for (const c of configured) {
+    const d = String(c || '').trim().toLowerCase();
+    if (d && (hostname === d || hostname.endsWith('.' + d))) return true;
+  }
+  if (isLoopbackReq(req)) {
+    const xfh = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    if (xfh && xfh === hostHeader) return true;
+  }
+  return false;
+}
+
+/* 未登录 API 限流：参观轮询正常用量远低于上限；超了多半是扫描/刷接口（含会触发
+   对外请求的接口，未登录本就 401，但审计日志和连接不该被刷爆）。按真实 IP 计。 */
+const guestHits = new Map(); // ip -> {count, windowAt}
+function guestRateLimited(req) {
+  const ip = clientIp(req) || 'unknown';
+  const now = Date.now();
+  let e = guestHits.get(ip);
+  if (!e || now - e.windowAt > 60000) e = { count: 0, windowAt: now };
+  e.count++;
+  guestHits.delete(ip);
+  guestHits.set(ip, e);
+  if (guestHits.size > 5000) {
+    for (const k of guestHits.keys()) { if (guestHits.size <= 5000) break; if (k !== ip) guestHits.delete(k); }
+  }
+  return e.count > 300;
+}
+
+/* 登录在途计数：失败延迟期间并行爆破不能绕过锁定——同 IP 最多 2 个在途、全站 32 个。 */
+const loginInFlight = new Map(); // ip -> count
+let loginInFlightTotal = 0;
+function loginSlotAcquire(ip) {
+  if ((loginInFlight.get(ip) || 0) >= 2 || loginInFlightTotal >= 32) return false;
+  loginInFlight.set(ip, (loginInFlight.get(ip) || 0) + 1);
+  loginInFlightTotal++;
+  return true;
+}
+function loginSlotRelease(ip) {
+  const n = (loginInFlight.get(ip) || 0) - 1;
+  if (n <= 0) loginInFlight.delete(ip); else loginInFlight.set(ip, n);
+  loginInFlightTotal = Math.max(0, loginInFlightTotal - 1);
+}
+
+/** 500 响应脱敏：去掉绝对路径/堆栈行，只留一句能看懂的话；细节进面板日志。 */
+function sanitizeErrorText(v) {
+  let t = String(v == null ? '' : v).split('\n')[0];
+  t = t.replace(/(?:[A-Za-z]:\\|\/)(?:[^\s'":]+[\\/])+[^\s'":]*/g, '<路径>');
+  t = t.replace(/\b(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|ECONNREFUSED|ETIMEDOUT)\b:?\s*/g, '');
+  return t.slice(0, 300) || '服务器内部错误';
+}
+function newJobId(prefix) {
+  // 128 位随机：job id 是轮询凭证，不能用时间戳猜
+  return prefix + crypto.randomBytes(16).toString('hex');
 }
 
 /* ------------------------------------------------------------------ */
@@ -796,6 +1001,10 @@ function demoCall(pathname, params = {}) {
 /* ------------------------------------------------------------------ */
 
 function sendJson(res, status, obj) {
+  // 5xx 不把内部细节（绝对路径/系统错误码）原样回给浏览器，细节留在面板日志
+  if (status >= 500 && obj && typeof obj.error === 'string' && obj.error) {
+    obj = { ...obj, error: sanitizeErrorText(obj.error) };
+  }
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -853,6 +1062,10 @@ function route(method, pathname, handler, opts = {}) {
 /* ---- 公开 ---- */
 route('POST', '/api/login', async (req, res) => {
   const ip = clientIp(req);
+  if (!loginSlotAcquire(ip)) {
+    return sendJson(res, 429, { ok: false, error: '登录请求太频繁，稍等一下再试' });
+  }
+  try {
   const lockLeft = loginLockLeft(ip);
   if (lockLeft > 0) {
     audit(req, 'login.locked', { ip }, 'locked');
@@ -871,19 +1084,34 @@ route('POST', '/api/login', async (req, res) => {
   res.setHeader('Set-Cookie', `plaza_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL / 1000}` + (isHttpsReq(req) ? '; Secure' : ''));
   audit(req, 'login.ok', null, 'ok');
   sendJson(res, 200, { ok: true, mustSetPassword: !config.panelPasswordSet });
+  } finally {
+    loginSlotRelease(ip);
+  }
 }, { auth: false });
+
+// 前端报错上报配置：只下发 DSN（公开标识，非密钥）；没配 Sentry 时返回空，前端脚本直接退出
+route('GET', '/api/sentry-config', async (req, res) => {
+  sendJson(res, 200, { ok: true, dsn: sentry.publicDsn(), release: 'tshock-server-console@' + VERSION });
+}, { auth: false });
+
+// 登录后手动触发一条测试错误，验证 Sentry 通路（后端+前端各一条）
+route('POST', '/api/sentry/test', async (req, res) => {
+  if (!sentry.enabled()) return sendJson(res, 200, { ok: false, error: '还没配置 Sentry DSN（config.json 的 sentryDsn 或环境变量 SENTRY_DSN）' });
+  const eventId = await sentry.captureException(new Error('后端 Sentry 测试错误（手动触发）'), { tags: { kind: 'manual-test' } });
+  sendJson(res, 200, { ok: !!eventId, eventId: eventId || '', error: eventId ? '' : '上报失败或被限流去重，稍后再试' });
+});
 
 route('GET', '/api/info', async (req, res) => {
   const session = getSession(req);
   // 参观模式收口：未登录只给公开字段 + 一套演示实例，真实实例/端口/路径一律不外露
-  if (passwordOn() && !session) {
+  if (passwordOnFor(req) && !session) {
     return sendJson(res, 200, {
       ok: true,
       version: VERSION,
       needsLogin: true,
       passwordEnabled: true,
       guestView: true,
-      mustSetPassword: !config.panelPasswordSet,
+      mustSetPassword: false, // 是否还没设密码不告诉未登录的人，登录后才下发
       homeUrl: config.homeUrl || '',
       mode: 'demo',
       pollMs: config.pollMs,
@@ -895,15 +1123,15 @@ route('GET', '/api/info', async (req, res) => {
       gameHost: '',
       publicHost: '',
       lanOpen: false,
-      servers: [{ id: 'demo-1', name: '示例服务器（演示）', type: 'tshock', dir: '', port: 7777, restPort: 7878, host: '127.0.0.1', active: true, worldsDir: '' }],
+      servers: demo.servers().map((x) => ({ id: x.id, name: x.name, type: x.type, dir: '', port: x.port, restPort: x.restPort, host: '127.0.0.1', active: x.active, worldsDir: '' })),
     });
   }
   sendJson(res, 200, {
     ok: true,
     version: VERSION,
     platform: process.platform,
-    needsLogin: passwordOn() && !session,
-    passwordEnabled: passwordOn(),
+    needsLogin: passwordOnFor(req) && !session,
+    passwordEnabled: passwordOnFor(req),
     guestView: true,
     mustSetPassword: !config.panelPasswordSet,
     homeUrl: config.homeUrl || '',
@@ -927,7 +1155,7 @@ route('GET', '/api/info', async (req, res) => {
       players: centralPlayersDir(config),
     },
     // 自动放行名单只给登录后看，未登录/参观不带（候选端口与名单都不外露）
-    ...((!passwordOn() || session) ? {
+    ...((!passwordOnFor(req) || session) ? {
       autoFirewallMode: autoFirewallMode(),
       autoFirewallPorts: autoFirewallPorts(),
       autoFirewallCandidates: autoFirewallCandidates(),
@@ -948,6 +1176,9 @@ route('GET', '/api/info', async (req, res) => {
       restPort: s.type === 'vanilla' ? 0 : Number(s.restPort || 7878),
       host: s.host || '127.0.0.1',
       active: s.id === config.activeServer,
+      remote: !!s.remote,
+      machine: String(s.machine || (machineOf(s) ? machineOf(s).name || machineOf(s).id : (!s.remote ? localMachineName() : ''))),
+      machineId: machineIdOf(s),
       worldsDir: instanceWorldsDir(s),
     }))
   });
@@ -980,7 +1211,303 @@ async function probeServerPort(host, port) {
   });
 }
 
-route('GET', '/api/servers', async (req, res) => {
+/* TShock 版本：一台云服务器装一套 TShock、能同时跑多个世界，版本按世界问 REST /version，
+ * 同一台机器上几个世界问到同一个版本。问不到（没在跑）就退到库记录 / 本地日志，不编造。 */
+const tshockVersionCache = new Map();
+async function tshockVersionOf(s) {
+  if (!s || s.type === 'vanilla') return '';
+  if (s.tshockVersion) return String(s.tshockVersion);
+  const hit = tshockVersionCache.get(s.id);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.version;
+  let version = '';
+  if (s.token) {
+    const c = new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token: s.token, timeoutMs: 2500 });
+    const r = await c.call('/v3/server/rawcmd', { cmd: '/version' }).catch(() => null);
+    const text = r && r.ok && r.data ? [].concat(r.data.response || []).join(' ') : '';
+    const m = text.replace(/\[c\/[0-9A-Fa-f]+:/g, '').match(/(\d+\.\d+\.\d+)(?:\.0)?\b/);
+    if (m) version = m[1];
+  }
+  if (!version && s.libraryId) { const lib = library.get(s.libraryId); if (lib && lib.version) version = String(lib.version); }
+  if (!version && !s.remote && s.dir) version = tshockVersionFor({ dir: s.dir, kind: 'tshock', version: '' }) || '';
+  tshockVersionCache.set(s.id, { version, at: Date.now() });
+  return version;
+}
+const _runningCache = new Map();
+async function serverRunningCached(s) {
+  const hit = _runningCache.get(s.id);
+  if (hit && Date.now() - hit.at < 10000) return hit.v;
+  if (hit) { serverRunningNow(s).then((v) => _runningCache.set(s.id, { v, at: Date.now() })).catch(() => {}); return hit.v; }
+  const v = await serverRunningNow(s).catch(() => false);
+  _runningCache.set(s.id, { v, at: Date.now() });
+  return v;
+}
+
+/* ---- 功能安全底座：运行判定 fail-closed / 启停锁 / systemd / 世界文件 / REST 目标绑定 ----
+ * 旧判定多处 catch 后当「没在跑」：远程暂停、令牌失效、状态命令没通时，
+ * 删运行中地图、重复开启、广播串到别的世界都会放行。这里统一三态：
+ * running / stopped / unknown；删图、开启、移动等危险动作只认 stopped，
+ * unknown 一律拒绝并说明原因，绝不拿「问不到」当「没在跑」。 */
+function cleanWorldName(n) {
+  return String(n || '').replace(/\.wld$/i, '').replace(/[（(][^）)]*[）)]\s*$/, '').trim();
+}
+function expectedWorldNames(s) {
+  const out = new Set();
+  for (const v of [s && s.worldFile, s && s.worldName, s && s.name]) {
+    const c = cleanWorldName(v);
+    if (c) out.add(c.toLowerCase());
+  }
+  return out;
+}
+function worldNameMatches(s, actual) {
+  const a = cleanWorldName(actual).toLowerCase();
+  if (!a) return false;
+  return expectedWorldNames(s).has(a);
+}
+function restClientOf(s, timeoutMs) {
+  return new TShockClient({
+    host: (s && s.host) || '127.0.0.1',
+    restPort: Number((s && s.restPort) || 7878),
+    token: (s && s.token) || '',
+    timeoutMs: timeoutMs || ((s && s.remote) ? 6000 : 3000),
+  });
+}
+async function restStatusOf(s) {
+  if (!s || s.type === 'vanilla' || !s.token) return null;
+  const r = await restClientOf(s).call('/v2/server/status', { players: true }).catch(() => null);
+  return r && r.ok && r.data ? r.data : null;
+}
+/** 广播/存档/命令/踢封前先问 status 绑定目标：问不到不发，世界名对不上不发（防端口/令牌串世界） */
+async function verifyRestTarget(s) {
+  if (!s || s.type === 'vanilla') return { ok: false, error: '原版服没有 REST 接口，这个操作用不了' };
+  if (!s.token) return { ok: false, error: '这台还没配 REST 令牌，面板发不了这个操作' };
+  const st = await restStatusOf(s);
+  if (!st) return { ok: false, error: `「${s.name || s.id}」状态问不到（没在跑或令牌失效），没发这个操作` };
+  if (st.world && expectedWorldNames(s).size && !worldNameMatches(s, st.world)) {
+    return { ok: false, error: `状态显示正在跑的是「${st.world}」，不是登记的「${cleanWorldName(s.name || s.id)}」，疑似 REST 端口/令牌串到了别的世界，没发这个操作（登记名与世界名不一致时，把登记名改成世界名）`, status: st };
+  }
+  return { ok: true, status: st };
+}
+/** 当前世界广播同样绑 status：投影的 host/restPort/token 必须真指向当前登记世界 */
+async function verifyActiveRestTarget() {
+  const act = activeServerOf(config);
+  if (!act) return { ok: false, error: '面板里还没有世界，没发广播' };
+  const eff = { ...act, token: act.token || config.tshock.token || '', host: config.tshock.host || act.host, restPort: config.tshock.restPort || act.restPort };
+  return verifyRestTarget(eff);
+}
+const _instanceLocks = new Set();
+async function withInstanceLock(s, fn) {
+  const key = String((s && s.id) || '');
+  if (!key) return fn();
+  if (_instanceLocks.has(key)) return { ok: false, status: 409, error: `「${s.name || s.id}」正在启停中，等它完成再操作（防重复开启）` };
+  _instanceLocks.add(key);
+  try { return await fn(); } finally { _instanceLocks.delete(key); }
+}
+let _ownUnitCache;
+function ownSystemdUnit() {
+  if (_ownUnitCache !== undefined) return _ownUnitCache;
+  _ownUnitCache = '';
+  if (process.platform === 'linux') {
+    try {
+      const cg = fs.readFileSync('/proc/self/cgroup', 'utf8');
+      const parts = cg.split('/').map((x) => x.trim())
+        .filter((x) => x.endsWith('.service') && !/^user@\d+\.service$/.test(x));
+      if (parts.length) _ownUnitCache = parts[parts.length - 1];
+    } catch {}
+  }
+  return _ownUnitCache;
+}
+function normalizeUnitName(v) {
+  let unit = String(v || '').trim();
+  if (!unit || !/^[A-Za-z0-9_.@-]+$/.test(unit)) return '';
+  if (!unit.endsWith('.service')) unit += '.service';
+  // 面板自己的 unit 永远不是世界 unit：面板 spawn 的子进程继承面板 cgroup，
+  // 旧逻辑会把 tshock-panel.service 当世界托管单元，自动重启时重启面板自己。
+  if (unit === ownSystemdUnit()) return '';
+  return unit;
+}
+/** 本机 systemd 托管信息：运行中从进程 cgroup 检测并落盘（停了也能认），或用登记的 serviceName */
+async function localSystemdInfo(s) {
+  if (!s || s.remote || s.type === 'vanilla' || process.platform !== 'linux') return null;
+  const detected = await systemdUnitOfInstance(s).catch(() => null);
+  if (detected && detected.unit && normalizeUnitName(detected.unit)) {
+    const info = { unit: normalizeUnitName(detected.unit), user: !!detected.user };
+    if (s.systemdUnit !== info.unit || !!s.systemdUser !== info.user) {
+      s.systemdUnit = info.unit; s.systemdUser = info.user;
+      try { saveConfig(); } catch {}
+    }
+    return info;
+  }
+  const unit = normalizeUnitName(s.systemdUnit || s.serviceName);
+  return unit ? { unit, user: !!s.systemdUser } : null;
+}
+async function systemctlUnit(info, action, timeoutMs) {
+  const args = [...(info.user ? ['--user'] : []), action, info.unit];
+  const r = await runSystemCmd('systemctl', args, timeoutMs || 30000);
+  return { ok: r.ok, out: r.out, error: r.err || '' };
+}
+/** 三态运行判定。unknown 不是 stopped：危险动作 fail-closed。 */
+async function instanceRunningState(s) {
+  if (!s) return { state: 'unknown', reason: '面板里没有这台服务器' };
+  if (s.type === 'vanilla') {
+    try {
+      const st = vanilla.status({});
+      if (st.running || st.building) return { state: 'running', reason: '原版服进程在跑' };
+      if (await vanilla.adoptIfRunning(config.vanilla.exe).catch(() => false)) return { state: 'running', reason: '原版服外部进程在跑' };
+      return { state: 'stopped', reason: '原版服没在跑' };
+    } catch (e) { return { state: 'unknown', reason: '原版服状态问不到：' + e.message }; }
+  }
+  const st = await restStatusOf(s);
+  if (st) return { state: 'running', reason: 'REST 状态正常', world: String(st.world || ''), playercount: Number(st.playercount || 0), status: st };
+  if (!s.remote) {
+    let procs = [];
+    try { procs = await instanceProcs(s); } catch { return { state: 'unknown', reason: '本机进程表读不到' }; }
+    if (procs.length) return { state: 'running', reason: '本机有这台的 TShock 进程', playercount: null };
+    const info = await localSystemdInfo(s).catch(() => null);
+    if (info) {
+      const r = await systemctlUnit(info, 'is-active', 10000);
+      const out = String(r.out || '').trim().toLowerCase();
+      if (out === 'active' || out === 'activating' || out === 'reloading') return { state: 'running', reason: `systemd 单元 ${info.unit} 是 ${out}`, playercount: null };
+      if (out === 'inactive' || out === 'failed' || out === 'deactivating') return { state: 'stopped', reason: `systemd 单元 ${info.unit} 是 ${out}` };
+      return { state: 'unknown', reason: `systemd 单元 ${info.unit} 状态问不到（${r.error || out || '无输出'}）` };
+    }
+    if (await probeServerPort(s.host || '127.0.0.1', Number(s.restPort || 7878)).catch(() => false)) {
+      return { state: 'unknown', reason: 'REST 端口在听但状态问不到（正在启动、令牌失效或串到别的世界）' };
+    }
+    return { state: 'stopped', reason: '本机无进程、REST 端口没在听' };
+  }
+  const ch = remoteChannelOf(s);
+  if (ch && ch.commands.status && channelAuthReady(ch)) {
+    const r = await channelAction(s, 'status').catch(() => null);
+    const out = String((r && r.state) || '').trim().toLowerCase();
+    if (/\b(active|running|started)\b/.test(out) && !/\b(inactive|stopped|failed|dead)\b/.test(out)) {
+      return { state: 'running', reason: '远程状态命令显示在跑', playercount: null };
+    }
+    if (/\b(inactive|stopped|failed|dead|not running)\b/.test(out)) return { state: 'stopped', reason: '远程状态命令显示已停止' };
+    return { state: 'unknown', reason: '远程状态问不到（机器暂停、SSH 没通或状态命令无输出）：' + String((r && r.error) || out || '无输出').slice(0, 160) };
+  }
+  return { state: 'unknown', reason: '远程世界 REST 问不到且没配状态命令，分不清是停了还是机器暂停/令牌失效' };
+}
+async function waitInstanceState(s, want, timeoutMs) {
+  const deadline = Date.now() + (timeoutMs || 60000);
+  let last = await instanceRunningState(s);
+  while (last.state !== want && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    last = await instanceRunningState(s);
+  }
+  return last;
+}
+/** 停/重启前：有人先确认；确认后仍广播+存档（旧逻辑 confirmPlayers 时整段跳过）。
+ *  人数问不到也先确认，不把未知当没人。广播/存档先绑 status，串世界就不往别的世界发。 */
+async function prepareStop(s, action, confirmPlayers) {
+  const cur = await instanceRunningState(s);
+  if (cur.state === 'stopped') return { ok: true, alreadyStopped: true, state: cur };
+  if (cur.state === 'unknown') return { ok: false, status: 409, error: `「${s.name || s.id}」状态问不到（${cur.reason}），没停它`, state: cur };
+  const n = cur.playercount;
+  if (!confirmPlayers && (n === null || n === undefined || n > 0)) {
+    return {
+      ok: false, status: 409, needConfirm: true, playercount: n == null ? null : n, state: cur,
+      error: n == null ? `「${s.name || s.id}」在线人数问不到，确认要${action === 'restart' ? '重启' : '停'}吗` : `还有 ${n} 人在线，确认要${action === 'restart' ? '重启' : '停'}吗`,
+    };
+  }
+  let broadcastSave = 'skipped';
+  if (s.type !== 'vanilla' && s.token) {
+    const v = await verifyRestTarget(s);
+    if (v.ok) {
+      const c = restClientOf(s, 5000);
+      await c.call('/v2/server/broadcast', { msg: action === 'restart' ? '服务器即将重启，先存档了' : '服务器即将关闭，先存档了' }).catch(() => null);
+      await c.call('/v2/world/save').catch(() => null);
+      broadcastSave = 'done';
+    } else {
+      broadcastSave = 'target-mismatch';
+      logLine(`[停服] ${s.name || s.id} 广播/存档跳过：${v.error}`);
+    }
+  }
+  return { ok: true, state: cur, playercount: n, broadcastSave };
+}
+function localWorldsDirFor(s) {
+  const candidates = [];
+  const push = (d) => { if (d && !candidates.includes(d)) candidates.push(d); };
+  push(normalizeWorldsDir(s && s.worldsDir));
+  push(centralWorldsDir(config));
+  if (s && s.dataDir) push(path.join(path.resolve(String(s.dataDir)), 'Worlds'));
+  push(instanceWorldsDir(s));
+  const expected = [...expectedWorldNames(s)];
+  for (const d of candidates) {
+    try {
+      const files = fs.readdirSync(d).filter((f) => /\.wld$/i.test(f));
+      if (files.some((f) => expected.includes(cleanWorldName(f).toLowerCase()))) return d;
+    } catch {}
+  }
+  for (const d of candidates) {
+    try { if (fs.readdirSync(d).some((f) => /\.wld$/i.test(f))) return d; } catch {}
+  }
+  return candidates[0] || centralWorldsDir(config);
+}
+/** 指定世界文件：按登记名找 .wld；多个世界又对不上就报错，绝不让菜单默认选第一个开错世界 */
+function worldFileForInstance(s, worldsDir, wanted) {
+  const dir = worldsDir || localWorldsDirFor(s);
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => /\.wld$/i.test(f)); } catch {}
+  const want = cleanWorldName(wanted).toLowerCase();
+  if (want) {
+    const hit = files.find((f) => cleanWorldName(f).toLowerCase() === want);
+    return hit ? { ok: true, file: hit, dir } : { ok: false, dir, error: `世界文件「${wanted}.wld」在 ${dir} 里找不到，没开启（免得开错世界）` };
+  }
+  const expected = expectedWorldNames(s);
+  const hit = files.find((f) => expected.has(cleanWorldName(f).toLowerCase()));
+  if (hit) return { ok: true, file: hit, dir };
+  if (files.length === 1) return { ok: true, file: files[0], dir };
+  if (!files.length) return { ok: false, dir, error: `世界目录 ${dir} 里还没有 .wld 存档，先创造世界或把地图放进来` };
+  return { ok: false, dir, error: `世界目录里有多个世界（${files.join('、')}），登记名「${s.name || s.id}」对不上任何一个，没开启免得开错世界；把登记名改成世界名再开` };
+}
+/** 本机开启统一入口：先查已运行防双开；systemd 托管走 systemctl；否则 spawn 并指定世界文件 */
+async function startLocalInstance(s, opts = {}) {
+  const cur = await instanceRunningState(s);
+  if (cur.state === 'running') return { ok: false, status: 409, error: `「${s.name || s.id}」已经在运行了，别重复开启（会抢端口/开双份）` };
+  if (cur.state === 'unknown') return { ok: false, status: 409, error: `「${s.name || s.id}」状态问不到（${cur.reason}），没开启，免得双开` };
+  const info = await localSystemdInfo(s).catch(() => null);
+  if (info && !opts.createWorld) {
+    if (opts.world && !worldNameMatches(s, opts.world)) {
+      return { ok: false, status: 409, error: `「${s.name || s.id}」由 systemd 单元 ${info.unit} 托管，世界文件写在单元里，不能临时换成「${opts.world}」开启；要换世界先改单元的 -world` };
+    }
+    const r = await systemctlUnit(info, 'start', 60000);
+    if (!r.ok) return { ok: false, error: `systemctl start ${info.unit} 失败：${r.error || '没权限或单元不存在'}（没另行 spawn，免得和 systemd 抢端口）` };
+    const after = await waitInstanceState(s, 'running', 45000);
+    if (after.state !== 'running') return { ok: false, error: `${info.unit} 已发送启动，但 45 秒内状态还没变运行（${after.reason}），看该单元日志` };
+    autoFirewallPort(Number(s.serverPort || 7777), true).catch(() => {});
+    return { ok: true, via: 'systemd', unit: info.unit };
+  }
+  const dir = opts.dir || s.dir || '';
+  if (!dir || !fs.existsSync(dir)) return { ok: false, error: '这台的服务端目录不存在，开不起来' };
+  const worldsDir = opts.worldsDir || localWorldsDirFor(s);
+  const centralInst = instanceDataDirOf(config, s);
+  const savedir = opts.savedir || (s.dataDir ? path.resolve(String(s.dataDir)) : (fs.existsSync(centralInst) ? centralInst : (instanceSaveDir(s) || path.dirname(worldsDir))));
+  let worldFile = '';
+  if (!opts.createWorld) {
+    const wf = worldFileForInstance(s, worldsDir, opts.world);
+    if (!wf.ok) return { ok: false, error: wf.error };
+    worldFile = wf.file;
+  }
+  try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine, savedir); } catch {}
+  syncTshockRestPort(savedir, Number(s.restPort || 7878));
+  try {
+    const r = proc.launch(dir, {
+      port: Number(s.serverPort || 7777),
+      maxPlayers: Number(opts.maxPlayers || s.maxPlayers || 16),
+      password: opts.password !== undefined ? String(opts.password) : String(s.serverPassword || ''),
+      worldPath: worldsDir, worldsDir, savedir, dataDir: savedir,
+      createWorld: !!opts.createWorld, world: worldFile,
+      size: Number(opts.size || 2), diff: Number(opts.diff || 1), evil: Number(opts.evil || 2),
+      name: opts.name || cleanWorldName(s.name) || 'Terraria',
+      seed: opts.seed ? String(opts.seed) : '', seedType: opts.seedType === undefined ? '1' : String(opts.seedType),
+      debug: !!opts.debug,
+    });
+    autoFirewallPort(Number(s.serverPort || 7777), true).catch(() => {});
+    return { ok: true, pid: r.pid, via: 'spawn', worldFile };
+  } catch (e) { return { ok: false, status: e.code === 'ALREADY' ? 409 : 400, error: e.message }; }
+}
+route('GET', '/api/servers', async (req, res, url) => {
+  const wantVersions = !!(url && url.searchParams.get('versions'));
   const list = config.servers || [];
   const out = await Promise.all(
     list.map(async (s) => {
@@ -994,15 +1521,22 @@ route('GET', '/api/servers', async (req, res) => {
         host: s.host || '127.0.0.1',
         port,
         restPort: s.type === 'vanilla' ? 0 : Number(s.restPort || 7878),
-        running: await serverRunningNow(s),
-        machine: String(s.machine || ''),
+        running: await serverRunningCached(s),
+        machine: String(s.machine || (machineOf(s) ? machineOf(s).name || machineOf(s).id : (!s.remote ? localMachineName() : ''))),
+        machineId: machineIdOf(s),
         remote: !!s.remote,
         canRemoteControl: canRemoteControl(s),
         active: s.id === config.activeServer,
         libraryId: s.libraryId || '',
         version: lib ? lib.version : '',
-        sharedDir: !!(s.dir && (config.servers || []).filter((o) => o.dir && path.resolve(o.dir) === path.resolve(s.dir)).length > 1),
+        tshockVersion: wantVersions ? await tshockVersionOf(s) : '',
+        sharedDir: !!(!s.remote && s.dir && (config.servers || []).filter((o) => !o.remote && o.dir && path.resolve(o.dir) === path.resolve(s.dir)).length > 1),
         worldsDir: instanceWorldsDir(s),
+        maxPlayers: Number(s.maxPlayers || 8),
+        hasServerPassword: !!String(s.serverPassword || ''),
+        publicHost: String(s.publicHost || ''),
+        publicPort: Number(s.publicPort || 0),
+        publicIp: String(s.publicIp || ''),
       };
     })
   );
@@ -1022,7 +1556,81 @@ route('GET', '/api/servers', async (req, res) => {
  * 旧版实例上的 remoteControl 配置继续兼容。 */
 const KEYS_DIR = path.join(DATA_DIR, 'keys');
 function machineKeyPath(id) { return path.join(KEYS_DIR, String(id).replace(/[^A-Za-z0-9_-]/g, '') + '.pem'); }
+/* SSH 密码（与私钥二选一）：AES-256-GCM 加密存 data/keys/<机器id>.pw.enc（600），
+ * 加密主密钥单独存 data/keys/.panel-secret（600）；不进 config.json，接口永不回显，
+ * 只回 hasPassword。登录时经 scripts/ssh-askpass.js 解密喂给 ssh，密码不进命令行/环境变量明文。 */
+function machinePasswordPath(id) { return path.join(KEYS_DIR, String(id).replace(/[^A-Za-z0-9_-]/g, '') + '.pw.enc'); }
+function hasMachinePassword(id) { try { return fs.statSync(machinePasswordPath(id)).size > 10; } catch { return false; } }
+function panelSecret() {
+  ensureKeysDir();
+  const p = path.join(KEYS_DIR, '.panel-secret');
+  try {
+    const b = Buffer.from(fs.readFileSync(p, 'utf8').trim(), 'base64');
+    if (b.length === 32) return b;
+  } catch {}
+  const b = crypto.randomBytes(32);
+  fs.writeFileSync(p, b.toString('base64') + '\n', { mode: 0o600 });
+  try { fs.chmodSync(p, 0o600); } catch {}
+  return b;
+}
+function saveMachinePassword(id, password) {
+  ensureKeysDir();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', panelSecret(), iv);
+  cipher.setAAD(Buffer.from(String(id)));
+  const data = Buffer.concat([cipher.update(String(password), 'utf8'), cipher.final()]);
+  const payload = JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') }) + '\n';
+  const p = machinePasswordPath(id);
+  fs.writeFileSync(p, payload, { mode: 0o600 });
+  try { fs.chmodSync(p, 0o600); } catch {}
+}
+/** 登录方式：显式 authMethod 优先；旧数据有私钥走私钥、只有密码走密码 */
+function authMethodOf(m) {
+  if (!m) return 'key';
+  if (m.authMethod === 'password' || m.authMethod === 'key') return m.authMethod;
+  return fs.existsSync(machineKeyPath(m.id)) ? 'key' : (hasMachinePassword(m.id) ? 'password' : 'key');
+}
+function machineAuthReady(m) {
+  if (!m) return false;
+  return authMethodOf(m) === 'password' ? hasMachinePassword(m.id) : fs.existsSync(machineKeyPath(m.id));
+}
+/** 给一台机器拼 SSH 通道（私钥或密码二选一），测试/部署/启停共用 */
+function machineChannel(m) {
+  const method = authMethodOf(m);
+  const kp = machineKeyPath(m.id);
+  return {
+    host: String(m.host || ''), user: String(m.user || 'root'), port: Number(m.port || 22), proxy: String(m.proxy || ''),
+    keyPath: method === 'key' && fs.existsSync(kp) ? kp : '',
+    passwordMachineId: method === 'password' && hasMachinePassword(m.id) ? m.id : '',
+  };
+}
+function channelAuthReady(ch) { return !!(ch && (ch.keyPath || ch.passwordMachineId)); }
+
 function remoteMachines() { return Array.isArray(config.remoteMachines) ? config.remoteMachines : []; }
+const LOCAL_MACHINE_ID = 'local';
+function localWorlds() { return (config.servers || []).filter((x) => !x.remote); }
+function localMachineName() {
+  const w = localWorlds().find((x) => String(x.machine || '').trim());
+  return w ? String(w.machine).trim() : '本机';
+}
+/** 本机机器：面板这台有世界就自动检测加入统一机器列表；没世界就不出现（面板可单独部署） */
+function localMachine() {
+  const worlds = localWorlds();
+  if (!worlds.length) return null;
+  return {
+    id: LOCAL_MACHINE_ID, name: localMachineName(), local: true, autoDetected: true,
+    host: '', port: 0, user: '', startCmd: '', stopCmd: '', statusCmd: '', proxy: '',
+    rootDir: config.rootDir || '', worldsDir: (config.paths || {}).worlds || '',
+    playersDir: (config.paths || {}).players || '', pluginsDir: (config.paths || {}).plugins || '',
+    hasKey: false, hasPassword: false, authMethod: '', publicKey: '', fingerprint: '',
+    worlds: worlds.map((x) => ({ id: x.id, name: x.name || x.id })),
+  };
+}
+function allMachines() {
+  const local = localMachine();
+  return [...(local ? [local] : []), ...remoteMachines().map(publicMachine)];
+}
+function machineIdOf(s) { return s.remoteMachineId || (!s.remote ? LOCAL_MACHINE_ID : ''); }
 function machineOf(s) {
   if (!s || !s.remoteMachineId) return null;
   return remoteMachines().find((m) => m.id === s.remoteMachineId) || null;
@@ -1035,33 +1643,60 @@ function keyFingerprint(publicKey) {
     return 'SHA256:' + hash;
   } catch { return ''; }
 }
+function sshTestSig(m) {
+  let pwMark = '';
+  try { const st = fs.statSync(machinePasswordPath(m.id)); pwMark = st.size + ':' + Math.round(st.mtimeMs); } catch {}
+  return crypto.createHash('sha256').update([m.host || '', Number(m.port || 22), m.user || 'root', authMethodOf(m), m.publicKey || '', pwMark].join('|')).digest('hex');
+}
+/** SSH 三档：none=没配齐（缺地址或私钥） untested=已填但没测通 ok=测试连接通过且之后没改地址/账号/钥匙 */
+function sshStateOf(m) {
+  if (!m.host || !machineAuthReady(m)) return 'none';
+  return m.sshTestOkAt && m.sshTestSig === sshTestSig(m) ? 'ok' : 'untested';
+}
 function publicMachine(m) {
   const keyPath = machineKeyPath(m.id);
   return {
     id: m.id, name: m.name || m.id, host: m.host || '', port: Number(m.port || 22), user: m.user || 'root',
     startCmd: m.startCmd || '', stopCmd: m.stopCmd || '', statusCmd: m.statusCmd || '', proxy: m.proxy || '',
-    hasKey: fs.existsSync(keyPath), publicKey: m.publicKey || '', fingerprint: keyFingerprint(m.publicKey),
+    // 每台云服务器自己的目录（那台机器上的路径），与本机 rootDir/paths 分开存
+    rootDir: m.rootDir || '', worldsDir: m.worldsDir || '', playersDir: m.playersDir || '', pluginsDir: m.pluginsDir || '',
+    hasKey: fs.existsSync(keyPath), hasPassword: hasMachinePassword(m.id), authMethod: authMethodOf(m), publicKey: m.publicKey || '', fingerprint: keyFingerprint(m.publicKey),
+    sshState: sshStateOf(m), sshTestOkAt: sshStateOf(m) === 'ok' ? Number(m.sshTestOkAt || 0) : 0,
+    lastScanAt: Number(m.lastScanAt || 0), lastScan: m.lastScan || null,
+    local: false,
+    worlds: (config.servers || []).filter((x) => x.remoteMachineId === m.id).map((x) => ({ id: x.id, name: x.name || x.id })),
   };
 }
+/* 命令模板不填就默认：启动/状态空着用 systemd 默认模板，停止空着用 REST /exit 存档退出（见 remoteStop） */
+const DEFAULT_REMOTE_START_CMD = 'systemctl start {service}';
+const DEFAULT_REMOTE_STATUS_CMD = 'systemctl is-active {service}';
 function fillCmd(tpl, s) {
+  const maxPlayers = Number((s && s.maxPlayers) || 8);
+  // 服务名/世界标识不填就默认：世界标识按登记推导，服务名按 terraria-<世界标识> 推导
+  const worldKey = String((s && s.worldKey) || (s && s.id) || '');
   const vals = {
-    service: String((s && s.serviceName) || ''),
-    world: String((s && s.worldKey) || ''),
+    service: String((s && s.serviceName) || (worldKey ? 'terraria-' + worldKey : '')),
+    world: worldKey,
     instance: String((s && s.id) || ''),
+    // 开启服务器时带上这个世界保存的人数/密码；密码走 base64，启动脚本解码后写进那台的 tshock 配置
+    maxplayers: String(Number.isInteger(maxPlayers) && maxPlayers >= 1 && maxPlayers <= 255 ? maxPlayers : 8),
+    password_b64: s && s.serverPassword ? Buffer.from(String(s.serverPassword), 'utf8').toString('base64') : '-',
   };
-  for (const v of Object.values(vals)) if (v && !/^[A-Za-z0-9_.@-]+$/.test(v)) return '';
-  return String(tpl || '').replace(/\{(service|world|instance)\}/g, (m, k) => vals[k]);
+  for (const v of Object.values(vals)) if (v && !/^[A-Za-z0-9_.@+/=-]+$/.test(v)) return '';
+  return String(tpl || '').replace(/\{(service|world|instance|maxplayers|password_b64)\}/g, (m, k) => vals[k]);
 }
-/** 实例的远程启停通道：绑定机器优先，旧 remoteControl 兜底；没有启动命令或私钥视为没通道 */
+/** 实例的远程启停通道：绑定机器优先，旧 remoteControl 兜底；命令不填就默认，没有私钥才视为没通道 */
 function remoteChannelOf(s) {
   const m = machineOf(s);
   if (m && m.host) {
-    const keyPath = machineKeyPath(m.id);
     return {
       kind: 'machine', machineId: m.id, machineName: m.name || m.id,
-      host: String(m.host), user: String(m.user || 'root'), port: Number(m.port || 22), proxy: String(m.proxy || ''),
-      keyPath: fs.existsSync(keyPath) ? keyPath : '',
-      commands: { start: fillCmd(m.startCmd, s), stop: fillCmd(m.stopCmd, s), status: fillCmd(m.statusCmd, s) },
+      ...machineChannel(m),
+      commands: {
+        start: fillCmd(String(m.startCmd || '').trim() || DEFAULT_REMOTE_START_CMD, s),
+        stop: fillCmd(m.stopCmd, s), // 停止不填就默认：空着走 REST /exit 存档退出，不默认 systemctl stop
+        status: fillCmd(String(m.statusCmd || '').trim() || DEFAULT_REMOTE_STATUS_CMD, s),
+      },
     };
   }
   const rc = s && s.remoteControl;
@@ -1069,7 +1704,7 @@ function remoteChannelOf(s) {
     return {
       kind: 'legacy', machineName: String(s.machine || ''),
       host: String(rc.sshHost), user: String(rc.sshUser || 'root'), port: Number(rc.sshPort || 22),
-      keyPath: String(rc.sshKey || ''),
+      keyPath: String(rc.sshKey || ''), passwordMachineId: '',
       commands: {
         start: `systemctl start ${rc.service}`,
         stop: `systemctl stop ${rc.service}`,
@@ -1081,30 +1716,48 @@ function remoteChannelOf(s) {
 }
 function canRemoteControl(s) {
   const ch = remoteChannelOf(s);
-  return !!(ch && ch.keyPath && ch.commands.start);
+  return !!(ch && channelAuthReady(ch) && ch.commands.start);
 }
 const SSH_HOST_RE = /^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
 const SSH_USER_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-function sshRun(ch, cmd, timeoutMs) {
-  if (!ch || !cmd) return Promise.resolve({ ok: false, error: '没配命令' });
+
+/** 统一拼 ssh 参数：私钥走 -i；密码走 askpass 助手（解密后喂密码，不进命令行）。
+ * BatchMode=yes 会禁掉密码认证，所以密码方式必须关掉它并限定只试密码一次。 */
+function buildSsh(ch, cmd) {
   if (!SSH_HOST_RE.test(String(ch.host || '')) || !SSH_USER_RE.test(String(ch.user || ''))) {
-    return Promise.resolve({ ok: false, error: 'SSH 地址或账号格式不对（地址只许字母数字点横线，账号不能以 - 开头）' });
+    return { error: 'SSH 地址或账号格式不对（地址只许字母数字点横线，账号不能以 - 开头）' };
   }
-  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new'];
-  // 代理：目标机只在内网/组网里时（如 Tailscale 用户空间模式的 SOCKS5）经代理连。
-  // proxy 填 socks5://主机:端口 走 nc 转发；填带 %h %p 的命令则原样作 ProxyCommand（管理员自配，同启动命令的信任级别）。
+  const usePassword = !ch.keyPath && !!ch.passwordMachineId;
+  const args = usePassword
+    ? ['-o', 'BatchMode=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'PubkeyAuthentication=no', '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new']
+    : ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new'];
   const proxy = String(ch.proxy || '').trim();
   if (proxy) {
     const sm = proxy.match(/^socks5?:\/\/([A-Za-z0-9_.-]+):(\d{1,5})$/);
     if (sm) args.push('-o', `ProxyCommand=nc -x ${sm[1]}:${sm[2]} -X 5 %h %p`);
     else if (/^[A-Za-z0-9_.\/:%@+=,-]+( [A-Za-z0-9_.\/:%@+=,-]+)*$/.test(proxy)) args.push('-o', 'ProxyCommand=' + proxy);
-    else return Promise.resolve({ ok: false, error: '代理格式不对：填 socks5://主机:端口，或带 %h %p 的 ProxyCommand' });
+    else return { error: '代理格式不对：填 socks5://主机:端口，或带 %h %p 的 ProxyCommand' };
   }
   if (ch.keyPath) args.push('-i', ch.keyPath);
   if (ch.port && ch.port !== 22) args.push('-p', String(ch.port));
   args.push(`${ch.user}@${ch.host}`, cmd);
+  const env = usePassword ? {
+    ...process.env,
+    SSH_ASKPASS: path.join(ROOT, 'scripts', 'ssh-askpass.js'),
+    SSH_ASKPASS_REQUIRE: 'force',
+    DISPLAY: process.env.DISPLAY || 'panel:0',
+    PATH: path.dirname(process.execPath) + ':' + (process.env.PATH || '/usr/local/bin:/usr/bin:/bin'),
+    PANEL_SSH_MACHINE_ID: String(ch.passwordMachineId),
+    PANEL_SSH_KEYS_DIR: KEYS_DIR,
+  } : undefined;
+  return { args, env };
+}
+function sshRun(ch, cmd, timeoutMs) {
+  if (!ch || !cmd) return Promise.resolve({ ok: false, error: '没配命令' });
+  const built = buildSsh(ch, cmd);
+  if (built.error) return Promise.resolve({ ok: false, error: built.error });
   return new Promise((resolve) => {
-    execFile('ssh', args, { timeout: timeoutMs || 30000 }, (err, stdout, stderr) => {
+    execFile('ssh', built.args, { timeout: timeoutMs || 30000, env: built.env }, (err, stdout, stderr) => {
       const out = String(stdout || '').trim();
       if (err && !out) return resolve({ ok: false, error: String(stderr || err.message || '').trim().slice(0, 300), state: out });
       resolve({ ok: !err, state: out, error: err ? String(stderr || '').trim().slice(0, 300) : '' });
@@ -1118,16 +1771,104 @@ function channelAction(s, action) {
   if (!cmd) return Promise.resolve({ ok: false, error: `没配${action === 'start' ? '启动' : action === 'stop' ? '停止' : '状态'}命令` });
   return sshRun(ch, cmd, action === 'status' ? 20000 : 60000);
 }
+
+/* ---- 按选中实例读文件：本机走实例目录，远程经 SSH（受限钥匙读不了会如实报错，不拿本机文件冒充） ---- */
+function shellQuote(v){return "'"+String(v).replace(/'/g,"'\\''")+"'";}
+function sshRunBuf(ch,cmd,timeoutMs,input){
+  if(!ch||!cmd) return Promise.resolve({ok:false,error:'没配命令',buf:Buffer.alloc(0)});
+  const built=buildSsh(ch,cmd);
+  if(built.error) return Promise.resolve({ok:false,error:built.error,buf:Buffer.alloc(0)});
+  return new Promise((resolve)=>{
+    const cp=execFile('ssh',built.args,{timeout:timeoutMs||60000,maxBuffer:280*1024*1024,encoding:'buffer',env:built.env},(err,stdout,stderr)=>{
+      resolve({ok:!err,buf:Buffer.isBuffer(stdout)?stdout:Buffer.from(stdout||''),error:err?String(stderr||err.message||'').trim().slice(0,300):''});
+    });
+    if(input){try{cp.stdin.end(input);}catch{}}
+  });
+}
+function instanceSource(s){
+  const m=machineOf(s);
+  return {instanceId:s?s.id:'',instanceName:s?(s.name||s.id):'',remote:!!(s&&s.remote),machine:m?(m.name||m.id):String((s&&s.machine)||''),label:s&&s.remote?`远程机器「${m?(m.name||m.id):(s.machine||'未绑定')}」上的「${s.name||s.id}」`:`本机实例「${s?(s.name||s.id):''}」`};
+}
+function localKindDir(s,kind){
+  if(!s||s.remote)return ''; // 远程/零实例没有本机目录，绝不回落本机路径冒充
+  if(kind==='worlds')return instanceWorldsDir(s);
+  if(kind==='players')return s.playersDir||centralPlayersDir(config);
+  if(kind==='plugins')return s.dataDir?path.join(s.dataDir,'ServerPlugins'):(s.dir?path.join(s.dir,'ServerPlugins'):'');
+  return '';
+}
+function remoteCandidateDirs(s,kind){
+  const sub={worlds:['data/worlds','Worlds','worlds'],players:['data/players','Players','players'],plugins:['ServerPlugins','data/ServerPlugins','plugins']}[kind]||[];
+  const out=[];
+  const explicit={worlds:s.remoteWorldsDir,players:s.remotePlayersDir,plugins:s.remotePluginsDir}[kind];
+  if(explicit)out.push(String(explicit));
+  // 这台云服务器在设置里单独填的目录优先于自动探测的常见位置
+  const m=machineOf(s);
+  const machineDir=m?{worlds:m.worldsDir,players:m.playersDir,plugins:m.pluginsDir}[kind]:'';
+  if(machineDir&&!out.includes(String(machineDir)))out.push(String(machineDir));
+  const roots=[];
+  if(m&&m.rootDir)roots.push(String(m.rootDir).replace(/\/+$/,''));
+  if(s.remoteRootDir)roots.push(String(s.remoteRootDir).replace(/\/+$/,''));
+  roots.push('$HOME/terraria-backends','$HOME/opt/terraria-backends','/root/terraria-backends','/data/terraria-backends','$HOME/tshock','$HOME/opt/tshock-panel/data/instances/'+String(s.id||''),'/data','$HOME');
+  for(const r of roots)for(const x of sub){const d=r+'/'+x;if(!out.includes(d))out.push(d);}
+  return out;
+}
+async function remoteListFiles(s,kind){
+  const ch=remoteChannelOf(s);
+  if(!ch||!channelAuthReady(ch))return {ok:false,exists:false,dir:'',files:[],error:'这台远程世界还没绑定配好 SSH（私钥或密码）的远程机器，读不到它的文件（不会拿本机文件冒充）'};
+  const exts=kind==='worlds'?['.wld']:kind==='players'?['.plr']:['.dll','.dll.disabled'];
+  const dirs=remoteCandidateDirs(s,kind);
+  const script=`for d in ${dirs.map(shellQuote).join(' ')}; do d=$(eval echo "$d"); if [ -d "$d" ]; then echo "DIR\t$d"; for f in "$d"/*; do [ -f "$f" ] || continue; n=$(basename "$f"); case "$n" in ${exts.map(e=>'*'+e).join('|')}) printf 'F\t%s\t%s\t%s\n' "$n" "$(stat -c %s "$f" 2>/dev/null || echo 0)" "$(stat -c %Y "$f" 2>/dev/null || echo 0)";; esac; done; exit 0; fi; done; echo NODIR`;
+  const r=await sshRunBuf(ch,script,30000);
+  const out=r.buf.toString('utf8');
+  if(!r.ok&&!out.includes('DIR\t'))return {ok:false,exists:false,dir:'',files:[],error:'经 SSH 读远程文件失败：'+(r.error||'连不上')+'（受限钥匙只放行启停命令时读不了文件）'};
+  if(out.includes('NODIR'))return {ok:true,exists:false,dir:'',files:[],error:'远程机器上没找到存档目录，可在实例配置里填 remoteWorldsDir 等路径'};
+  let dir='';const files=[];
+  for(const line of out.split('\n')){const parts=line.split('\t');if(parts[0]==='DIR')dir=parts[1]||'';else if(parts[0]==='F')files.push({name:parts[1],size:Number(parts[2]||0),mtime:Number(parts[3]||0)*1000});}
+  files.sort((a,b)=>b.mtime-a.mtime);
+  return {ok:true,exists:true,dir,files};
+}
+async function remoteReadFile(s,kind,name){
+  const listed=await remoteListFiles(s,kind);
+  if(!listed.ok||!listed.dir)throw new Error(listed.error||'远程目录读不到');
+  if(!listed.files.some(f=>f.name===name))throw new Error('远程机器上没有这个文件');
+  const ch=remoteChannelOf(s);
+  const r=await sshRunBuf(ch,`cat ${shellQuote(listed.dir+'/'+name)}`,120000);
+  if(!r.ok)throw new Error('远程下载失败：'+(r.error||'SSH 没通'));
+  return {buf:r.buf,dir:listed.dir};
+}
+async function remoteWriteFile(s,kind,name,buf,overwrite){
+  const listed=await remoteListFiles(s,kind);
+  if(!listed.ok||!listed.dir)throw new Error(listed.error||'远程目录读不到');
+  if(!overwrite&&listed.files.some(f=>f.name===name))throw new Error('远程机器上已有同名文件，勾选覆盖再传');
+  const ch=remoteChannelOf(s);
+  const target=listed.dir+'/'+name;
+  const script=`cat > ${shellQuote(target+'.panel-uploading')} && mv ${shellQuote(target+'.panel-uploading')} ${shellQuote(target)} && echo OK`;
+  const r=await sshRunBuf(ch,script,120000,buf);
+  if(!r.ok||!r.buf.toString().includes('OK'))throw new Error('远程上传失败：'+(r.error||'SSH 没通'));
+  return {dir:listed.dir};
+}
+async function remoteRecycleFile(s,kind,name){
+  const listed=await remoteListFiles(s,kind);
+  if(!listed.ok||!listed.dir)throw new Error(listed.error||'远程目录读不到');
+  const ch=remoteChannelOf(s);
+  const stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+  const script=`mkdir -p ${shellQuote(listed.dir+'/.panel-recycle/'+stamp)} && mv ${shellQuote(listed.dir+'/'+name)} ${shellQuote(listed.dir+'/.panel-recycle/'+stamp+'/'+name)} && echo OK`;
+  const r=await sshRunBuf(ch,script,60000);
+  if(!r.ok||!r.buf.toString().includes('OK'))throw new Error('远程删除失败：'+(r.error||'SSH 没通'));
+  return {trash:listed.dir+'/.panel-recycle/'+stamp};
+}
+const overviewLastGood = new Map();
 async function instanceOverview(s) {
   const ch = remoteChannelOf(s);
   const base = {
     id: s.id,
     name: s.name || s.id,
     type: s.type === 'vanilla' ? 'vanilla' : 'tshock',
-    machine: String(s.machine || ''),
+    machine: String(s.machine || (machineOf(s) ? machineOf(s).name || machineOf(s).id : '')),
     active: s.id === config.activeServer,
     canRemoteControl: canRemoteControl(s),
-    controlNote: String(s.controlNote || ''),
+    remote: !!s.remote,
+    controlNote: String(s.controlNote || (s.remote && !canRemoteControl(s) ? '还没配好远程启动，只能看状态和玩家' : '')),
     state: 'unreachable',
     world: '',
     playercount: null,
@@ -1135,10 +1876,15 @@ async function instanceOverview(s) {
     players: [],
     accounts: [],
   };
-  if (base.type === 'vanilla') { base.state = 'unknown'; return base; }
+  if (base.type === 'vanilla') { base.state = (await serverRunningNow(s).catch(() => false)) ? 'running' : 'stopped'; base.controlNote = base.controlNote || '原版服没有 REST，状态只看进程，玩家和账号读不到'; return base; }
   const token = s.token || '';
-  const clientOf = () => new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token, timeoutMs: 3000 });
-  const st = token ? await clientOf().call('/v2/server/status', { players: true }).catch(() => null) : null;
+  /* 远程世界经隧道/中继延迟可达 2 秒以上（Altare 实测 1.2–2.1s），1.5s 超时会把在线人数误报成读不到 */
+  const clientOf = () => new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token, timeoutMs: s.remote ? 6000 : 2500 });
+  let st = null, ul = null;
+  if (token) {
+    [st, ul] = await Promise.all([clientOf().call('/v2/server/status', { players: true }).catch(() => null), clientOf().call('/v2/users/list').catch(() => null)]);
+    if (!(st && st.ok && st.data) && s.remote) st = await clientOf().call('/v2/server/status', { players: true }).catch(() => null);
+  }
   if (st && st.ok && st.data) {
     base.state = 'running';
     base.world = String(st.data.world || '');
@@ -1149,35 +1895,52 @@ async function instanceOverview(s) {
       username: String(p.username || ''),
       group: String(p.group || ''),
     }));
-    const ul = await clientOf().call('/v2/users/list').catch(() => null);
     if (ul && ul.ok && ul.data && Array.isArray(ul.data.users)) {
       base.accounts = ul.data.users.map((u) => ({ name: String(u.name || ''), group: String(u.group || '') }));
     }
+    overviewLastGood.set(s.id, { at: Date.now(), world: base.world, playercount: base.playercount, maxplayers: base.maxplayers, players: base.players, accounts: base.accounts });
     return base;
   }
   if (ch && ch.commands.status) {
     const r = await channelAction(s, 'status').catch(() => null);
     const out = String((r && r.state) || '').toLowerCase();
     if (out.includes('active') && !out.includes('inactive')) base.state = 'starting';
-    else if (out.includes('inactive') || out.includes('failed')) base.state = 'stopped';
+    else if (out.includes('inactive') || out.includes('failed')) { base.state = 'stopped'; overviewLastGood.delete(s.id); }
     else base.state = 'unreachable';
+  }
+  /* 探活偶发超时不把人数打回读不到：5 分钟内用上次成功值（明确停服的上面已清掉） */
+  const last = overviewLastGood.get(s.id);
+  if (base.state !== 'stopped' && last && Date.now() - last.at < 5 * 60 * 1000) {
+    base.state = 'running';
+    base.world = last.world; base.playercount = last.playercount; base.maxplayers = last.maxplayers;
+    base.players = last.players; base.accounts = last.accounts; base.stale = true;
   }
   return base;
 }
 let overviewCache = { at: 0, data: null };
+let overviewInflight = null;
+function refreshOverview() {
+  if (!overviewInflight) {
+    overviewInflight = Promise.all((config.servers || []).map((s) => instanceOverview(s).catch(() => null)))
+      .then((items) => { overviewCache = { at: Date.now(), data: { servers: items.filter(Boolean), active: config.activeServer || '' } }; return overviewCache.data; })
+      .finally(() => { overviewInflight = null; });
+  }
+  return overviewInflight;
+}
 route('GET', '/api/servers/overview', async (req, res) => {
   const now = Date.now();
-  if (overviewCache.data && now - overviewCache.at < 8000 && !String(req.url || '').includes('fresh=1')) {
+  const fresh = String(req.url || '').includes('fresh=1');
+  /* stale-while-revalidate：有缓存先秒回旧的，后台刷新；冷启动才等探活（暂停的世界要等超时） */
+  if (overviewCache.data && !fresh) {
+    if (now - overviewCache.at >= 8000) refreshOverview().catch(() => {});
     return sendJson(res, 200, { ok: true, data: overviewCache.data, cached: true });
   }
-  const items = await Promise.all((config.servers || []).map((s) => instanceOverview(s).catch(() => null)));
-  const data = { servers: items.filter(Boolean), active: config.activeServer || '' };
-  overviewCache = { at: now, data };
+  const data = await refreshOverview();
   sendJson(res, 200, { ok: true, data });
 });
 
 /** 远程启停（绑定了远程机器或旧 remoteControl 的实例）：停前广播+存档，有人在线必须二次确认。
- * 没配停止命令时用 REST /exit 停（启动命令必须先就绪，绝不只停不拉）。 */
+ * 停止命令不填就默认用 REST /exit 停（启动命令不填就默认 systemd 模板，绝不只停不拉）。 */
 async function remoteStop(s) {
   const ch = remoteChannelOf(s);
   if (ch && ch.commands.stop) return channelAction(s, 'stop');
@@ -1192,46 +1955,814 @@ route('POST', '/api/servers/remote-control', async (req, res) => {
   const action = String(body.action || '');
   const s = (config.servers || []).find((x) => x.id === id);
   if (!s) return sendJson(res, 404, { ok: false, error: '面板里没有这台服务器' });
-  if (!canRemoteControl(s)) return sendJson(res, 403, { ok: false, error: '这台没有配远程启停（去设置页「远程机器」绑定并配好启动命令和私钥），面板开不了它' });
+  if (!canRemoteControl(s)) return sendJson(res, 403, { ok: false, error: '这台没有配远程启停（去设置页「远程机器」绑定并配好 SSH 私钥，命令不填就默认），面板开不了它' });
   if (!['start', 'stop'].includes(action)) return sendJson(res, 400, { ok: false, error: '动作只允许 start / stop' });
-  if (action === 'stop') {
-    const ov = await instanceOverview(s).catch(() => null);
-    const n = ov && ov.playercount != null ? ov.playercount : 0;
-    if (n > 0 && !body.confirmPlayers) {
-      return sendJson(res, 409, { ok: false, error: `还有 ${n} 人在线，确认要停吗`, data: { playercount: n, needConfirm: true } });
+  const r = await withInstanceLock(s, async () => {
+    if (action === 'start') {
+      const cur = await instanceRunningState(s);
+      if (cur.state === 'running') return { ok: false, status: 409, error: `「${s.name || s.id}」已经在运行了，别重复开启（防双开）` };
+      if (cur.state === 'unknown') return { ok: false, status: 409, error: `「${s.name || s.id}」状态问不到（${cur.reason}），没开启，免得双开` };
+      return channelAction(s, 'start');
     }
-    if (ov && ov.state === 'running' && s.token) {
-      const c = new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token: s.token, timeoutMs: 4000 });
-      await c.call('/v2/server/broadcast', { msg: '服务器即将关闭，先存档了' }).catch(() => null);
-      await c.call('/v2/world/save').catch(() => null);
-    }
-  }
-  const r = action === 'start' ? await channelAction(s, 'start') : await remoteStop(s);
+    const prep = await prepareStop(s, 'stop', !!body.confirmPlayers);
+    if (!prep.ok) return prep;
+    if (prep.alreadyStopped) return { ok: true, alreadyStopped: true };
+    return remoteStop(s);
+  });
   overviewCache = { at: 0, data: null };
   audit(req, 'servers.remote-control', { id: s.id, action, ok: !!r.ok }, r.ok ? 'ok' : 'warn');
-  if (!r.ok) return sendJson(res, 500, { ok: false, error: `远程${action === 'start' ? '启动' : '停止'}失败：${r.error || 'SSH 没通'}` });
+  if (!r.ok) return sendJson(res, r.status || 500, { ok: false, error: r.needConfirm || r.status ? r.error : `远程${action === 'start' ? '启动' : '停止'}失败：${r.error || 'SSH 没通'}`, data: r.needConfirm ? { playercount: r.playercount, needConfirm: true } : undefined });
   sendJson(res, 200, { ok: true, data: { id: s.id, action }, note: action === 'start' ? `「${s.name || s.id}」已发送启动，世界加载要一会儿` : `「${s.name || s.id}」已停止` });
 });
+
+
+/* ---- 按实例直接操作（不用切当前实例）：启停/重启/广播/存档/命令/踢人/封禁 ---- */
+route('POST', '/api/servers/instance-action', async (req, res) => {
+  const body = await readBody(req);
+  const id = String(body.id || '');
+  const action = String(body.action || '');
+  const s = (config.servers || []).find((x) => x.id === id);
+  if (!s) return sendJson(res, 404, { ok: false, error: '面板里没有这台服务器' });
+  const rest = () => restClientOf(s, 5000);
+  const done = (r, note) => { audit(req, 'servers.instance-action', { id: s.id, action, ok: !!r.ok }, r.ok ? 'ok' : 'warn'); return sendJson(res, r.ok ? 200 : (r.status || 502), r.ok ? { ok: true, data: r.data || {}, note: r.note || note } : { ok: false, error: r.error || '操作失败', data: r.needConfirm ? { playercount: r.playercount, needConfirm: true } : undefined }); };
+  if (['broadcast', 'save', 'cmd', 'kick', 'ban'].includes(action)) {
+    if (s.type === 'vanilla') return sendJson(res, 400, { ok: false, error: '原版服没有 REST 接口，这个操作用不了' });
+    if (!s.token) return sendJson(res, 400, { ok: false, error: '这台还没配 REST 令牌，面板发不了这个操作' });
+    // 先绑目标再发：status 问不到或世界名对不上，一律不发（广播串世界/发给已停世界都堵住）
+    const target = await verifyRestTarget(s);
+    if (!target.ok) return done({ ok: false, status: 409, error: target.error });
+    if (action === 'broadcast') {
+      const msg = String(body.msg || '').trim();
+      if (!msg) return sendJson(res, 400, { ok: false, error: '广播内容不能为空' });
+      return done(await rest().call('/v2/server/broadcast', { msg }).catch((e) => ({ ok: false, error: e.message })), '广播已发到这个世界');
+    }
+    if (action === 'save') return done(await rest().call('/v2/world/save').catch((e) => ({ ok: false, error: e.message })), '这个世界已存档');
+    if (action === 'cmd') {
+      const cmd = String(body.cmd || '').trim();
+      if (!cmd) return sendJson(res, 400, { ok: false, error: '命令不能为空' });
+      return done(await rest().call('/v3/server/rawcmd', { cmd }).catch((e) => ({ ok: false, error: e.message })), '命令已发到这个世界');
+    }
+    const player = String(body.player || '').trim();
+    if (!player) return sendJson(res, 400, { ok: false, error: '先选一个在线玩家' });
+    return done(await rest().call(action === 'kick' ? '/v2/players/kick' : '/v2/players/ban', { player, reason: String(body.reason || '') }).catch((e) => ({ ok: false, error: e.message })), action === 'kick' ? '已踢出这个玩家' : '已封禁这个玩家');
+  }
+  if (action === 'start' || action === 'stop' || action === 'restart') {
+    if (action !== 'stop' && (body.maxPlayers !== undefined || body.serverPassword !== undefined)) {
+      if (body.maxPlayers !== undefined) {
+        const n = Number(body.maxPlayers);
+        if (!Number.isInteger(n) || n < 1 || n > 255) return sendJson(res, 400, { ok: false, error: '玩家上限要填 1 到 255 之间的整数' });
+        s.maxPlayers = n;
+      }
+      if (body.serverPassword !== undefined) s.serverPassword = String(body.serverPassword || '').slice(0, 64);
+      saveConfig();
+    }
+    const startOne = async () => {
+      const cur = await instanceRunningState(s);
+      if (cur.state === 'running') return { ok: false, status: 409, error: `「${s.name || s.id}」已经在运行了，别重复开启（防双开）` };
+      if (cur.state === 'unknown') return { ok: false, status: 409, error: `「${s.name || s.id}」状态问不到（${cur.reason}），没开启，免得双开` };
+      if (canRemoteControl(s)) return channelAction(s, 'start');
+      if (s.remote) return { ok: false, error: '这台世界在别的机器上，还没配好远程启动（去设置 → 远程机器绑定并配好 SSH 私钥，命令不填就默认）' };
+      if (s.type === 'vanilla') return { ok: false, error: '原版服请在总控制台选中它再启动' };
+      return startLocalInstance(s);
+    };
+    const stopOne = async () => {
+      if (canRemoteControl(s)) return remoteStop(s);
+      if (s.remote) return { ok: false, error: '这台世界在别的机器上，还没配好远程停止，关掉后开不回来，所以不给关' };
+      return stopInstance(s, false);
+    };
+    const r = await withInstanceLock(s, async () => {
+      if (action === 'start') return startOne();
+      const prep = await prepareStop(s, action, !!body.confirmPlayers);
+      if (!prep.ok) return prep;
+      if (prep.alreadyStopped) {
+        if (action === 'stop') return { ok: true, note: `「${s.name || s.id}」本来就没在跑` };
+        return startOne();
+      }
+      const stopped = await stopOne();
+      if (!stopped.ok || action === 'stop') return stopped;
+      const after = await waitInstanceState(s, 'stopped', 90000);
+      if (after.state !== 'stopped') return { ok: false, status: 409, error: `「${s.name || s.id}」停后状态还没确认停止（${after.reason}），没再开启，免得双开` };
+      return startOne();
+    });
+    overviewCache = { at: 0, data: null };
+    return done(r, action === 'start' ? `「${s.name || s.id}」已发送启动，世界加载要一会儿` : action === 'stop' ? `「${s.name || s.id}」已停止` : `「${s.name || s.id}」已重启，世界加载要一会儿`);
+  }
+  return sendJson(res, 400, { ok: false, error: '不支持的操作' });
+});
+
+
+/* ---- 创造世界：选云服务器 → 用它上面的 TShock 生成世界（本机 / 远程 SSH 同一套脚本）----
+ * 模型：一台云服务器装一套 TShock，一个 TShock 能同时跑多个世界。
+ * 生成时另起一个临时进程写 .wld，不停正在跑的世界；建好后登记成一个世界，
+ * 勾了「建好后开启」就顺手把它开起来（本机直接拉起，远程经 SSH 拉起；
+ * 受限钥匙的机器只放行建世界时如实说明，不假装开成功）。 */
+const CREATE_WORLD_SCRIPT = String.raw`#!/bin/bash
+set -u
+SIZE=$1; DIFF=$2; EVIL=$3; SEEDTYPE=$4; SEED=$5; NAME_B64=$6
+NAME=$(printf %s "$NAME_B64" | base64 -d 2>/dev/null)
+case "$SIZE" in 1|2|3) ;; *) echo "大小不对"; exit 2;; esac
+case "$DIFF" in 1|2|3|4) ;; *) echo "难度不对"; exit 2;; esac
+case "$EVIL" in 1|2|3) ;; *) echo "邪恶地形不对"; exit 2;; esac
+case "$SEEDTYPE" in 1|2|3|4|5|6|7|8|9|10) ;; *) echo "种子类型不对"; exit 2;; esac
+case "$SEED" in *[!A-Za-z0-9_-]*) echo "种子只能填字母数字"; exit 2;; esac
+case "$NAME" in ''|*/*|*\\*|.*) echo "世界名不对"; exit 2;; esac
+BIN=$PANEL_TSHOCK_BIN
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  BIN=""
+  for c in "$HOME"/tshock-panel/*/server/TShock.Server /opt/terraria-backends/servers/*/TShock.Server "$HOME"/terraria-backends/servers/*/TShock.Server "$HOME"/opt/terraria-backends/servers/*/TShock.Server /data/terraria-backends/servers/*/TShock.Server "$HOME"/tshock/TShock.Server; do
+    if [ -x "$c" ]; then BIN=$c; break; fi
+  done
+fi
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then echo "这台服务器上找不到 TShock 服务端程序，先确认它装好了"; exit 2; fi
+WORLDS=$PANEL_WORLDS_DIR
+if [ -z "$WORLDS" ]; then
+  for d in /opt/terraria-backends/data/worlds "$HOME"/terraria-backends/data/worlds "$HOME"/opt/terraria-backends/data/worlds /data/terraria-backends/data/worlds "$HOME"/tshock-panel/*/data/Worlds; do
+    if [ -d "$d" ]; then WORLDS=$d; break; fi
+  done
+fi
+if [ -z "$WORLDS" ]; then WORLDS=$(dirname "$BIN")/Worlds; fi
+mkdir -p "$WORLDS" || { echo "世界目录建不了：$WORLDS"; exit 2; }
+if [ -e "$WORLDS/$NAME.wld" ]; then echo "已有同名世界「$NAME」，换个名字再建"; exit 3; fi
+for d in "$HOME/dotnet" "$HOME/.dotnet" /usr/share/dotnet /usr/lib/dotnet; do
+  if [ -x "$d/dotnet" ]; then export DOTNET_ROOT=$d DOTNET_ROOT_X64=$d; PATH=$d:$PATH; break; fi
+done
+TMP=$(mktemp -d /tmp/panel-create-world.XXXXXX) || exit 2
+mkdir -p "$TMP/Worlds"
+{
+  printf '%s\n' n "$SIZE" "$DIFF" "$EVIL" "$NAME" "$SEED"
+  if [ "$SEEDTYPE" = 1 ]; then printf '%s\n' '' ''; else printf '%s\n' "$SEEDTYPE" ''; fi
+  printf '%s\n' 1 8 27999 n ''
+} > "$TMP/answers.txt"
+echo "用这台的 TShock 生成世界「$NAME」…"
+cd "$(dirname "$BIN")" || exit 2
+export LANG=C.UTF-8 LC_ALL=C.UTF-8 TSHOCK_LANGUAGE=zh_CN DOTNET_gcServer=0
+mkfifo "$TMP/in"
+timeout 900 "$BIN" -savedirectory "$TMP" -ip 127.0.0.1 -port 27999 -maxplayers 8 < "$TMP/in" > "$TMP/log.txt" 2>&1 &
+PID=$!
+exec 3> "$TMP/in"
+cat "$TMP/answers.txt" >&3
+done_ok=0; last=-1; stable=0
+for i in $(seq 1 300); do
+  sleep 2
+  f=$TMP/Worlds/$NAME.wld
+  if [ -f "$f" ]; then
+    sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+    if [ "$sz" = "$last" ] && [ "$sz" -gt 100000 ]; then stable=$((stable+1)); else stable=0; fi
+    last=$sz
+    if [ $stable -ge 3 ]; then done_ok=1; break; fi
+  fi
+  if ! kill -0 $PID 2>/dev/null; then
+    sleep 2
+    if [ -f "$TMP/Worlds/$NAME.wld" ]; then done_ok=1; fi
+    break
+  fi
+  if [ $((i % 15)) -eq 0 ]; then echo "生成中…已等 $((i*2)) 秒（机器忙时会慢，别关页面）"; fi
+done
+exec 3>&-
+kill -TERM $PID 2>/dev/null
+sleep 2
+kill -KILL $PID 2>/dev/null
+if [ $done_ok = 1 ] && [ -f "$TMP/Worlds/$NAME.wld" ]; then
+  if [ -e "$WORLDS/$NAME.wld" ]; then echo "已有同名世界「$NAME」，没覆盖"; rm -rf "$TMP"; exit 3; fi
+  if mv "$TMP/Worlds/$NAME.wld" "$WORLDS/$NAME.wld"; then
+    echo "CREATED $NAME.wld"
+    echo "世界「$NAME」已建好，存在这台服务器上"
+    rm -rf "$TMP"; exit 0
+  fi
+fi
+echo "生成失败，最后的输出："
+tail -n 30 "$TMP/log.txt" 2>/dev/null
+rm -rf "$TMP"
+exit 1
+`;
+const createWorldJobs = new Map();
+function sshStreamLines(ch, cmd, input, onLine, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!ch || !cmd) return resolve({ ok: false, error: '没配命令' });
+    const built = buildSsh(ch, cmd);
+    if (built.error) return resolve({ ok: false, error: built.error });
+    const cp = execFile('ssh', built.args, { timeout: timeoutMs || 960000, maxBuffer: 16 * 1024 * 1024, env: built.env });
+    let buf = ''; let errBuf = '';
+    const feed = (chunk, isErr) => {
+      if (isErr) { errBuf += chunk; return; }
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) onLine(line); }
+    };
+    if (cp.stdout) cp.stdout.on('data', (d) => feed(String(d), false));
+    if (cp.stderr) cp.stderr.on('data', (d) => feed(String(d), true));
+    cp.on('error', (e) => resolve({ ok: false, error: e.message }));
+    cp.on('close', (code) => {
+      if (buf.trim()) onLine(buf.trim());
+      resolve({ ok: code === 0, code, error: errBuf.trim().slice(0, 300) });
+    });
+    if (input) { try { cp.stdin.end(input); } catch {} } else { try { cp.stdin.end(); } catch {} }
+  });
+}
+function allocGamePort() {
+  const used = new Set((config.servers || []).map((x) => Number(x.serverPort || x.port || 0)));
+  for (let p = 7777; p < 7900; p++) if (!used.has(p)) return p;
+  return 7900 + Math.floor(Math.random() * 200);
+}
+route('POST', '/api/servers/create-world', async (req, res) => {
+  const body = await readBody(req);
+  const s = (config.servers || []).find((x) => x.id === String(body.id || ''));
+  if (!s) return sendJson(res, 404, { ok: false, error: '先选一台云服务器' });
+  if (s.type === 'vanilla') return sendJson(res, 400, { ok: false, error: '这台是原版服，创造世界请选装了 TShock 的服务器' });
+  let name = String(body.name || '').trim().slice(0, 40);
+if (!name || /[\/\\:*?"<>|\u0000-\u001f]/.test(name) || name.startsWith('.')) {
+  return sendJson(res, 400, { ok: false, error: '世界名不能为空，也不能带 / \\: *? " < > | 这些符号'});
+}
+  // 名字自动唯一：和已登记世界/正在生成的世界撞名就自动加 -2/-3，不让用户改名重来
+  {
+    const takenNames = new Set([...(config.servers || []).map((x) => String(x.name || '').trim().toLowerCase()),
+      ...[...createWorldJobs.values()].filter((j) => j.state === 'running').map((j) => String(j.name || '').toLowerCase())]);
+    if (takenNames.has(name.toLowerCase())) {
+      const base = name.replace(/-\d+$/, '');
+      let n = 2;
+      while (takenNames.has((base + '-' + n).toLowerCase())) n++;
+      name = (base + '-' + n).slice(0, 40);
+    }
+}
+  const seed = String(body.seed || '').trim();
+  if (seed && !/^[A-Za-z0-9_-]{1,40}$/.test(seed)) return sendJson(res, 400, { ok: false, error: '种子只能填字母、数字、横线、下划线，留空随机' });
+  const opts = {
+    size: Math.min(3, Math.max(1, Number(body.size || 2))),
+    diff: Math.min(4, Math.max(1, Number(body.diff || 1))),
+    evil: Math.min(3, Math.max(1, Number(body.evil || 2))),
+    seedType: Math.min(10, Math.max(1, Number(body.seedType || 1))),
+    seed, name, startAfter: body.startAfter !== false,
+  };
+  const machineKey = String(s.remoteMachineId || s.machine || s.id);
+  for (const j of createWorldJobs.values()) {
+    if (j.machineKey === machineKey && j.state === 'running') {
+      return sendJson(res, 409, { ok: false, error: '这台服务器正在生成一个世界，等它建完再建下一个（生成很吃 CPU）' });
+    }
+  }
+  const job = { id: newJobId('cw_'), machineKey, serverId: s.id, name, state: 'running', lines: [], error: '', worldFile: '', newServerId: '', started: false, port: 0, remote:!!s.remote, startNote: '', at: Date.now()};
+  createWorldJobs.set(job.id, job);
+  const say = (line) => { job.lines.push(String(line).slice(0, 400)); if (job.lines.length > 200) job.lines.splice(0, job.lines.length - 200); };
+  sendJson(res, 200, { ok: true, data: { jobId: job.id, name}});
+  (async () => {
+    try {
+      const nameB64 = Buffer.from(name, 'utf8').toString('base64');
+      const args = [opts.size, opts.diff, opts.evil, opts.seedType, seed || '-', nameB64].join(' ');
+      let r;
+      if (!s.remote) {
+        if (IS_WIN) throw new Error('Windows 本机建世界请在总控制台的服务器进程区操作');
+        const bin = s.dir ? path.join(s.dir, TS_EXE_NAME) : '';
+        const worldsDir = fs.existsSync(centralWorldsDir(config)) ? centralWorldsDir(config) : instanceWorldsDir(s);
+        say(`在「${s.machine || '本机'}」上生成…`);
+        r = await new Promise((resolve) => {
+          const cp = execFile('bash', ['-s', '--', String(opts.size), String(opts.diff), String(opts.evil), String(opts.seedType), seed || '-', nameB64],
+            { timeout: 960000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, PANEL_TSHOCK_BIN: bin, PANEL_WORLDS_DIR: worldsDir } });
+          let buf = ''; let errBuf = '';
+          if (cp.stdout) cp.stdout.on('data', (d) => { buf += String(d); let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) say(l); } });
+          if (cp.stderr) cp.stderr.on('data', (d) => { errBuf += String(d); });
+          cp.on('error', (e) => resolve({ ok: false, error: e.message }));
+          cp.on('close', (code) => resolve({ ok: code === 0, code, error: errBuf.trim().slice(0, 300) }));
+          try { cp.stdin.end(CREATE_WORLD_SCRIPT.replace("SEED=$5", "SEED=$5; [ \"$SEED\" = '-' ] && SEED=''")); } catch {}
+        });
+      } else {
+        const ch = remoteChannelOf(s);
+        if (!ch || !channelAuthReady(ch)) throw new Error('这台云服务器还没配好 SSH（私钥或密码二选一），面板登不上去建世界（去设置 → 远程机器配好）');
+        say(`经 SSH 在「${s.machine || ch.machineName || '远程服务器'}」上生成…`);
+        const envPrefix = `PANEL_TSHOCK_BIN=${shellQuote(String(s.remoteServerBin || ''))} PANEL_WORLDS_DIR=${shellQuote(String(s.remoteWorldsDir || ''))}`;
+        const script = CREATE_WORLD_SCRIPT.replace("SEED=$5", "SEED=$5; [ \"$SEED\" = '-' ] && SEED=''");
+        r = await sshStreamLines(ch, `${envPrefix} bash -s -- ${args}`, script, say, 960000);
+        const denied = !r.ok && job.lines.some((l) => /denied/i.test(l)) || /denied/i.test(r.error || '');
+        if (!r.ok && denied) {
+          // 受限钥匙（只放行启停的 ctl）：改走 ctl 的建世界命令，参数仍严格校验
+          job.lines = job.lines.filter((l) => !/denied/i.test(l));
+          say('这台的钥匙是受限的，改走受限通道建世界…');
+          r = await sshStreamLines(ch, `panel-create-world ${args}`, '', say, 960000);
+          if (!r.ok && /denied/i.test(r.error || '')) {
+            throw new Error('这台服务器的受限钥匙还没放行建世界，需要先给它的 ctl 加上 panel-create-world（不要给面板 root 全权）');
+          }
+        }
+      }
+      if (!r.ok) throw new Error(job.lines.filter((l) => /已有同名|找不到|不对|失败/.test(l)).pop() || r.error || '生成失败');
+      job.worldFile = name + '.wld';
+      // 登记成一个世界（状态表里能看到它在哪台机器、开没开）
+      const port = allocGamePort();
+      const taken = new Set((config.servers || []).map((x) => x.id));
+      let nid = 'tshock-' + deploySlug(name).toLowerCase() + '-' + port;
+      while (taken.has(nid)) nid += '-x';
+      const item = {
+        id: nid, name, type: 'tshock', host: s.host || '127.0.0.1', serverPort: port, restPort: port + 101,
+        remote: !!s.remote, dir: s.remote ? '' : (s.dir || ''),
+        remoteRootDir: s.remote ? (s.remoteRootDir || '') : '',
+        remoteWorldsDir: s.remote ? (s.remoteWorldsDir || '') : '',
+        remotePlayersDir: s.remote ? (s.remotePlayersDir || '') : '',
+        remotePluginsDir: s.remote ? (s.remotePluginsDir || '') : '',
+        token: '', maxPlayers: 8, serverPassword: '', dir: s.dir || '', remote: !!s.remote,
+        remoteMachineId: s.remoteMachineId || '', machine: s.machine || '', worldKey: deploySlug(name).toLowerCase(),
+        serviceName: '', controlNote: '刚建好的世界，还没开启',
+      };
+ config.servers.push(item); saveConfig();
+ job.newServerId = nid; job.port = port;
+      say(`已登记到状态表：${name}（${item.machine || '本机'}，端口 ${port}）`);
+      if (opts.startAfter) {
+        if (!s.remote && !IS_WIN) {
+          const started = await startLocalWorldDetached(item, name).catch((e) => ({ ok: false, error: e.message }));
+          if (started.ok) { job.started = true; item.controlNote = ''; saveConfig(); say(`服务器已开启：${name}，端口 ${port}，等它载完世界就能进`); }
+          else say(`世界建好了，但开启失败：${started.error || '未知'}。去总控制台点它启动`);
+} else if (s.remote) {
+  // 远程新世界没有现成的启动通道：如实说没开启，绝不假装开启成功
+  job.startNote = '世界已建好，但没有开启：这台是远程机器，新世界在那台上还没有现成的启动服务，不能假装开启。去设置 → 远程机器确认这台的启动方式（命令不填就默认 systemd 服务），再到总控制台开启。';
+  item.controlNote = '刚建好的远程世界，还没开启（未配启动通道）'; saveConfig();
+  say(job.startNote);
+}
+      }
+      job.state = 'done';
+      audit(req, 'servers.create-world', { id: s.id, name, newServerId: nid, started: job.started }, 'ok');
+    } catch (e) {
+      job.state = 'failed'; job.error = e.message;
+      say('失败：' + e.message);
+      audit(req, 'servers.create-world', { id: s.id, name }, 'warn');
+    }
+    setTimeout(() => createWorldJobs.delete(job.id), 30 * 60 * 1000).unref?.();
+  })();
+});
+
+/* ---- 地图管理：所有服务器的地图（.wld）一览 + 删除（先备份进回收站） ---- */
+/** 删图 fail-closed：同机器任一世界状态 unknown 就不删；running 且实际世界/登记名对上不删。
+ *  堵旁路：地图删除、文件删除、上传覆盖、世界移动共用这一道，不再各查各的、查不到当没跑。 */
+async function assertMapNotInUse(s, world) {
+  const want = cleanWorldName(world).toLowerCase();
+  const peers = (config.servers || []).filter((o) => mapMachineKey(o) === mapMachineKey(s));
+  for (const o of peers.length ? peers : [s]) {
+    const cur = await instanceRunningState(o);
+    if (cur.state === 'unknown') {
+      return { ok: false, status: 409, error: `「${o.name || o.id}」状态问不到（${cur.reason}），没删「${world}」：分不清它是不是正加载这张图，先确认那台机器/世界状态再删` };
+    }
+    if (cur.state === 'running' && (cleanWorldName(cur.world).toLowerCase() === want || expectedWorldNames(o).has(want) || !cur.world)) {
+      return { ok: false, status: 409, error: `「${world}」正在运行（${o.name || o.id}），先停服再删（否则关服时会重新保存一份）` };
+    }
+  }
+  return { ok: true };
+}
+function mapMachineKey(s){return String(s.remoteMachineId||s.machine||(s.remote?'remote':'local'));}
+function mapCleanName(n){return String(n||'').replace(/（[^）]*）\s*$/,'').trim();}
+route('GET','/api/servers/maps',async(req,res)=>{
+  const groups=[];const seen=new Set();
+  for(const s of (config.servers||[])){
+    const key=mapMachineKey(s)+'|'+(s.remote?'r':(instanceWorldsDir(s)||centralWorldsDir(config)));
+    if(seen.has(key))continue;seen.add(key);
+    const machine=String(s.machine||(machineOf(s)?machineOf(s).name||machineOf(s).id:(s.remote?'远程服务器':'本机')));
+    let listed;
+    if(s.remote){listed=await remoteListFiles(s,'worlds').catch(e=>({ok:false,files:[],error:e.message}));}
+    else{const dir=instanceWorldsDir(s)||centralWorldsDir(config);listed=dir?store.listFiles(dir,store.WORLD_EXT):{exists:false,files:[]};listed={ok:true,...listed};}
+    const peerStates=[];
+    for(const o of (config.servers||[])){if(mapMachineKey(o)===mapMachineKey(s))peerStates.push({o,cur:await instanceRunningState(o)});}
+    groups.push({machine,serverId:s.id,remote:!!s.remote,ok:listed.ok!==false,error:listed.error||'',maps:(listed.files||[]).map(f=>{const w=f.name.replace(/\.wld$/i,'');const reg=(config.servers||[]).find(o=>mapMachineKey(o)===mapMachineKey(s)&&expectedWorldNames(o).has(w.toLowerCase()));const hit=peerStates.find(({o,cur})=>cur.state==='running'&&(cleanWorldName(cur.world).toLowerCase()===w.toLowerCase()||expectedWorldNames(o).has(w.toLowerCase())));const unknown=peerStates.some(({cur})=>cur.state==='unknown');return{name:f.name,world:w,size:f.size||0,mtime:f.mtime||0,serverId:reg?reg.id:s.id,running:!!hit,state:hit?'running':(unknown?'unknown':'stopped')};})});
+  }
+  sendJson(res,200,{ok:true,data:{groups}});
+});
+route('POST','/api/servers/maps/delete',async(req,res)=>{
+  const body=await readBody(req);
+  const s=(config.servers||[]).find(x=>x.id===String(body.serverId||''));
+  if(!s)return sendJson(res,404,{ok:false,error:'找不到这台服务器'});
+  const name=String(body.name||'').trim();
+  if(!name||/[\\/]/.test(name)||name.includes('..')||!/\.wld$/i.test(name))return sendJson(res,400,{ok:false,error:'地图文件名不合法'});
+  const world=name.replace(/\.wld$/i,'');
+  if(String(body.confirm||'').trim()!==world)return sendJson(res,400,{ok:false,error:'确认名字对不上，没删'});
+  const guard=await assertMapNotInUse(s,world);
+  if(!guard.ok)return sendJson(res,guard.status||409,{ok:false,error:guard.error});
+  let trash='';
+  try{
+    if(s.remote){const r=await remoteRecycleFile(s,'worlds',name);trash=r.trash;}
+    else{
+      const dir=localWorldsDirFor(s);
+      const target=store.safeJoin(dir,name);
+      if(!fs.existsSync(target))return sendJson(res,404,{ok:false,error:'地图文件不存在'});
+      const stamp=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+      trash=path.join(__dirname,'data','recycle','maps-'+stamp);
+      fs.mkdirSync(trash,{recursive:true});
+      for(const f of fs.readdirSync(dir)){
+        if(f===name||f.toLowerCase().startsWith(name.toLowerCase()+'.bak'))fs.renameSync(path.join(dir,f),path.join(trash,f));
+      }
+    }
+  }catch(e){return sendJson(res,400,{ok:false,error:e.message});}
+  // 地图没了，对应登记一并移除（允许删到零实例，面板可独立部署），免得状态表留个开不起来的空壳
+  const removed=[];
+  config.servers=(config.servers||[]).filter(o=>{
+    const hit=mapMachineKey(o)===mapMachineKey(s)&&mapCleanName(o.name).toLowerCase()===world.toLowerCase();
+    if(hit){removed.push(o.id);return false;}
+    return true;
+  });
+  if(removed.includes(config.activeServer))config.activeServer=config.servers[0]?config.servers[0].id:'';
+  if(removed.length){applyActiveServer(config);saveConfig();}
+  audit(req,'servers.maps.delete',{serverId:s.id,name,removed},'ok');
+  sendJson(res,200,{ok:true,data:{name,trash,removed}});
+});
+
+route('GET', '/api/servers/create-world/status', async (req, res, url) => {
+  const job = createWorldJobs.get(String(url.searchParams.get('id') || ''));
+  if (!job) return sendJson(res, 404, { ok: false, error: '没有这个建世界任务（面板重启过的话任务记录就没了，世界文件以状态表为准）' });
+  sendJson(res, 200, { ok: true, data: { id: job.id, state: job.state, lines: job.lines, error: job.error, worldFile: job.worldFile, newServerId: job.newServerId, started: job.started, name: job.name, port: job.port || 0, remote:!!job.remote, startNote: job.startNote || ''}});
+});
+/** 本机多开：一个 TShock 同时跑多个世界时，每个世界一个独立进程 + 独立存档目录。
+ * 面板进程管理器只管一个前台进程，这里用分离进程拉起，日志落到它自己的目录，
+ * 停服走 REST /exit（命令框），面板重启不影响它。 */
+async function startLocalWorldDetached(item, worldName) {
+  const dir = item.dir || config.tshock.dir || '';
+  if (!dir || !fs.existsSync(path.join(dir, TS_EXE_NAME))) return { ok: false, error: '找不到 TShock 服务端程序' };
+  const dataDir = instanceDataDirOf(config, item);
+  const worldsDir = centralWorldsDir(config);
+  if (!fs.existsSync(path.join(worldsDir, worldName + '.wld'))) return { ok: false, error: `世界文件「${worldName}.wld」不存在，没开启` };
+  // 防双开：换令牌/拉进程前先查，运行中或状态未知都不再拉一份
+  const cur = await instanceRunningState(item);
+  if (cur.state !== 'stopped') return { ok: false, error: cur.state === 'running' ? `「${item.name || item.id}」已经在运行了，别重复开启` : `「${item.name || item.id}」状态问不到（${cur.reason}），没开启免得双开` };
+  ensureInstanceLayout(config, item);
+  try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine, dataDir); } catch {}
+  const token = crypto.randomBytes(24).toString('hex');
+  item.token = token; item.dataDir = dataDir;
+  const cfgDir = path.join(dataDir, 'tshock');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const cfgPath = path.join(cfgDir, 'config.json');
+  let cfg = {};
+  try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch {}
+  cfg.Settings = { ...(cfg.Settings || {}), RestApiEnabled: true, RestApiPort: Number(item.restPort), ServerPort: Number(item.serverPort), MaxSlots: Number(item.maxPlayers || 8), ApplicationRestTokens: { [token]: { Username: 'superadmin', UserGroupName: 'superadmin' } } };
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+  saveConfig();
+  const worldPath = path.join(worldsDir, worldName + '.wld');
+  const logPath = path.join(dataDir, 'server.log');
+  const out = fs.openSync(logPath, 'a');
+  const { spawn } = require('child_process');
+  const env = { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TSHOCK_LANGUAGE: 'zh_CN', DOTNET_gcServer: '0' };
+  for (const d of [path.join(os.homedir(), 'dotnet'), path.join(os.homedir(), '.dotnet'), '/usr/share/dotnet', '/usr/lib/dotnet']) {
+    if (fs.existsSync(path.join(d, 'dotnet'))) { env.DOTNET_ROOT = d; env.DOTNET_ROOT_X64 = d; env.PATH = d + ':' + (env.PATH || ''); break; }
+  }
+  const child = spawn(path.join(dir, TS_EXE_NAME),
+    ['-savedirectory', dataDir, '-ip', '127.0.0.1', '-port', String(item.serverPort), '-maxplayers', String(item.maxPlayers || 8), '-world', worldPath],
+    { cwd: dataDir, env, detached: true, stdio: ['pipe', out, out] });
+  // 菜单应答：选世界（-world 已指定时可能直接跳过）、人数、端口、转发、密码
+  try { child.stdin.write(['1', String(item.maxPlayers || 8), String(item.serverPort), 'n', ''].join('\n') + '\n'); } catch {}
+  child.unref();
+  // 等 REST 起来确认真开成功（最多 90 秒）
+  const c = new TShockClient({ host: '127.0.0.1', restPort: Number(item.restPort), token, timeoutMs: 3000 });
+  for (let i = 0; i < 18; i++) {
+    await new Promise((r2) => setTimeout(r2, 5000));
+    const st = await c.call('/v2/server/status', { players: true }).catch(() => null);
+    if (st && st.ok) return { ok: true, pid: child.pid };
+    if (child.exitCode !== null) break;
+  }
+  return { ok: false, error: '进程拉起来了但 REST 90 秒没通，看它目录里的 server.log' };
+}
+
 
 /* ---- 远程机器设置：增删改、密钥生成/粘贴、测试连接、实例绑定 ---- */
 function ensureKeysDir() {
   fs.mkdirSync(KEYS_DIR, { recursive: true, mode: 0o700 });
   try { fs.chmodSync(KEYS_DIR, 0o700); } catch {}
 }
+
+/* ---- 连接新远程机器后自动检测：扫 TShock 程序 / .wld 世界 / tshock config / systemd 服务 / 运行进程，
+ * 有就自动登记成服务器（去重、补齐已有登记），没有就明确回 needDeploy 让前端提示一键部署。
+ * 只读扫描，不改远程文件、不重启正在跑的世界；config 里的 REST 令牌只进面板 config，不回前端。 */
+function scanB64(v) { try { return Buffer.from(String(v || ''), 'base64').toString('utf8'); } catch { return ''; } }
+function scanSlug(v) { return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40); }
+function scanCleanName(v) { return String(v || '').replace(/[（(][^）)]*[）)]\s*$/, '').trim().toLowerCase(); }
+function commonPrefixLen(a, b) {
+  const x = String(a || '').split('/'); const y = String(b || '').split('/');
+  let n = 0; while (n < x.length && n < y.length && x[n] === y[n]) n++;
+  return n;
+}
+async function scanRemoteMachine(m) {
+  if (!m || !m.host || !machineAuthReady(m)) return { ok: false, error: '还没配好 SSH 地址和登录方式（私钥或密码二选一）', needDeploy: false };
+  const roots = [m.rootDir, m.worldsDir, '$HOME', '/opt', '/data', '/srv'].filter(Boolean);
+  const script = [
+    'b64(){ printf %s "$1" | base64 | tr -d "\\n"; }',
+    'echo SCAN_BEGIN',
+    'uname -s 2>/dev/null | sed "s/^/OS\\t/"',
+    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do r=$(eval echo "$r"); [ -d "$r" ] || continue;',
+    ' find "$r" -maxdepth 7 \\( -name .cache -o -name .dotnet -o -name node_modules -o -name .local \\) -prune -o -type f \\( -name "TShock.Server" -o -name "TShock.Server.exe" -o -name "TerrariaServer*" \\) -print 2>/dev/null;',
+    'done | sort -u | head -n 40 | while IFS= read -r f; do printf "BIN\\t%s\\n" "$(b64 "$f")"; done',
+    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do r=$(eval echo "$r"); [ -d "$r" ] || continue;',
+    ' find "$r" -maxdepth 7 \\( -name .cache -o -name .dotnet -o -name node_modules -o -name .local \\) -prune -o -type f -name "*.wld" -print 2>/dev/null;',
+    'done | sort -u | head -n 80 | while IFS= read -r f; do printf "WLD\\t%s\\t%s\\t%s\\n" "$(b64 "$f")" "$(stat -c %s "$f" 2>/dev/null || echo 0)" "$(stat -c %Y "$f" 2>/dev/null || echo 0)"; done',
+    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do r=$(eval echo "$r"); [ -d "$r" ] || continue;',
+    ' find "$r" -maxdepth 7 \\( -name .cache -o -name .dotnet -o -name node_modules -o -name .local \\) -prune -o -type f -path "*/tshock/config.json" -print 2>/dev/null;',
+    'done | sort -u | head -n 40 | while IFS= read -r f; do sz=$(stat -c %s "$f" 2>/dev/null || echo 0); if [ "$sz" -lt 262144 ]; then printf "CFG\\t%s\\t%s\\n" "$(b64 "$f")" "$(base64 < "$f" | tr -d "\\n")"; fi; done',
+    'if command -v systemctl >/dev/null 2>&1; then systemctl list-units --type=service --all --no-legend --no-pager 2>/dev/null | grep -iE "terraria|tshock" | head -n 40 | while read -r unit load active rest; do printf "SVC\\t%s\\t%s\\n" "$unit" "$active"; done; fi',
+    'ps -eo args= 2>/dev/null | grep -iE "TShock.Server|TerrariaServer" | grep -v grep | head -n 40 | while IFS= read -r line; do printf "PROC\\t%s\\n" "$(b64 "$line")"; done',
+    'echo SCAN_END',
+  ].join('\n');
+  const ch = machineChannel(m);
+  const r = await sshRun(ch, 'bash -lc ' + shellQuote(script), 90000);
+  const out = String(r.state || '');
+  if (!out.includes('SCAN_BEGIN')) {
+    const denied = /denied/i.test(r.error || out);
+    return { ok: false, needDeploy: false, restricted: denied,
+      error: denied ? '这台的钥匙是受限的（只放行启停命令），面板检测不了它上面装了什么；世界请手动绑定，或给钥匙放行只读检测' : ('自动检测没跑成：' + (r.error || 'SSH 没通')) };
+  }
+  const bins = []; const worlds = []; const cfgs = []; const svcs = []; const procs = []; let osName = '';
+  for (const line of out.split('\n')) {
+    const parts = line.split('\t');
+    if (parts[0] === 'OS') osName = (parts[1] || '').trim();
+    else if (parts[0] === 'BIN') { const v = scanB64(parts[1]); if (v && !bins.includes(v)) bins.push(v); }
+    else if (parts[0] === 'WLD') { const v = scanB64(parts[1]); if (v && !worlds.some((w) => w.path === v)) worlds.push({ path: v, size: Number(parts[2] || 0), mtime: Number(parts[3] || 0) * 1000 }); }
+    else if (parts[0] === 'CFG') {
+      const cfgPath = scanB64(parts[1]); let settings = {};
+      try { const j = JSON.parse(scanB64(parts[2])); settings = j.Settings || j || {}; } catch {}
+      const tokens = settings.ApplicationRestTokens && typeof settings.ApplicationRestTokens === 'object' ? Object.keys(settings.ApplicationRestTokens) : [];
+      cfgs.push({ path: cfgPath, restPort: Number(settings.RestApiPort || 0), serverPort: Number(settings.ServerPort || 0),
+        maxPlayers: Number(settings.MaxSlots || 0), restEnabled: settings.RestApiEnabled === true, token: tokens[0] || '' });
+    }
+    else if (parts[0] === 'SVC' && parts[1]) svcs.push({ unit: parts[1].replace(/\.service$/, ''), active: parts[2] || '' });
+    else if (parts[0] === 'PROC') { const v = scanB64(parts[1]); if (v) procs.push(v); }
+  }
+  const found = bins.length > 0 || worlds.length > 0;
+  const added = []; const updated = []; const existing = [];
+  if (!Array.isArray(config.servers)) config.servers = [];
+  const usedGamePorts = () => new Set(config.servers.map((x) => Number(x.serverPort || x.port || 0)).filter(Boolean));
+  const allocPort = (want) => {
+    const used = usedGamePorts();
+    if (want && want >= 1024 && want <= 65535 && !used.has(want)) return want;
+    for (let p = 7777; p < 7900; p++) if (!used.has(p)) return p;
+    return 7900;
+  };
+  const nearest = (list, target, getPath) => {
+    let best = null; let bestScore = -1;
+    for (const it of list) { const sc = commonPrefixLen(getPath(it), target); if (sc > bestScore) { bestScore = sc; best = it; } }
+    return bestScore >= 2 ? best : (list[0] || null);
+  };
+  const procPortFor = (worldPath, cfg) => {
+    for (const line of procs) {
+      const pm = line.match(/-port\s+(\d{2,5})/);
+      if (!pm) continue;
+      if (worldPath && line.includes(worldPath)) return Number(pm[1]);
+      if (cfg && cfg.serverPort && Number(pm[1]) === cfg.serverPort) return Number(pm[1]);
+    }
+    return 0;
+  };
+  const serviceFor = (name) => {
+    const slug = scanSlug(name);
+    const hit = svcs.find((x) => slug && scanSlug(x.unit).includes(slug)) || (svcs.length === 1 ? svcs[0] : null);
+    return hit ? hit.unit : '';
+  };
+  const registerOne = (world) => {
+    const worldName = world ? world.path.split('/').pop().replace(/\.wld$/i, '') : '';
+    const bin = world ? nearest(bins, world.path, (x) => x) : (bins[0] || '');
+    const cfg = world ? nearest(cfgs, world.path, (x) => x.path) : (cfgs[0] || null);
+    const name = worldName || ((m.name || '远程机器') + ' TShock');
+    let item = config.servers.find((x) => x.remoteMachineId === m.id && world && x.remoteWorldFile === world.path)
+      || config.servers.find((x) => (x.remoteMachineId === m.id || (!x.remoteMachineId && scanCleanName(x.machine) === scanCleanName(m.name)))
+        && (scanCleanName(x.name) === scanCleanName(name) || (world && scanSlug(x.worldKey) === scanSlug(worldName))));
+    const isNew = !item;
+    if (!item) {
+      const taken = new Set(config.servers.map((x) => x.id));
+      let id = 'tshock-' + (scanSlug(name) || 'remote') + '-' + allocPort(0);
+      while (taken.has(id)) id += '-x';
+      item = { id, name, type: 'tshock', host: m.host, serverPort: 0, restPort: 0, token: '', maxPlayers: 16,
+        serverPassword: '', dir: '', remote: true, remoteMachineId: m.id, machine: m.name || m.id,
+        worldKey: scanSlug(worldName) || scanSlug(name) || id, serviceName: '', controlNote: '' };
+      config.servers.push(item);
+    }
+    const before = JSON.stringify([item.remoteMachineId, item.machine, item.remoteWorldFile, item.remoteServerBin, item.serviceName, item.token ? 1 : 0, item.serverPort, item.restPort]);
+    item.remote = true; item.remoteMachineId = m.id; item.machine = m.name || m.id;
+    if (world) { item.remoteWorldFile = world.path; item.remoteWorldsDir = item.remoteWorldsDir || world.path.split('/').slice(0, -1).join('/'); }
+    if (bin) {
+      item.remoteServerBin = bin;
+      const binDir = bin.split('/').slice(0, -1).join('/');
+      item.remoteRootDir = item.remoteRootDir || binDir;
+      item.remotePluginsDir = item.remotePluginsDir || (binDir + '/ServerPlugins');
+    }
+    if (!item.serviceName) item.serviceName = serviceFor(name);
+    if (!item.token && cfg && cfg.token) item.token = cfg.token;
+    if (cfg && cfg.maxPlayers >= 1 && cfg.maxPlayers <= 255 && isNew) item.maxPlayers = cfg.maxPlayers;
+    const wantPort = procPortFor(world && world.path, cfg) || (cfg && cfg.serverPort) || 0;
+    if (isNew || !item.serverPort) item.serverPort = allocPort(wantPort);
+    if (isNew || !item.restPort) item.restPort = (cfg && cfg.restPort) || (item.serverPort + 101);
+    if (!item.host || item.host === '127.0.0.1') item.host = m.host;
+    if (isNew) {
+      item.controlNote = !world ? '自动检测到 TShock 程序，还没有世界：去创造世界建一个'
+        : !bin ? '自动检测到世界，但没找到 TShock 程序：确认这台装好了再开启'
+        : (!cfg || !cfg.token || !cfg.restEnabled) ? '已自动检测加入；这台的 REST 还没开或没令牌，面板暂时看不到在线状态，开 REST 后重新检测'
+        : '';
+      added.push({ id: item.id, name: item.name, port: item.serverPort });
+    } else {
+      const after = JSON.stringify([item.remoteMachineId, item.machine, item.remoteWorldFile, item.remoteServerBin, item.serviceName, item.token ? 1 : 0, item.serverPort, item.restPort]);
+      (after !== before ? updated : existing).push({ id: item.id, name: item.name, port: item.serverPort });
+    }
+    return item;
+  };
+  if (worlds.length) for (const w of worlds) registerOne(w);
+  else if (bins.length) registerOne(null);
+  if (found) {
+    if (!m.rootDir && bins[0]) m.rootDir = bins[0].split('/').slice(0, -1).join('/');
+    if (!m.worldsDir && worlds[0]) m.worldsDir = worlds[0].path.split('/').slice(0, -1).join('/');
+  }
+  const summary = { found, needDeploy: !found, os: osName, tshockCount: bins.length, worldCount: worlds.length,
+    serviceCount: svcs.length, runningCount: procs.length, added, updated, existing };
+  // 投影保真：新登记成为当前世界时先把它的地址/端口/令牌投影进 tshock 段，
+  // 否则 saveConfig 的反向同步会拿旧默认值（127.0.0.1:7777）覆盖刚检测到的真值
+  const touchedIds = [...added, ...updated, ...existing].map((x) => x.id);
+  if (touchedIds.length) {
+    if (!config.servers.some((x) => x.id === config.activeServer)) config.activeServer = touchedIds[0];
+    if (touchedIds.includes(config.activeServer)) applyActiveServer(config);
+  }
+  m.lastScanAt = Date.now();
+  m.lastScan = { found, needDeploy: !found, tshockCount: bins.length, worldCount: worlds.length, added: added.length, at: m.lastScanAt };
+  saveConfig();
+  overviewCache = { at: 0, data: null };
+  return { ok: true, ...summary,
+    note: found
+      ? `自动检测完成：找到 ${bins.length} 套 TShock、${worlds.length} 个世界` + (added.length ? `，已自动加入 ${added.length} 个服务器（${added.map((x) => x.name).join('、')}）` : '，都已经在面板里了') + (updated.length ? `，补齐 ${updated.length} 个已有登记` : '')
+      : '自动检测完成：这台机器上没找到 TShock 也没找到世界。用下面的一键部署装一套，就能直接开服。' };
+}
+route('POST', '/api/remote-machines/scan', async (req, res) => {
+  const body = await readBody(req);
+  const m = remoteMachines().find((x) => x.id === String(body.id || ''));
+  if (!m) return sendJson(res, 404, { ok: false, error: '没有这台远程机器' });
+  const scan = await scanRemoteMachine(m);
+  audit(req, 'remote-machines.scan', { id: m.id, found: !!scan.found, added: (scan.added || []).length, needDeploy: !!scan.needDeploy }, scan.ok ? 'ok' : 'warn');
+  sendJson(res, scan.ok ? 200 : 400, { ok: scan.ok, data: { scan }, error: scan.error || '', note: scan.note || '' });
+});
+
+/* ---- 一键部署：选机器→选版本/插件→SSH 装 TShock 建世界→绑回面板 ----
+ * Linux 全流程；Windows 目标机需先开 OpenSSH Server，面板用 PowerShell 命令部署。
+ * 不覆盖已有目录；私钥不回显；下载只许 GitHub 官方 Release 与用户填的 https 插件链接。 */
+const deployJobs = new Map();
+let tshockVersionsCache = { at: 0, data: null };
+async function tshockReleases() {
+  if (tshockVersionsCache.data && Date.now() - tshockVersionsCache.at < 3600000) return tshockVersionsCache.data;
+  try {
+    const r = await fetch('https://api.github.com/repos/Pryaxis/TShock/releases?per_page=15', { headers: { 'user-agent': 'tshock-server-console' }, signal: AbortSignal.timeout(10000) });
+    if (r.ok) {
+      const j = await r.json();
+      const data = (Array.isArray(j) ? j : []).map((x) => ({ tag: x.tag_name, name: x.name || x.tag_name, assets: (x.assets || []).map((a) => ({ name: a.name, url: a.browser_download_url })) })).filter((x) => x.tag);
+      if (data.length) { tshockVersionsCache = { at: Date.now(), data }; return data; }
+    }
+  } catch {}
+  return tshockVersionsCache.data || [{ tag: 'v6.2.2', name: 'TShock 6.2.2（离线兜底列表）', assets: [] }, { tag: 'v6.2.1', name: 'TShock 6.2.1', assets: [] }];
+}
+route('GET', '/api/tshock/versions', async (req, res) => {
+  const data = await tshockReleases();
+  sendJson(res, 200, { ok: true, data: { versions: data.map((x) => ({ tag: x.tag, name: x.name })) } });
+});
+function deploySlug(name) { return String(name || 'world').replace(/[^A-Za-z0-9_-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'world'; }
+route('POST', '/api/remote-machines/deploy', async (req, res) => {
+  const body = await readBody(req);
+  const m = remoteMachines().find((x) => x.id === String(body.machineId || ''));
+  if (!m) return sendJson(res, 404, { ok: false, error: '先选一台远程机器（设置 → 远程机器添加）' });
+  const osKind = body.os === 'windows' ? 'windows' : 'linux';
+  const version = String(body.version || '').trim();
+  if (!/^v?\d+\.\d+\.\d+$/.test(version)) return sendJson(res, 400, { ok: false, error: 'TShock 版本格式不对，例如 v6.2.2' });
+  const worldName = String(body.worldName || '').trim().slice(0, 40);
+  if (!worldName || /['"\\`$;|&<>]/.test(worldName)) return sendJson(res, 400, { ok: false, error: '世界名不能为空，也不能带引号等特殊符号' });
+  const port = Math.min(65535, Math.max(1024, Number(body.port || 7777)));
+  const restPort = Math.min(65535, Math.max(1024, Number(body.restPort || port + 100)));
+  const seed = String(body.seed || '').trim();
+  if (seed && !/^\d{1,20}$/.test(seed)) return sendJson(res, 400, { ok: false, error: '种子只能填数字，留空随机' });
+  const pluginUrls = (Array.isArray(body.pluginUrls) ? body.pluginUrls : []).map(String).filter(Boolean).slice(0, 20);
+  for (const u of pluginUrls) if (!/^https:\/\/[A-Za-z0-9_.-]+\/[^\s'"]+$/.test(u)) return sendJson(res, 400, { ok: false, error: '插件链接只许 https 直链：' + u.slice(0, 80) });
+  if (!m.host || !machineAuthReady(m)) return sendJson(res, 400, { ok: false, error: `「${m.name}」还没配好 SSH 地址和登录方式（私钥或密码二选一），先在远程机器卡里配好并测试连接` });
+  const slug = deploySlug(worldName) + '-' + port;
+  const token = crypto.randomBytes(24).toString('hex');
+  const job = { id: newJobId('dep_'), machineId: m.id, os: osKind, version, worldName, port, restPort, slug, dryRun: !!body.dryRun, state: 'running', steps: [], error: '', instanceId: '' };
+  deployJobs.set(job.id, job);
+  const step = (name, ok, note) => job.steps.push({ name, ok: !!ok, note: String(note || '').slice(0, 300), at: Date.now() });
+  sendJson(res, 200, { ok: true, data: { jobId: job.id } });
+  (async () => {
+    try {
+      const releases = await tshockReleases();
+      const rel = releases.find((x) => x.tag === version || x.tag === 'v' + version.replace(/^v/, ''));
+      const asset = rel && rel.assets.find((a) => osKind === 'windows' ? /win/i.test(a.name) && /\.zip$/i.test(a.name) : /linux/i.test(a.name) && /\.zip$/i.test(a.name));
+      if (!asset && !job.dryRun) throw new Error(`官方 Release 里没找到 ${version} 的 ${osKind === 'windows' ? 'Windows' : 'Linux'} 包，换个版本试试`);
+      step('选版本', true, rel ? `${rel.tag} ${asset ? asset.name : '（干跑未下载）'}` : version);
+      const ch = machineChannel(m);
+      if (job.dryRun) {
+        step('干跑校验', true, `将部署到 ${m.name} 的 ~/tshock-panel/${slug}，端口 ${port}，REST ${restPort}，插件 ${pluginUrls.length} 个；未真执行`);
+        job.state = 'done'; return;
+      }
+      const answers = ['n', String(Math.min(3, Math.max(1, Number(body.size || 2)))), '1', '2', worldName, seed, '', '', '16', String(port), 'n', ''];
+      let script;
+      if (osKind === 'linux') {
+        script = `set -e
+BASE="$HOME/tshock-panel/${slug}"
+if [ -e "$BASE" ]; then echo "目录已存在，不覆盖：$BASE"; exit 3; fi
+mkdir -p "$BASE/server" "$BASE/data/Worlds" "$BASE/data/tshock"
+cd "$BASE/server"
+curl -fsSL -o tshock.zip '${asset.url}'
+python3 -c "import zipfile;zipfile.ZipFile('tshock.zip').extractall('.')" || unzip -o tshock.zip >/dev/null
+chmod +x TShock.Server 2>/dev/null || true
+if ! command -v dotnet >/dev/null 2>&1 && [ ! -x "$HOME/.dotnet/dotnet" ]; then curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh && bash /tmp/dotnet-install.sh --channel 9.0 --install-dir "$HOME/.dotnet" >/dev/null; fi
+export PATH="$HOME/.dotnet:$PATH"
+for u in ${pluginUrls.map((u) => `'${u}'`).join(' ') || "''"}; do [ -n "$u" ] && curl -fsSL -o "ServerPlugins/$(basename "$u")" "$u" || true; done
+cat > "$BASE/data/tshock/config.json" <<JSON
+{"Settings":{"RestApiEnabled":true,"RestApiPort":${restPort},"ApplicationRestTokens":{"${token}":{"Username":"superadmin","UserGroupName":"superadmin"}},"ServerPort":${port},"MaxSlots":16}}
+JSON
+cat > "$BASE/start.sh" <<'EOS'
+#!/bin/bash
+cd "$(dirname "$0")/server"
+export PATH="$HOME/.dotnet:$PATH"
+exec ./TShock.Server -savedirectory "$(dirname "$0")/data" -port ${port} -maxplayers 16
+EOS
+chmod +x "$BASE/start.sh"
+printf '%s\n' ${answers.map((a) => `'${a.replace(/'/g, '')}'`).join(' ')} > "$BASE/answers.txt"
+nohup bash -c "cat '$BASE/answers.txt'; sleep infinity" | nohup "$BASE/start.sh" > "$BASE/server.log" 2>&1 &
+echo $! > "$BASE/server.pid"
+sleep 2
+echo DEPLOY_STARTED`;
+      } else {
+        script = `$ErrorActionPreference='Stop'
+$base=Join-Path $HOME 'tshock-panel\\${slug}'
+if (Test-Path $base) { Write-Error "目录已存在，不覆盖：$base"; exit 3 }
+New-Item -ItemType Directory -Force -Path "$base\\server","$base\\data\\Worlds","$base\\data\\tshock" | Out-Null
+Invoke-WebRequest -Uri '${asset.url}' -OutFile "$base\\tshock.zip"
+Expand-Archive -Force "$base\\tshock.zip" "$base\\server"
+@'
+{"Settings":{"RestApiEnabled":true,"RestApiPort":${restPort},"ApplicationRestTokens":{"${token}":{"Username":"superadmin","UserGroupName":"superadmin"}},"ServerPort":${port},"MaxSlots":16}}
+'@ | Set-Content -Encoding UTF8 "$base\\data\\tshock\\config.json"
+${pluginUrls.map((u) => `Invoke-WebRequest -Uri '${u}' -OutFile "$base\\server\\ServerPlugins\\${u.split('/').pop()}"`).join('\n')}
+@(${answers.map((a) => `'${a.replace(/'/g, '')}'`).join(',')}) | Set-Content -Encoding UTF8 "$base\\answers.txt"
+Start-Process -FilePath "$base\\server\\TShock.Server.exe" -ArgumentList @('-savedirectory',"$base\\data",'-port','${port}','-maxplayers','16') -RedirectStandardInput "$base\\answers.txt" -RedirectStandardOutput "$base\\server.log" -WindowStyle Hidden
+Write-Output DEPLOY_STARTED`;
+      }
+      step('SSH 部署', true, osKind === 'windows' ? '经 PowerShell 在目标机下载安装' : '经 SSH 在目标机下载安装');
+      const cmd = osKind === 'windows' ? `powershell -NoProfile -Command "${script.replace(/"/g, '\\"').replace(/\n/g, '; ')}"` : `bash -lc '${script.replace(/'/g, `'\\''`)}'`;
+      const r = await sshRun(ch, cmd, 600000);
+      if (!r.ok || !String(r.state || '').includes('DEPLOY_STARTED')) throw new Error('目标机部署失败：' + (r.error || r.state || 'SSH 没通，检查地址/私钥或密码/目标机是否开机'));
+      step('装 TShock 并启动', true, '已启动，世界生成中');
+      // 建实例并绑定（REST 地址先填机器地址，隧道用户可在设置里改 host）
+      const taken = new Set((config.servers || []).map((x) => x.id));
+      let n = (config.servers || []).length + 1; let id = `tshock-${n}`; while (taken.has(id)) id = `tshock-${++n}`;
+      const item = { id, name: worldName, type: 'tshock', host: String(body.restHost || m.host), serverPort: port, restPort, token, maxPlayers: 16, serverPassword: '', dir: '', remote: true, remoteMachineId: m.id, machine: m.name || m.id, worldKey: slug, serviceName: '', controlNote: '' };
+      config.servers.push(item); saveConfig();
+      job.instanceId = id;
+      step('绑定到面板', true, `实例 ${id} 已绑定 ${m.name}`);
+      // 验证 REST（最多等 90 秒）
+      let okRest = false;
+      for (let i = 0; i < 18; i++) {
+        await new Promise((res2) => setTimeout(res2, 5000));
+        const c = new TShockClient({ host: item.host, restPort, token, timeoutMs: 3000 });
+        const st = await c.call('/v2/server/status', { players: true }).catch(() => null);
+        if (st && st.ok) { okRest = true; break; }
+      }
+      step('验证 REST', okRest, okRest ? 'REST 已通，面板能管这个世界了' : 'REST 还没通：世界可能还在生成，或目标机防火墙没放行 REST 端口；实例已建好，稍后在总览刷新看');
+      job.state = 'done';
+      audit(req, 'remote-machines.deploy', { machineId: m.id, os: osKind, version, worldName, port, ok: true }, 'ok');
+    } catch (e) {
+      job.state = 'failed'; job.error = e.message;
+      step('失败', false, e.message);
+      audit(req, 'remote-machines.deploy', { machineId: m.id, os: osKind, version, worldName, port, ok: false }, 'warn');
+    }
+  })();
+});
+route('GET', '/api/remote-machines/deploy/status', async (req, res, url) => {
+  const job = deployJobs.get(String(url.searchParams.get('id') || ''));
+  if (!job) return sendJson(res, 404, { ok: false, error: '没有这个部署任务' });
+  // 只回进度需要的字段，机器 id/内部标识不外带
+  sendJson(res, 200, { ok: true, data: {
+    id: job.id, state: job.state, steps: job.steps, error: sanitizeErrorText(job.error || ''),
+    instanceId: job.instanceId, worldName: job.worldName, port: job.port, dryRun: job.dryRun,
+  } });
+});
 route('GET', '/api/remote-machines', async (req, res) => {
   sendJson(res, 200, {
     ok: true,
     data: {
-      machines: remoteMachines().map(publicMachine),
+      machines: allMachines(),
       instances: (config.servers || []).map((s) => ({
         id: s.id, name: s.name || s.id, remote: !!s.remote,
+        machine: String(s.machine || (!s.remote ? localMachineName() : '')),
+        machineId: machineIdOf(s),
         remoteMachineId: s.remoteMachineId || '', serviceName: s.serviceName || '', worldKey: s.worldKey || '',
       })),
     },
   });
 });
+/* 连接串自动识别（与前端同规则）：ssh user@host -p 端口 / user@host:端口 / ssh://user@host:端口。
+ * 私钥本身不含地址，拆不出就留空等用户补地址；其余字段不填走默认（端口 22、账号 root、名称用地址）。 */
+function parseSshConn(text) {
+  const outside = String(text || '').replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, ' ');
+  const out = {};
+  const setPort = (p) => { const n = Number(p); if (Number.isInteger(n) && n >= 1 && n <= 65535) out.port = n; };
+  let m = outside.match(/ssh:\/\/(?:([^@\s/:]+)@)?([^\s/:]+)(?::(\d{1,5}))?/i);
+  if (m) { if (SSH_USER_RE.test(m[1] || '')) out.user = m[1]; if (SSH_HOST_RE.test(m[2] || '')) out.host = m[2]; setPort(m[3]); }
+  if (!out.host) {
+    m = outside.match(/(?:^|[\s'"])([A-Za-z_][A-Za-z0-9_-]*)@([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)(?::(\d{1,5}))?(?=$|[\s'"])/);
+    if (m) { if (SSH_USER_RE.test(m[1])) out.user = m[1]; if (SSH_HOST_RE.test(m[2])) out.host = m[2]; setPort(m[3]); }
+  }
+  const pm = outside.match(/(?:^|\s)-p\s*(\d{1,5})(?=$|\s)/);
+  if (pm) setPort(pm[1]);
+  const lm = outside.match(/(?:^|\s)-l\s+([A-Za-z_][A-Za-z0-9_-]*)(?=$|\s)/);
+  if (lm && SSH_USER_RE.test(lm[1])) out.user = lm[1];
+  if (!out.host && /(?:^|\s)ssh(?:\s|$)/.test(outside)) {
+    const toks = outside.trim().split(/\s+/);
+    for (let i = 0; i < toks.length; i++) {
+      if (['-i', '-p', '-l', '-o', '-F', '-J'].includes(toks[i])) { i++; continue; }
+      const bareHost = toks[i].replace(/^['"]|['"]$/g, '');
+      if (i > 0 && SSH_HOST_RE.test(bareHost) && /[0-9.]/.test(bareHost) && bareHost !== 'ssh') { out.host = bareHost; break; }
+    }
+  }
+  return out;
+}
 route('POST', '/api/remote-machines', async (req, res) => {
   const body = await readBody(req);
+  if (String(body.id || '') === LOCAL_MACHINE_ID) return sendJson(res, 400, { ok: false, error: '本机是自动检测加入的，不用填 SSH，也不能改名删除' });
   if (!Array.isArray(config.remoteMachines)) config.remoteMachines = [];
   let m = body.id ? config.remoteMachines.find((x) => x.id === String(body.id)) : null;
   if (!m) {
@@ -1239,20 +2770,26 @@ route('POST', '/api/remote-machines', async (req, res) => {
     m = { id, publicKey: '' };
     config.remoteMachines.push(m);
   }
-  const hostIn = String(body.host || '').trim().slice(0, 200);
-  const userIn = String(body.user || 'root').trim().slice(0, 60);
-  if (hostIn && !SSH_HOST_RE.test(hostIn)) return sendJson(res, 400, { ok: false, error: 'SSH 地址格式不对：填 IP 或域名，只许字母、数字、点和横线' });
+  // 有连接串/私钥就先自动识别：地址、账号、端口能拆就拆，前面的格子可不填；不填走默认
+  const parsed = { ...parseSshConn(body.privateKey), ...parseSshConn(body.host), ...parseSshConn(body.conn) };
+  const hostRaw = String(body.host || '').trim().slice(0, 200);
+  const hostIn = (SSH_HOST_RE.test(hostRaw) ? hostRaw : '') || parsed.host || '';
+  const userRaw = String(body.user || '').trim().slice(0, 60);
+  const userIn = (userRaw && userRaw !== 'root' ? userRaw : (parsed.user || userRaw || 'root'));
+  if (hostRaw && !hostIn) return sendJson(res, 400, { ok: false, error: 'SSH 地址没识别出来：填 IP 或域名，或粘 ssh 账号@地址 -p 端口 这样的连接串' });
   if (!SSH_USER_RE.test(userIn)) return sendJson(res, 400, { ok: false, error: 'SSH 账号格式不对：以字母或下划线开头，只许字母、数字、横线、下划线' });
-  m.name = String(body.name || m.name || '远程机器').slice(0, 60);
+  const nameRaw = String(body.name || '').trim();
+  m.name = String((nameRaw && !['远程机器', '远程服务器'].includes(nameRaw) ? nameRaw : (hostIn || nameRaw || m.name || '远程机器'))).slice(0, 60);
   m.host = hostIn;
-  m.port = Math.min(65535, Math.max(1, Number(body.port || 22)));
+  m.port = Math.min(65535, Math.max(1, Number(body.port) || parsed.port || 22));
   m.user = userIn;
   m.startCmd = String(body.startCmd || '').slice(0, 500);
   m.stopCmd = String(body.stopCmd || '').slice(0, 500);
   m.statusCmd = String(body.statusCmd || '').slice(0, 500);
   m.proxy = String(body.proxy || '').trim().slice(0, 300);
-  if (body.privateKey) {
-    const key = String(body.privateKey).trim() + '\n';
+  const keyBlock = String(body.privateKey || body.conn || '').match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/);
+  if (body.privateKey || keyBlock) {
+    const key = (keyBlock ? keyBlock[0] : String(body.privateKey).trim()) + '\n';
     if (!key.includes('PRIVATE KEY')) return sendJson(res, 400, { ok: false, error: '粘贴的不是 SSH 私钥（应以 -----BEGIN ... PRIVATE KEY----- 开头）' });
     ensureKeysDir();
     const kp = machineKeyPath(m.id);
@@ -1265,6 +2802,17 @@ route('POST', '/api/remote-machines', async (req, res) => {
     }
     m.publicKey = pub + ' panel-' + m.id;
   }
+  // SSH 密码与私钥二选一：填了新密码就加密保存（不回显）；clearPassword 明确清除；留空不改
+  if (body.sshPassword) {
+    const pw = String(body.sshPassword);
+    if (pw.length > 512) return sendJson(res, 400, { ok: false, error: 'SSH 密码太长了（最多 512 个字符）' });
+    saveMachinePassword(m.id, pw);
+  } else if (body.clearPassword) {
+    try { fs.unlinkSync(machinePasswordPath(m.id)); } catch {}
+  }
+  if (body.authMethod === 'password' || body.authMethod === 'key') m.authMethod = body.authMethod;
+  else if (body.sshPassword) m.authMethod = 'password';
+  else if (body.privateKey || keyBlock) m.authMethod = 'key';
   saveConfig();
   audit(req, 'remote-machines.save', { id: m.id, name: m.name, host: m.host }, 'ok');
   sendJson(res, 200, { ok: true, data: { machine: publicMachine(m) } });
@@ -1281,6 +2829,8 @@ route('POST', '/api/remote-machines/generate-key', async (req, res) => {
   if (r.err) return sendJson(res, 500, { ok: false, error: '生成密钥失败：' + String(r.stderr || r.err.message).slice(0, 200) });
   try { fs.chmodSync(kp, 0o600); } catch {}
   m.publicKey = fs.readFileSync(kp + '.pub', 'utf8').trim();
+  m.authMethod = 'key';
+  delete m.sshTestOkAt; delete m.sshTestSig; // 换了钥匙，旧的测通作废，回到「已填未测通」
   try { fs.unlinkSync(kp + '.pub'); } catch {}
   saveConfig();
   audit(req, 'remote-machines.generate-key', { id: m.id }, 'ok');
@@ -1290,32 +2840,52 @@ route('POST', '/api/remote-machines/test', async (req, res) => {
   const body = await readBody(req);
   const m = remoteMachines().find((x) => x.id === String(body.id || ''));
   if (!m) return sendJson(res, 404, { ok: false, error: '没有这台远程机器' });
-  const kp = machineKeyPath(m.id);
-  if (!fs.existsSync(kp)) return sendJson(res, 400, { ok: false, error: '还没配私钥：先生成密钥对把公钥装到目标机，或粘贴已有私钥' });
-  const ch = { host: m.host, user: m.user || 'root', port: Number(m.port || 22), keyPath: kp, proxy: m.proxy || '' };
+  if (!machineAuthReady(m)) return sendJson(res, 400, { ok: false, error: authMethodOf(m) === 'password' ? '还没填 SSH 密码：在这台机器卡里填密码保存后再测试' : '还没配私钥：先生成密钥对把公钥装到目标机，或粘贴已有私钥，也可以改用密码登录' });
+  const ch = machineChannel(m);
   const r = await sshRun(ch, 'echo panel-ok', 20000);
-  if (!r.ok || !String(r.state).includes('panel-ok')) {
-    const why = /permission denied/i.test(r.error || '') ? 'SSH 登录被拒：公钥还没装到目标机的 authorized_keys，或账号不对'
-      : /timed out|timeout|connection refused|no route/i.test(r.error || '') ? '连不上：检查地址、端口和目标机防火墙'
-      : (r.error || 'SSH 没通');
-    audit(req, 'remote-machines.test', { id: m.id, ok: false }, 'warn');
-    return sendJson(res, 200, { ok: false, error: why });
-  }
-  let statusOut = '';
   const bound = (config.servers || []).find((s) => s.remoteMachineId === m.id);
-  if (m.statusCmd && bound) {
+  let statusOut = '';
+  let restrictedKey = false;
+  if (!r.ok || !String(r.state).includes('panel-ok')) {
+    // 受限钥匙（forced command，只放行启停/状态，如阿里云天顶那把）会把 echo 挡成 denied，
+    // 但 SSH 本身是通的。改用已绑定世界的状态命令确认：能回 active/inactive 等就判通，
+    // 不把「钥匙受限」误报成「连不上」；自动检测跑不了会在下面如实说明。
+    if (bound) {
+      const sr = await channelAction(bound, 'status').catch(() => null);
+      const st = String((sr && sr.state) || '').trim();
+      if (sr && (sr.ok || /^(active|inactive|failed|activating|deactivating|reloading)$/i.test(st))) {
+        restrictedKey = true;
+        statusOut = st.slice(0, 200);
+      }
+    }
+    if (!restrictedKey) {
+      const why = /permission denied/i.test(r.error || '') ? (authMethodOf(m) === 'password' ? 'SSH 登录被拒：密码或账号不对，或目标机不许密码登录' : 'SSH 登录被拒：公钥还没装到目标机的 authorized_keys，或账号不对')
+        : /timed out|timeout|connection refused|no route/i.test(r.error || '') ? '连不上：检查地址、端口和目标机防火墙'
+        : /^denied$/i.test(String(r.error || '').trim()) ? 'SSH 能连上，但这把钥匙是受限的（只放行启停命令），且状态命令也没问通：检查绑定世界的状态命令/服务名'
+        : (r.error || 'SSH 没通');
+      delete m.sshTestOkAt; delete m.sshTestSig; saveConfig(); // 这次没通就降回「已填未测通」，不留旧绿标
+      audit(req, 'remote-machines.test', { id: m.id, ok: false }, 'warn');
+      return sendJson(res, 200, { ok: false, error: why });
+    }
+  } else if (bound) { // 状态命令不填就默认，测试时也按默认模板问一次
     const sr = await channelAction(bound, 'status').catch(() => null);
     statusOut = String((sr && (sr.state || sr.error)) || '').slice(0, 200);
   }
-  audit(req, 'remote-machines.test', { id: m.id, ok: true }, 'ok');
-  sendJson(res, 200, { ok: true, data: { statusOut }, note: 'SSH 通了' + (statusOut ? `，状态命令输出：${statusOut}` : '') });
+  m.sshTestOkAt = Date.now(); m.sshTestSig = sshTestSig(m); saveConfig();
+  // 连接成功就自动检测这台上面装了什么：有 TShock/世界自动加成服务器，没有提示一键部署
+  const scan = await scanRemoteMachine(m).catch((e) => ({ ok: false, error: e.message, needDeploy: false }));
+  audit(req, 'remote-machines.test', { id: m.id, ok: true, scanFound: !!scan.found, scanAdded: (scan.added || []).length }, 'ok');
+  sendJson(res, 200, { ok: true, data: { statusOut, sshState: 'ok', sshTestOkAt: m.sshTestOkAt, scan },
+    note: (restrictedKey ? 'SSH 通了（这把钥匙是受限的，只放行启停/状态命令）' : 'SSH 通了') + (statusOut ? `，状态命令输出：${statusOut}` : '') + '。' + (scan.note || scan.error || '') });
 });
 route('POST', '/api/remote-machines/delete', async (req, res) => {
   const body = await readBody(req);
   const id = String(body.id || '');
+  if (id === LOCAL_MACHINE_ID) return sendJson(res, 400, { ok: false, error: '本机是自动检测加入的，有本机世界时自动出现，不能删除' });
   config.remoteMachines = remoteMachines().filter((m) => m.id !== id);
   for (const s of config.servers || []) if (s.remoteMachineId === id) s.remoteMachineId = '';
   try { fs.unlinkSync(machineKeyPath(id)); } catch {}
+  try { fs.unlinkSync(machinePasswordPath(id)); } catch {}
   saveConfig();
   audit(req, 'remote-machines.delete', { id }, 'ok');
   sendJson(res, 200, { ok: true });
@@ -1323,10 +2893,27 @@ route('POST', '/api/remote-machines/delete', async (req, res) => {
 route('POST', '/api/remote-machines/bind', async (req, res) => {
   const body = await readBody(req);
   const bindings = body.bindings || {};
+  // 世界只能绑到它所在的那台机器：归属已知且对不上就拒绝，避免把本机世界加进远程机器
+  const machineKey = (v) => String(v || '').replace(/[（(][^）)]*[）)]\s*$/, '').trim().toLowerCase();
+  for (const s of config.servers || []) {
+    const b = bindings[s.id];
+    if (!b || !b.machineId) continue;
+    if (String(b.machineId) === LOCAL_MACHINE_ID) {
+      if (s.remote) return sendJson(res, 400, { ok: false, error: `「${s.name || s.id}」在别的机器上，不能绑回本机` });
+      continue;
+    }
+    const m = remoteMachines().find((x) => x.id === String(b.machineId));
+    if (!m) return sendJson(res, 400, { ok: false, error: '要绑定的远程机器不存在' });
+    const own = machineKey(s.machine);
+    const target = machineKey(m.name || m.id);
+    if (own && target && own !== target && !own.startsWith(target) && !target.startsWith(own)) {
+      return sendJson(res, 400, { ok: false, error: `「${s.name || s.id}」在「${s.machine}」上，不能绑到「${m.name || m.id}」` });
+    }
+  }
   for (const s of config.servers || []) {
     const b = bindings[s.id];
     if (!b) continue;
-    s.remoteMachineId = String(b.machineId || '');
+    s.remoteMachineId = String(b.machineId || '') === LOCAL_MACHINE_ID ? '' : String(b.machineId || '');
     if (b.serviceName !== undefined) s.serviceName = String(b.serviceName || '').slice(0, 80);
     if (b.worldKey !== undefined) s.worldKey = String(b.worldKey || '').slice(0, 80);
     if (s.remoteMachineId) s.remote = true;
@@ -1359,12 +2946,25 @@ async function stopInstance(s, force) {
   let pids = await pidsOf();
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
+  // systemd 托管必须走 systemctl stop：REST /exit 或 kill 后 Restart= 会把它拉回来，
+  // 还会和面板 spawn 抢端口。systemctl 失败就如实报错，不绕开它强杀。
+  const unitInfo = await localSystemdInfo(s).catch(() => null);
+  if (unitInfo) {
+    const r = await systemctlUnit(unitInfo, 'stop', 180000);
+    if (!r.ok) return { ok: false, error: `systemctl stop ${unitInfo.unit} 失败：${r.error || '没权限或单元不存在'}（没绕开 systemd 强杀，免得它又被拉起来）` };
+    for (let i = 0; i < 45; i++) { pids = await pidsOf(); if (!pids.length) break; await sleep(1000); }
+    await autoFirewallPort(port, false).catch(() => {});
+    if (pids.length) return { ok: false, error: `${unitInfo.unit} 已停但进程还在（PID ${pids.join(',')}），看该单元日志`, data: { id: s.id, via: 'systemd', unit: unitInfo.unit, left: pids } };
+    return { ok: true, data: { id: s.id, via: 'systemd', unit: unitInfo.unit, forced: !!force }, note: `「${name}」已关闭（systemd ${unitInfo.unit}），世界已存档` };
+  }
+
   if (!force) {
     // 先试 graceful：用「这台实例自己的 restPort」发 /exit
     let via = '';
     try {
-      const token = s.token || config.tshock.token || '';
-      if (token) {
+      const token = s.token || '';
+      const targetOk = token ? (await verifyRestTarget(s)).ok : false;
+      if (token && targetOk) {
         const rc = new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token });
         const r = await rc.call('/v3/server/rawcmd', { cmd: '/exit' }).catch(() => ({ ok: false }));
         if (r && r.ok) via = 'rest';
@@ -1432,9 +3032,15 @@ route('POST', '/api/servers/stop', async (req, res) => {
     const why = canRemoteControl(s) ? '这台是远程世界，请用总览卡片上的停止按钮' : '这台世界在别的机器上，面板只能看状态和角色，关掉后开不回来，所以不给关';
     return sendJson(res, 403, { ok: false, error: why });
   }
-  const r = await stopInstance(s, !!body.force);
+  const r = await withInstanceLock(s, async () => {
+    // 前端关闭前已有确认框；确认后仍广播+存档。状态未知 fail-closed，不假装停了。
+    const prep = await prepareStop(s, 'stop', body.confirmPlayers !== undefined ? !!body.confirmPlayers : true);
+    if (!prep.ok) return prep;
+    if (prep.alreadyStopped) return { ok: true, data: { id: s.id, via: 'none' }, note: `「${s.name || s.id}」本来就没在跑` };
+    return stopInstance(s, !!body.force);
+  });
   audit(req, 'servers.stop', { id: s.id, type: s.type || 'tshock', force: !!body.force, ok: !!r.ok }, r.ok ? 'ok' : 'warn');
-  if (!r.ok) return sendJson(res, 500, r);
+  if (!r.ok) return sendJson(res, r.status || 500, { ok: false, error: r.error || '停止失败', data: r.needConfirm ? { playercount: r.playercount, needConfirm: true } : (r.data || undefined) });
   sendJson(res, 200, r);
 });
 
@@ -1467,13 +3073,18 @@ route('POST', '/api/servers/add', async (req, res) => {
   const lib = libId ? library.get(libId) : null;
   if (libId && !lib) return sendJson(res, 404, { ok: false, error: '服务器库里没有这条记录' });
   const type = lib ? lib.kind : body.type === 'vanilla' ? 'vanilla' : 'tshock';
-  const dir = lib ? lib.dir : path.resolve(String(body.dir || '').trim());
-  if (!dir) return sendJson(res, 400, { ok: false, error: '要选服务器库条目，或者填服务端目录' });
-  if (!fs.existsSync(dir)) return sendJson(res, 400, { ok: false, error: `目录不存在：${dir}` });
-  if (!inServerRoot(dir)) return sendJson(res, 403, { ok: false, code: 'OUT_OF_SCOPE', error: `新建实例只能选服务器根目录（${serverRootDir()}）里面的服务端文件夹` });
+  const targetMachine = body.remoteMachineId ? remoteMachines().find((m) => m.id === String(body.remoteMachineId)) : null;
+  if (body.remoteMachineId && !targetMachine) return sendJson(res, 404, { ok: false, error: '选中的远程机器不存在，先去设置 → 远程机器添加' });
+  if (targetMachine && (!targetMachine.host || !machineAuthReady(targetMachine))) {
+    return sendJson(res, 400, { ok: false, error: `「${targetMachine.name || targetMachine.id}」还没配好 SSH（地址和私钥/密码缺一样；命令不填就默认），世界建过去也开不起来。先去设置 → 远程机器配好再建。` });
+  }
+  const dir = targetMachine ? String(body.dir || '').trim() : (lib ? lib.dir : path.resolve(String(body.dir || '').trim()));
+  if (!targetMachine && !dir) return sendJson(res, 400, { ok: false, error: '要选服务器库条目，或者填服务端目录' });
+  if (!targetMachine && !fs.existsSync(dir)) return sendJson(res, 400, { ok: false, error: `目录不存在：${dir}` });
+  if (!targetMachine && !inServerRoot(dir)) return sendJson(res, 403, { ok: false, code: 'OUT_OF_SCOPE', error: `新建实例只能选服务器根目录（${serverRootDir()}）里面的服务端文件夹` });
 
-  // 入库体检（不通过不许建实例）
-  const info = await library.inspect(dir, { kind: type, busyDirs: await busyDirs(), worldsDir: centralWorldsDir(config) });
+  // 入库体检（不通过不许建实例）；建到远程机器时目录在对方机器上，本机不体检
+  const info = targetMachine ? { ok: true, exeName: '', checks: [] } : await library.inspect(dir, { kind: type, busyDirs: await busyDirs(), worldsDir: centralWorldsDir(config) });
   if (!info.ok) {
     return sendJson(res, 400, {
       ok: false,
@@ -1501,15 +3112,15 @@ route('POST', '/api/servers/add', async (req, res) => {
 
   // 集中数据布局：新实例数据进 <root>/data/instances/<id>，
   // 世界默认进集中区 <root>/data/worlds（手动填写则按填的目录用）。
-  const worldsDir = body.worldsDir
+  const worldsDir = targetMachine ? '' : (body.worldsDir
     ? normalizeWorldsDir(body.worldsDir)
-    : centralWorldsDir(config);
-  const dataDir = path.join(centralDataDir(config), 'instances', id);
-  const playersDir = centralPlayersDir(config);
-  if (worldsDir && !inServerRoot(worldsDir)) {
+    : centralWorldsDir(config));
+  const dataDir = targetMachine ? '' : path.join(centralDataDir(config), 'instances', id);
+  const playersDir = targetMachine ? '' : centralPlayersDir(config);
+  if (!targetMachine && worldsDir && !inServerRoot(worldsDir)) {
     return sendJson(res, 403, { ok: false, code: 'OUT_OF_SCOPE', error: `世界存档目录只能放在服务器根目录（${serverRootDir()}）里面，留空则用默认位置` });
   }
-  if (worldsDir) {
+  if (worldsDir && !targetMachine) {
     try { fs.mkdirSync(worldsDir, { recursive: true }); } catch {}
   }
   const item =
@@ -1544,10 +3155,24 @@ route('POST', '/api/servers/add', async (req, res) => {
           dataDir,
           playersDir,
         };
-  ensureInstanceLayout(config, item);
+  if (targetMachine) {
+    item.remote = true;
+    item.remoteMachineId = targetMachine.id;
+    item.machine = targetMachine.name || targetMachine.id;
+    item.worldKey = String(body.worldKey || item.name || id).replace(/[^A-Za-z0-9_.@-]/g, '-').slice(0, 60) || id;
+    item.serviceName = String(body.serviceName || '').slice(0, 80);
+    item.controlNote = '';
+    item.remoteRootDir = targetMachine.rootDir || '';
+    item.remoteWorldsDir = targetMachine.worldsDir || '';
+    item.remotePlayersDir = targetMachine.playersDir || '';
+    item.remotePluginsDir = targetMachine.pluginsDir || '';
+    delete item.worldsDir; delete item.dataDir; delete item.playersDir;
+  } else {
+    ensureInstanceLayout(config, item);
+  }
   config.servers.push(item);
   saveConfig();
-  if (type !== 'vanilla') { try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine, dataDir); } catch {} }
+  if (type !== 'vanilla' && !targetMachine) { try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine, dataDir); } catch {} }
   audit(req, 'servers.add', { id, type, dir, port, lib: lib ? lib.id : '' }, 'ok');
   const { serverPassword: _sp, token: _tk, ...safeItem } = item;
   sendJson(res, 200, { ok: true, data: { id, type, port, item: { ...safeItem, hasServerPassword: !!item.serverPassword } } });
@@ -1580,11 +3205,10 @@ route('POST', '/api/servers/remove', async (req, res) => {
   const body = await readBody(req);
   const id = String(body.id || '');
   const list = config.servers || [];
-  if (list.length <= 1) return sendJson(res, 409, { ok: false, error: '至少要留一台，不能全删' });
   const i = list.findIndex((x) => x.id === id);
   if (i < 0) return sendJson(res, 404, { ok: false, error: '没有这台服务器' });
-  list.splice(i, 1);
-  if (config.activeServer === id) config.activeServer = list[0].id;
+  list.splice(i, 1); // 允许删到零实例：面板可独立部署，只管远程机器
+  if (config.activeServer === id) config.activeServer = list.length ? list[0].id : '';
   applyActiveServer(config);
   saveConfig();
   audit(req, 'servers.remove', { id }, 'ok');
@@ -1596,14 +3220,14 @@ route('POST', '/api/servers/remove', async (req, res) => {
 /** 有多少个实例正引用这条库记录（按目录比，老实例没写 libraryId 也能算上） */
 function libRefs(item) {
   const abs = path.resolve(item.dir);
-  return (config.servers || []).filter((s) => s.libraryId === item.id || (s.dir && path.resolve(s.dir) === abs));
+  return (config.servers || []).filter((s) => !s.remote && (s.libraryId === item.id || (s.dir && path.resolve(s.dir) === abs)));
 }
 
 /** 正在跑的目录集合，用于「这个文件夹已被运行中实例占用」的判断 */
 async function busyDirs() {
   const set = new Set();
   for (const s of config.servers || []) {
-    if (!s.dir) continue;
+    if (s.remote || !s.dir) continue;
     const port = s.type === 'vanilla' ? Number(s.port || 7778) : Number(s.serverPort || 7777);
     if (await probeServerPort('127.0.0.1', port)) set.add(path.resolve(s.dir));
   }
@@ -1950,12 +3574,36 @@ route('POST', '/api/logout', async (req, res) => {
 
 route('POST', '/api/password', async (req, res) => {
   const body = await readBody(req);
-  if (!body.password || String(body.password).length < 4) return sendJson(res, 400, { ok: false, error: '新密码至少 4 位' });
+  const pwProblem = panelPasswordProblem(body.password);
+  if (pwProblem) return sendJson(res, 400, { ok: false, error: pwProblem });
+  // 已设过密码时改密必须验当前密码：会话被借用/劫持时不能直接换锁。
+  // 首次设置（临时密码登录后强制设密）会话本身已证明知道临时密码，不再要求；
+  // 但前端若带了 currentPassword，照样验。
+  const current = body.currentPassword !== undefined ? body.currentPassword
+    : (body.current !== undefined ? body.current : body.oldPassword);
+  if (config.panelPasswordSet || current !== undefined) {
+    if (typeof current !== 'string' || !current || !passwordOk(current)) {
+      audit(req, 'panel.password', null, 'bad-current');
+      return sendJson(res, 403, { ok: false, error: '当前密码不对，没改成。改密码要先填现在的面板密码。' });
+    }
+  }
+  if (String(body.password) === String(config.panelPassword || '')) {
+    return sendJson(res, 400, { ok: false, error: '新密码和现在的一样，换一个' });
+  }
   config.panelPassword = String(body.password);
   config.panelPasswordSet = true;
   saveConfig();
-  audit(req, 'panel.password', null, 'ok');
-  sendJson(res, 200, { ok: true });
+  // 吊销其他会话：改密往往就是因为怀疑泄露，旧会话不能继续挂着
+  const me = getSession(req);
+  let kicked = 0;
+  for (const key of [...sessions.keys()]) {
+    if (me && key === me.key) continue;
+    sessions.delete(key);
+    kicked++;
+  }
+  if (kicked) saveSessions();
+  audit(req, 'panel.password', { kicked }, 'ok');
+  sendJson(res, 200, { ok: true, kicked });
 });
 
 /**
@@ -1971,6 +3619,14 @@ route('POST', '/api/password/enabled', async (req, res) => {
     return sendJson(res, 409, {
       ok: false,
       error: '面板现在对整个局域网开着，不能关密码。要么先把「监听范围」改成「只有本机」，要么就留着密码。'
+    });
+  }
+  // 经反向代理（域名/HTTPS）进来的请求不许关密码：关了等于公网免密。
+  // 本机直连 127.0.0.1 时不带转发头，家里自用关密码不受影响。
+  if (!on && isProxiedReq(req)) {
+    return sendJson(res, 409, {
+      ok: false,
+      error: '你现在是经域名/反向代理打开面板的，不能关密码（关了公网谁都能进）。要关只能在本机用 127.0.0.1 打开面板再关。'
     });
   }
   config.panelPasswordEnabled = on;
@@ -2007,94 +3663,80 @@ route('GET', '/api/password/state', async (req, res) => {
  * 下面这几个只读接口会看到比较私密的东西（环境信息、审计记录、文件内容、目录浏览、本机网络、
  * AI Key 配置），参观模式下也不放行，登录后才有。
  */
-const GUEST_DENY = new Set([
-  '/api/diag',
-  '/api/diag/export',
-  '/api/audit',
-  '/api/files/download',
-  '/api/backups/download',
-  '/api/fs/list',
-  '/api/net/lan',
-  '/api/net/ip',
-  '/api/ai/endpoints',
-  '/api/update/config',
-  '/api/tshock/access',
-  '/api/vanilla/access',
-  '/api/server/proc/log',
-  '/api/server/proc/files',
-  '/api/vanilla/log',
-  '/api/users',
-  '/api/servers/overview',
-  '/api/remote-machines',
-  '/api/owner/default',
-  '/api/characters',
-  '/api/bans',
-  '/api/files',
-  '/api/backups',
-  '/api/panel/firewall',
-  '/api/ai/status',
-  '/api/ai/agent/info',
-  '/api/detect/auto',
-  '/api/tshock/detect',
-  '/api/onboard/status',
-  '/api/net/check',
-  // 真实数据接口：参观模式一律不给真数据（下面 guestDemo 用演示数据填充界面）
-  '/api/servers',
-  '/api/state',
-  '/api/status',
-  '/api/world',
-  '/api/players',
-  '/api/player',
-  '/api/server/rules',
-  '/api/server/proc',
-  '/api/groups',
-  '/api/group',
-  '/api/library',
-  '/api/world/instances',
-  '/api/store/installed',
-  '/api/autobackup',
-  '/api/autorestart',
-  '/api/vanilla/status',
-  '/api/vanilla/worlds',
-  '/api/password/state',
-  '/api/stats/online',
-  '/api/panel-plugins',
-  '/api/panel-plugins/example',
-  '/api/store/unpack/progress',
-  '/api/store/translate/stats',
-  '/api/ai/models',
-  '/api/ai/autobest',
-  '/api/ai/probe-all/status'
+/* 参观白名单（默认全拒）：未登录只放行下面这些只读接口，且一律回演示数据
+   （guestDemo），真实数据不外露。新增接口默认参观不可见，要给参观看必须
+   显式加进这里并在 guestDemo 里给演示数据——黑名单漏一个就漏真数据，不再用。 */
+const GUEST_ALLOW = new Set([
+  '/api/info', '/api/edition', '/api/ui',
+  '/api/servers', '/api/servers/overview', '/api/state', '/api/status', '/api/world',
+  '/api/players', '/api/player', '/api/server/rules', '/api/server/proc',
+  '/api/groups', '/api/group', '/api/users', '/api/bans', '/api/characters',
+  '/api/remote-machines', '/api/library', '/api/world/instances', '/api/files',
+  '/api/backups', '/api/store/installed', '/api/autobackup', '/api/autorestart',
+  '/api/vanilla/status', '/api/vanilla/worlds', '/api/stats/online', '/api/panel-plugins',
+  '/api/charadmin/characters', '/api/charadmin/character',
+  '/api/charadmin/character/inventory', '/api/charadmin/economy',
+  '/api/charadmin/collections', '/api/charadmin/world',
+  '/api/charadmin/manage/regions', '/api/charadmin/manage/houses',
+  '/api/charadmin/manage/warps', '/api/charadmin/manage/bans',
+  '/api/charadmin/manage/homes', '/api/charadmin/manage/ips',
+  '/api/charadmin/manage/uuids', '/api/charadmin/manage/tempgroups'
 ]);
+
+/* 角色管理（charadmin）：后端 lib/charadmin.js + 适配层把前端
+   public/charadmin.js 约定的端点映射到后端逻辑。注册失败不拖垮面板，
+   但日志里留痕，角色管理页接口会 404。 */
+try {
+  charadminAdapter.register({
+    route, sendJson, readBody, audit, logLine,
+    getConfig: () => config, activeServerOf, callTs, getSession, passwordOn, saveConfig
+  });
+} catch (e) {
+  logLine('charadmin.register', (e && (e.stack || e.message)) || String(e));
+  console.error('角色管理模块注册失败：', e && e.message);
+}
 
 /* 参观模式演示数据：真实接口收口后，界面靠这套假数据把各页走一遍，不碰真服务器。 */
 function guestDemo(pathname, url) {
-  const demoServer = { id: 'demo-1', name: '示例服务器（演示）', type: 'tshock', dir: '', host: '127.0.0.1', port: 7777, restPort: 7878, running: true, machine: '', remote: false, canRemoteControl: false, active: true, libraryId: '', version: '', sharedDir: false, worldsDir: '' };
+  const servers = demo.servers();
+  const active = servers[0];
+  const charadminKind = pathname.startsWith('/api/charadmin/manage/')
+    ? pathname.slice('/api/charadmin/manage/'.length) : '';
+  if (charadminKind) return { ok: true, data: demo.manage(charadminKind), ...demo.manage(charadminKind) };
   switch (pathname) {
-    case '/api/servers': return { ok: true, data: { servers: [demoServer], active: 'demo-1' } };
-    case '/api/servers/overview': return { ok: true, data: { servers: [{ id: 'demo-1', name: demoServer.name, type: 'tshock', machine: '', active: true, canRemoteControl: false, controlNote: '', state: 'running', world: '示例世界', playercount: demo.status().data.playercount, maxplayers: 16, players: demo.status().data.players.map((x) => ({ nickname: x.nickname, username: x.username, group: x.group })), accounts: demo.users().data.users.map((u) => ({ name: u.name, group: u.group })) }], active: 'demo-1' } };
-    case '/api/state': return { ok: true, mode: 'demo', conn: { connected: true, error: '', checkedAt: Date.now(), latency: null }, status: demo.status().data, world: demo.world().data, files: { worlds: { dir: '', exists: true, count: 1, latest: { name: '示例世界.wld' } }, players: { dir: '', exists: true, count: 0, latest: null } }, backups: [] };
+    case '/api/edition': return { ok: true, edition: 'full', aiEngine: false };
+    case '/api/ui': return { ok: true, ui: {} };
+    case '/api/servers': return { ok: true, data: { servers, active: active.id } };
+    case '/api/servers/overview': return { ok: true, data: { servers: demo.overview(), active: active.id } };
+    case '/api/state': return { ok: true, mode: 'demo', conn: { connected: true, error: '', checkedAt: Date.now(), latency: 12 }, status: demo.status().data, world: demo.world().data, files: { worlds: { dir: '', exists: true, count: demo.files('worlds').length, latest: demo.files('worlds')[0] }, players: { dir: '', exists: true, count: demo.files('players').length, latest: demo.files('players')[0] } }, backups: demo.backups() };
     case '/api/status': return { ok: true, data: demo.status().data };
     case '/api/world': return { ok: true, data: demo.world().data };
     case '/api/players': return demo.players();
     case '/api/player': return demo.player(url.searchParams.get('name') || '服主');
     case '/api/server/rules': return { ok: true, data: { rules: demo.status().data.rules } };
-    case '/api/server/proc': return { ok: true, mode: 'demo', data: { running: true, pid: 0, dir: '', worldsDir: '', world: '示例世界', worldList: [{ name: '示例世界', file: '示例世界.wld' }], instanceId: 'demo-1', instanceName: demoServer.name, maxPlayers: 16, hasServerPassword: false } };
+    case '/api/server/proc': return { ok: true, mode: 'demo', data: { running: true, pid: 0, dir: '', worldsDir: '', world: active.world, worldList: demo.worlds().map((w) => ({ name: w.world, file: w.world + '.wld' })), instanceId: active.id, instanceName: active.name, maxPlayers: 8, hasServerPassword: false } };
     case '/api/groups': return demo.groups();
     case '/api/group': return demo.group(url.searchParams.get('name') || 'default');
     case '/api/users': return demo.users();
     case '/api/bans': return demo.bans();
-    case '/api/characters': return { ok: true, characters: [], note: '演示模式' };
-    case '/api/library': return { ok: true, data: { items: [{ id: 'demo-lib', kind: 'tshock', name: 'TShock 示例', displayName: '示例世界', dir: '', version: '6.2.2', running: true, exists: true, refs: [{ id: 'demo-1', name: demoServer.name, port: 7777, worldName: '示例世界' }], refCount: 1, refNames: [demoServer.name], sizeBytes: 0, detectedBy: 'demo', createdAt: Date.now() }], roots: [] } };
-    case '/api/world/instances': return { ok: true, data: { active: 'demo-1', items: [{ id: 'demo-1', name: demoServer.name, type: 'tshock', port: 7777, running: true, isActive: true, worldsDir: '', worlds: [{ name: '示例世界', file: '示例世界.wld' }] }] } };
-    case '/api/files': return { ok: true, dir: '', exists: true, files: url.searchParams.get('kind') === 'players' ? [] : [{ name: '示例世界.wld', size: 0, mtime: Date.now() }] };
-    case '/api/backups': return { ok: true, backups: [], root: '' };
-    case '/api/store/installed': return { ok: true, exists: false, dir: '', plugins: [] };
-    case '/api/autobackup': return { ok: true, settings: { enabled: true, everyHours: 6, keep: 12 }, lastRun: 0, nextAt: 0, total: 0, count: 0, recent: [] };
-    case '/api/autorestart': return { ok: true, settings: { enabled: true, everyHours: 6, idleOnly: true }, lastRestart: 0, lastRestartMode: '', nextAt: 0, count: 0, lastSkip: '', lastSkipAt: 0 };
+    case '/api/characters': return { ok: true, characters: demo.characters().characters, note: '演示模式' };
+    case '/api/charadmin/characters': return { ok: true, data: demo.characters(), ...demo.characters() };
+    case '/api/charadmin/character': return { ok: true, data: demo.characters().characters[0] };
+    case '/api/charadmin/character/inventory': return { ok: true, data: { inventory: demo.characters().characters[0].inventory } };
+    case '/api/charadmin/economy': return { ok: true, data: demo.economy(), ...demo.economy() };
+    case '/api/charadmin/collections': return { ok: true, data: { items: [] }, items: [] };
+    case '/api/charadmin/world': return { ok: true, data: demo.characters().world, world: demo.characters().world };
+    case '/api/remote-machines': return { ok: true, data: demo.remoteMachines() };
+    case '/api/library': return { ok: true, data: { items: demo.library(), roots: [] } };
+    case '/api/world/instances': return { ok: true, data: { active: active.id, items: demo.worldInstances() } };
+    case '/api/files': return { ok: true, dir: '', exists: true, source: { label: active.name }, files: demo.files(url.searchParams.get('kind') === 'players' ? 'players' : 'worlds') };
+    case '/api/backups': return { ok: true, backups: demo.backups(), root: '', source: { label: active.name } };
+    case '/api/store/installed': return { ok: true, exists: true, dir: 'ServerPlugins（演示）', source: { label: active.name }, plugins: demo.installedPlugins() };
+    case '/api/autobackup': return { ok: true, settings: { enabled: true, everyHours: 6, keep: 14 }, lastRun: Date.now() - 7200000, nextAt: Date.now() + 14400000, total: demo.backups().length, count: demo.backups().length, recent: demo.backups() };
+    case '/api/autorestart': return { ok: true, settings: { enabled: true, everyHours: 6, idleOnly: true }, lastRestart: Date.now() - 10800000, lastRestartMode: 'auto', nextAt: Date.now() + 10800000, count: 42, lastSkip: '', lastSkipAt: 0, instances: demo.overview().map((x, i) => ({ id: x.id, name: x.name, machine: x.machine, disabled: false, nextDue: Date.now() + (i + 1) * 1200000, lastRestart: Date.now() - 10800000 + i * 1200000, lastSkip: '' })) };
     case '/api/vanilla/status': return { ok: true, data: { running: false, port: 7778, portOpen: false, exe: '', dirExists: false, address: '', players: [], playercount: 0 } };
     case '/api/vanilla/worlds': return { ok: true, dir: '', current: '', worlds: [] };
-    case '/api/stats/online': return { ok: true, data: { points: [] } };
+    case '/api/stats/online': return { ok: true, points: demo.onlineStats(), data: { points: demo.onlineStats() } };
     case '/api/panel-plugins': return { ok: true, data: { apiVersion: 1, dir: '', list: [] } };
     default: return null;
   }
@@ -2129,6 +3771,46 @@ route('POST', '/api/token', async (req, res) => {
   sendJson(res, 200, { ok: true, token, message: '已获取令牌并保存' });
 });
 
+
+/* 职业插件 REST 合并：给在线玩家挂 class/classCn/color，插件没装就跳过。
+ * 路径可配置（config.classesRestPath），没配时依次探测通用路径；
+ * 探到能用的记住，探不到 5 分钟内不重复试（别拖慢状态轮询）。
+ * 某个插件用了非通用路径时，在 config.json 里填 classesRestPath 即可，代码不写死插件名。 */
+let classPathCache = { path: '', okAt: 0, failAt: 0 };
+async function fetchPlayerClasses() {
+  const configured = String(config.classesRestPath || '').trim();
+  const candidates = configured ? [configured]
+    : (classPathCache.path ? [classPathCache.path] : ['/classes', '/player/classes', '/api/classes']);
+  if (!configured && !classPathCache.path && Date.now() - classPathCache.failAt < 5 * 60 * 1000) return [];
+  for (const candidate of candidates) {
+    const r = await callTs(candidate).catch(() => null);
+    const list = r && r.ok && r.data && Array.isArray(r.data.classes) ? r.data.classes : null;
+    if (list) {
+      classPathCache = { path: candidate, okAt: Date.now(), failAt: 0 };
+      return list;
+    }
+  }
+  if (!configured) classPathCache = { path: '', okAt: 0, failAt: Date.now() };
+  return [];
+}
+async function mergePlayerClasses(status) {
+  try {
+    if (!status || !Array.isArray(status.players) || !status.players.length) return status;
+    const list0 = await fetchPlayerClasses();
+    const r = { ok: true, data: { classes: list0 } };
+    const list = r && r.ok && r.data && Array.isArray(r.data.classes) ? r.data.classes : [];
+    if (!list.length) return status;
+    const byName = {};
+    for (const c of list) if (c && c.name) byName[String(c.name).toLowerCase()] = c;
+    for (const pl of status.players) {
+      if (!pl || typeof pl !== 'object') continue;
+      const c = byName[String(pl.username || '').toLowerCase()] || byName[String(pl.nickname || pl.name || '').toLowerCase()];
+      if (c && c.class) { pl.class = c.class; pl.classCn = c.classCn; pl.classColor = c.color; pl.classClaimed = c.claimed; }
+    }
+  } catch { /* 职业插件没装不影响面板 */ }
+  return status;
+}
+
 route('GET', '/api/state', async (req, res) => {
   const mode = currentMode();
   let status = null;
@@ -2161,6 +3843,7 @@ route('GET', '/api/state', async (req, res) => {
     conn.error = '还没接入真服：先启动 TShock 服务器，再到「设置」里用账号换令牌';
   }
 
+  if (status && mode !== 'demo' && !activeIsVanilla()) await mergePlayerClasses(status);
   const worlds = store.listFiles(config.paths.worlds, store.WORLD_EXT);
   const players = store.listFiles(config.paths.players, store.PLAYER_EXT);
 
@@ -2287,6 +3970,10 @@ route('POST', '/api/broadcast', async (req, res) => {
   const body = await readBody(req);
   const msg = String(body.msg || '').trim();
   if (!msg) return sendJson(res, 400, { ok: false, error: '广播内容不能为空' });
+  if (currentMode() !== 'demo') {
+    const target = await verifyActiveRestTarget();
+    if (!target.ok) return sendJson(res, 409, { ok: false, error: target.error });
+  }
   const r = currentMode() === 'demo' ? demo.broadcast({ msg }) : await callTs('/v2/server/broadcast', { msg });
   audit(req, 'server.broadcast', { msg }, r.ok ? 'ok' : r.error);
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
@@ -2305,9 +3992,28 @@ route('GET', '/api/server/rules', async (req, res) => {
 
 /* ---- 真服务器进程（本机 TShock.Server.exe） ---- */
 
+/* 本机进程守卫：当前是远程世界或零实例时，本机进程接口一律不看/不动本机进程，
+ * 免得把本机别的世界误报成它的、或把命令敲进本机进程。远程启停走总览卡片。 */
+function localProcBlock() {
+  const act = activeServerOf(config);
+  if (!act) return { act: null, error: '面板里还没有世界：先在设置 → 远程机器连接一台云服务器（会自动检测），或去创造世界' };
+  if (act.remote) return { act, error: `「${act.name || act.id}」在远程机器上，本机进程接口管不了它；启停用总览卡片，命令用世界管理的命令框` };
+  if (act.type === 'vanilla') return { act, error: '当前是原版服，不走 TShock 本机进程接口' };
+  return { act, error: '' };
+}
 route('GET', '/api/server/proc', async (req, res) => {
   const dir = config.tshock.dir || '';
   const act = activeServerOf(config);
+  const block = localProcBlock();
+  if (block.error) {
+    return sendJson(res, 200, { ok: true, mode: currentMode(), data: {
+      running: false, managed: false, pids: [], serverPortOpen: false, restPortOpen: false,
+      dir: '', worldsDir: '', worlds: 0, worldList: [], exeExists: false,
+      remote: !!(act && act.remote), noInstance: !act, note: block.error,
+      instanceId: act ? act.id : '', instanceName: act ? act.name || act.id : '',
+      maxPlayers: Number((act && act.maxPlayers) || 16), hasServerPassword: !!String((act && act.serverPassword) || ''),
+    } });
+  }
   const worldsDir = instanceWorldsDir(act) || config.paths.worlds || (dir ? path.join(dir, 'Worlds') : '');
   const st = await proc.status(dir, {
     host: config.tshock.host || '127.0.0.1',
@@ -2324,6 +4030,8 @@ route('GET', '/api/server/proc', async (req, res) => {
 
 route('GET', '/api/server/proc/files', async (req, res) => {
   const act = activeServerOf(config);
+  const blockF = localProcBlock();
+  if (blockF.error) return sendJson(res, 200, { ok: true, data: { worldsDir: '', worlds: [], remote: !!(act && act.remote), noInstance: !act, note: blockF.error } });
   const dir = config.tshock.dir || '';
   const worldsDir = instanceWorldsDir(act) || config.paths.worlds || (dir ? path.join(dir, 'Worlds') : '');
   const list = worldsDir ? store.listFiles(worldsDir, store.WORLD_EXT) : { exists: false, files: [] };
@@ -2587,17 +4295,26 @@ async function instanceRuntime(s) {
 
 /** 实例进程若在 systemd unit 的 cgroup 里，返回 unit 名（面板自己 spawn 的不在 system.slice 下） */
 async function systemdUnitOfInstance(s) {
-  if (process.platform !== 'linux') return '';
+  if (process.platform !== 'linux') return null;
   let procs = [];
-  try { procs = await instanceProcs(s); } catch { return ''; }
+  try { procs = await instanceProcs(s); } catch { return null; }
   for (const pr of procs) {
+    if (Number(pr.pid) === process.pid) continue; // 面板自己永远不是世界进程
     try {
       const cg = fs.readFileSync('/proc/' + pr.pid + '/cgroup', 'utf8');
-      const m = cg.match(/system\.slice\/([\w@.\-]+\.service)/);
-      if (m) return m[1];
+      // 系统级: /system.slice/foo.service
+      // 用户级: /user.slice/user-1001.slice/user@1001.service/app.slice/foo.service
+      // 只认 system.slice 会漏掉用户级单元，面板就会 /exit 停掉它再 spawn 抢对外端口，
+      // 世界拉不回来还误报成功（2026-12-20 主世界被这样停了约 1 小时）。
+      const parts = cg.split('/').map((x) => x.trim())
+        .filter((x) => x.endsWith('.service') && !/^user@\d+\.service$/.test(x));
+      // 面板 spawn 的子进程继承面板 cgroup，unit 是面板自己的（如 tshock-panel.service）：
+      // 那不是 systemd 托管世界，绝不能 systemctl restart 它（等于重启面板自己）。
+      const unit = parts.length ? parts[parts.length - 1] : '';
+      if (unit && unit !== ownSystemdUnit()) return { unit, user: cg.includes('/user.slice/') };
     } catch { /* 进程刚退出，试下一个 */ }
   }
-  return '';
+  return null;
 }
 
 /**
@@ -2607,13 +4324,18 @@ async function systemdUnitOfInstance(s) {
  */
 async function restartOneInstance(s, force) {
   if (!s) return { ok: false, error: '面板里还没有服务器' };
-  if (!(await serverRunningNow(s))) {
+  return withInstanceLock(s, () => restartOneInstanceInner(s, force));
+}
+async function restartOneInstanceInner(s, force) {
+  if (!s) return { ok: false, error: '面板里还没有服务器' };
+  const curState = await instanceRunningState(s);
+  if (curState.state !== 'running') {
     const prev = readArState();
     // 到点了可服务器本来就没开：重新开始计时，别每 5 分钟刷一次；手动点的话只记一笔跳过
     const next = Object.assign({}, prev, { lastSkip: '服务器没在跑', lastSkipAt: Date.now() });
     if (!force) next.timerFrom = Date.now();
     writeArState(next);
-    return { ok: false, skipped: true, note: '服务器没在跑，跳过这次' };
+    return { ok: false, skipped: true, note: curState.state === 'unknown' ? `状态问不到（${curState.reason}），跳过这次自动重启` : '服务器没在跑，跳过这次' };
   }
   const rt = await instanceRuntime(s);
   const players = rt ? rt.players : null;
@@ -2628,19 +4350,19 @@ async function restartOneInstance(s, force) {
   const worldName = (rt && rt.world) || '';
 
   // 远程实例绝不能走本机重启流程：REST /exit 能把它停掉，面板却拉不回来
-  // （2026-12-20 04:31 天顶被这样停了近 2 小时）。拉起通道（绑定机器+私钥+启动命令）
+  // （曾有远程世界被这样停了近 2 小时）。拉起通道（绑定机器+私钥，命令不填就默认）
   // 没就绪的宁可跳过告警，绝不先停；就绪的走真远程重启：
   // 广播存档 → 停（停止命令或 REST /exit）→ 确认 REST 真断 → SSH 起 → 确认 REST 真恢复。
   if (s.remote) {
     if (!canRemoteControl(s)) {
-      const note = `「${name}」是远程世界，拉起通道没就绪（去设置页「远程机器」绑定并配启动命令和私钥），自动重启跳过，不停它`;
+      const note = `「${name}」是远程世界，拉起通道没就绪（去设置页「远程机器」绑定并配好 SSH 私钥，命令不填就默认），自动重启跳过，不停它`;
       logLine(`[自动重启] 告警：${note}`);
       audit(null, 'autorestart.skip-no-channel', { id: s.id, name }, 'warn');
       return { ok: false, skipped: true, noChannel: true, note };
     }
     logLine(`[自动重启] ${force ? '手动触发' : '定时到点'}：${name}（远程，经 SSH 重启）`);
-    if (s.token) {
-      const c = new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token: s.token, timeoutMs: 4000 });
+    if (s.token && (await verifyRestTarget(s)).ok) {
+      const c = restClientOf(s, 4000);
       await c.call('/v2/server/broadcast', { msg: '服务器定时重启，先存档了，马上回来' }).catch(() => null);
       await c.call('/v2/world/save').catch(() => null);
     }
@@ -2650,9 +4372,20 @@ async function restartOneInstance(s, force) {
       audit(null, 'autorestart.remote-stop-fail', { id: s.id, error: stopR.error || '' }, 'warn');
       return { ok: false, error: `远程停止「${name}」失败：${stopR.error || 'SSH 没通'}` };
     }
-    for (let i = 0; i < 30; i++) { if (!(await instanceRuntime(s).catch(() => null))) break; await waitMs(2000); }
+    const afterStop = await waitInstanceState(s, 'stopped', 60000);
+    if (afterStop.state !== 'stopped') {
+      const note = `「${name}」远程停止后状态还没确认停止（${afterStop.reason}），没再开启，免得双开`;
+      logLine(`[自动重启] 告警：${note}`);
+      audit(null, 'autorestart.remote-not-stopped', { id: s.id, name }, 'warn');
+      return { ok: false, error: note };
+    }
     let back = false;
     for (let attempt = 0; attempt < 2 && !back; attempt++) {
+      if (attempt > 0) {
+        const cur2 = await instanceRunningState(s);
+        if (cur2.state === 'running') { back = true; break; }
+        if (cur2.state === 'unknown') break; // 状态未知不再发第二次启动，免得双开
+      }
       const startR = await channelAction(s, 'start');
       if (!startR.ok) logLine(`[自动重启] 远程启动 ${name} 第 ${attempt + 1} 次失败：${startR.error || ''}`);
       for (let i = 0; i < 45; i++) {
@@ -2688,13 +4421,20 @@ async function restartOneInstance(s, force) {
 
   // systemd 托管的实例必须用 systemctl restart：/exit 是干净退出（code 0），
   // Restart=on-failure 不会把它拉回来；面板再 spawn 会抢对外端口且不带 -world，
-  // 世界根本没加载（2026-12-19 实测主世界被这样弄停约 9 分钟）。
-  const unit = await systemdUnitOfInstance(s).catch(() => '');
+  // 世界根本没加载（实测曾有世界被这样弄停约 9 分钟）。
+  if (s.token && (await verifyRestTarget(s)).ok) {
+    const c = restClientOf(s, 4000);
+    await c.call('/v2/server/broadcast', { msg: '服务器定时重启，先存档了，马上回来' }).catch(() => null);
+    await c.call('/v2/world/save').catch(() => null);
+  }
+  const unitInfo = await localSystemdInfo(s).catch(() => null);
+  const unit = (unitInfo && normalizeUnitName(unitInfo.unit)) || '';
   let stopped = { ok: true };
   let back = false;
   if (unit) {
-    logLine(`[自动重启] ${name} 由 systemd 单元 ${unit} 托管，用 systemctl restart`);
-    const r = await runSystemCmd('systemctl', ['restart', unit], 180000);
+    const ctlArgs = unitInfo.user ? ['--user', 'restart', unit] : ['restart', unit];
+    logLine(`[自动重启] ${name} 由 systemd 单元 ${unit} 托管，用 systemctl ${ctlArgs.join(' ')}`);
+    const r = await runSystemCmd('systemctl', ctlArgs, 180000);
     if (!r.ok) {
       logLine(`[自动重启] systemctl restart ${unit} 失败：${r.err}`);
       return { ok: false, error: 'systemctl restart ' + unit + ' 失败：' + r.err };
@@ -2710,16 +4450,22 @@ async function restartOneInstance(s, force) {
     }
   } else {
     stopped = await stopInstance(s, false).catch((err) => ({ ok: false, error: err.message }));
-    // 等它回来：被外部守护拉起来的话就没必要面板再 spawn 一个
-    for (let i = 0; i < 60; i++) {
+    if (!stopped.ok) return { ok: false, error: `「${name}」没停下来（${stopped.error || '未知'}），没再开启，免得双开` };
+    const afterStop = await waitInstanceState(s, 'stopped', 60000);
+    if (afterStop.state !== 'stopped') return { ok: false, error: `「${name}」停后状态还没确认停止（${afterStop.reason}），没再开启，免得双开` };
+    // 确认停过之后若被外部守护拉回来，就没必要面板再 spawn 一个
+    for (let i = 0; i < 10; i++) {
       await waitMs(1000);
-      if (await serverRunningNow(s)) { back = true; break; }
+      if ((await instanceRunningState(s)).state === 'running') { back = true; break; }
     }
   }
   let launched = null;
   if (!back) {
     const dir = s.dir || config.tshock.dir || '';
-    const wdir = instanceWorldsDir(s) || path.join(dir, 'Worlds');
+    const wdir = localWorldsDirFor(s);
+    const wf = worldFileForInstance(s, wdir, worldBefore);
+    if (!wf.ok) return { ok: false, error: wf.error };
+    const saveDir = s.dataDir ? path.resolve(String(s.dataDir)) : (fs.existsSync(instanceDataDirOf(config, s)) ? instanceDataDirOf(config, s) : (instanceSaveDir(s) || path.dirname(wdir)));
     try {
       launched = proc.launch(dir, {
         port,
@@ -2727,10 +4473,10 @@ async function restartOneInstance(s, force) {
         password: String(s.serverPassword || ''),
         worldPath: wdir,
         worldsDir: wdir,
-        savedir: instanceSaveDir(s) || path.dirname(wdir),
-        dataDir: instanceSaveDir(s) || path.dirname(wdir),
-        world: worldBefore && !/\.wld$/i.test(worldBefore) ? worldBefore + ".wld" : worldBefore,
-        name,
+        savedir: saveDir,
+        dataDir: saveDir,
+        world: wf.file,
+        name: cleanWorldName(name) || name,
         debug: false,
       });
     } catch (err) {
@@ -2739,17 +4485,37 @@ async function restartOneInstance(s, force) {
       return { ok: false, error: '停掉了但没能重新拉起来：' + err.message };
     }
   }
+  if (launched) {
+    // spawn 拿到 PID 不等于世界起来了：端口被占/世界没加载时进程会秒退，
+    // 必须真探到在跑才算重启成功，否则告警而不是误报 ok。
+    let verified = false;
+    for (let i = 0; i < 90; i++) {
+      await waitMs(1000);
+      if (await serverRunningNow(s)) { verified = true; break; }
+    }
+    if (!verified) {
+      const note = `「${name}」停掉后面板拉起的进程 90 秒内没真正跑起来，请人工检查`;
+      logLine(`[自动重启] 告警：${note}`);
+      audit(null, 'autorestart.local-not-back', { id: s.id, name, pid: launched.pid }, 'warn');
+      return { ok: false, error: note };
+    }
+  }
   await autoFirewallPort(port, true).catch(() => {});
   const prev = readArState();
   const now = Date.now();
-  writeArState({
+  const recLocal = (prev.instances && prev.instances[s.id]) || {};
+  recLocal.lastRestart = now;
+  recLocal.nextDue = now + Math.max(1, Number((config.autoRestart || {}).everyHours || 6)) * 3600 * 1000;
+  recLocal.lastSkip = '';
+  writeArState(Object.assign({}, prev, {
     lastRestart: now,
     lastRestartMode: force ? 'manual' : 'auto',
     timerFrom: now,
     count: Number(prev.count || 0) + 1,
     lastSkip: '',
     lastSkipAt: 0,
-  });
+    instances: Object.assign({}, prev.instances || {}, { [s.id]: recLocal }),
+  }));
   logLine(`[自动重启] 完成：${name}${launched ? '（PID ' + launched.pid + '）' : '（被 systemd 自己拉回来了）'}`);
   audit(null, 'autorestart.local-ok', { id: s.id, name, viaSystemd: !launched }, 'ok');
   return { ok: true, note: `「${name}」已重启`, pid: launched ? launched.pid : 0, viaSystemd: !launched };
@@ -2778,8 +4544,9 @@ async function autoRestartTick() {
     return;
   }
   const now = Date.now();
+  const disabledIds = new Set(Array.isArray(c.disabledIds) ? c.disabledIds : []);
   const due = (config.servers || [])
-    .filter((sv) => sv.type !== 'vanilla')
+    .filter((sv) => sv.type !== 'vanilla' && !disabledIds.has(sv.id))
     .map((sv) => ({ sv, rec: st.instances[sv.id] || (st.instances[sv.id] = { nextDue: now + everyMs }) }))
     .filter((x) => Number(x.rec.nextDue || 0) <= now)
     .sort((a, b) => Number(a.rec.nextDue) - Number(b.rec.nextDue));
@@ -2839,79 +4606,51 @@ proc.onExit((info) => {
 
 route('POST', '/api/server/proc/launch', async (req, res) => {
   const body = await readBody(req);
+  const blockL = localProcBlock();
+  if (blockL.error) return sendJson(res, 403, { ok: false, error: blockL.error });
   const dir = body.dir || config.tshock.dir || '';
   const creating = !!body.createWorld;
   const act = activeServerOf(config);
-  const worldsDir = instanceWorldsDir(act) || centralWorldsDir(config);
-  const savedir = instanceSaveDir(act) || path.dirname(worldsDir);
-  const st = await proc.status(dir, {
-    host: config.tshock.host || '127.0.0.1',
-    restPort: Number(config.tshock.restPort || 7878),
-    serverPort: Number(config.tshock.serverPort || 7777),
-    worldsDir,
+  const name = String(body.name || '').trim();
+  const wantMax = body.maxPlayers !== undefined ? Number(body.maxPlayers) : Number((act && act.maxPlayers) || 16);
+  const maxPlayers = Number.isInteger(wantMax) && wantMax >= 1 && wantMax <= 255 ? wantMax : 16;
+  const serverPassword = body.password !== undefined ? String(body.password) : String((act && act.serverPassword) || '');
+  // 统一入口：查已运行防双开、systemd 走 systemctl、spawn 指定世界文件（不再看对外端口误判）
+  const r = await withInstanceLock(act, () => startLocalInstance(act, {
+    dir, createWorld: creating, world: String(body.world || '').trim(),
+    maxPlayers, password: serverPassword, name: name || cleanWorldName(act.name) || 'Terraria',
+    size: Number(body.size || 2), diff: Number(body.diff || 1), evil: Number(body.evil || 2),
+    seed: body.seed ? String(body.seed) : '', seedType: body.seedType === undefined ? '1' : String(body.seedType),
+    debug: !!body.debug,
+  }));
+  if (!r.ok) {
+    audit(req, 'server.proc.launch', { dir, creating }, r.error);
+    return sendJson(res, r.status || 400, { ok: false, error: r.error, code: r.status === 409 ? 'RUNNING' : '' });
+  }
+  config.tshock.dir = dir;
+  saveConfig();
+  const gamePort = Number(act.serverPort || config.tshock.serverPort || 7777);
+  const fw = await autoFirewallPort(gamePort, true);
+  if (fw.ok) logLine(`[防火墙] 开服自动放行端口 ${gamePort}：${fw.note}`);
+  else logLine(`[防火墙] 自动放行端口 ${gamePort} 失败：${fw.note}`);
+  [8000, 18000, 32000, 50000].forEach((ms) => { setTimeout(() => { autoRefreshToken().catch(() => {}); }, ms); });
+  audit(req, 'server.proc.launch', { dir, pid: r.pid || 0, via: r.via || '', unit: r.unit || '', creating, fw: fw.ok }, fw.ok ? 'ok' : 'warn');
+  const fwNote = fw.ok ? `；已自动放行端口 ${gamePort}/tcp` : `；端口自动放行失败（${fw.note}）`;
+  sendJson(res, 200, {
+    ok: true,
+    data: Object.assign({ firewall: fw }, r),
+    note: (creating
+      ? `开始生成世界「${name || 'Terraria'}」（PID ${r.pid}）。面板会自动替你回答菜单，进度打在下面的服务器输出里。中小世界通常几十秒到两分钟。`
+      : r.via === 'systemd'
+        ? `已用 systemctl 启动 ${r.unit}，世界加载要一会儿。`
+        : `已启动（PID ${r.pid}，世界文件 ${r.worldFile || ''}），服务器输出会实时打到下面的窗口。等它把世界载完、REST 起来，面板就能连了。`) + fwNote,
   });
-  if (st.running) {
-    return sendJson(res, 409, {
-      ok: false,
-      error: `服务器已经在跑了，别再开一个（会抢 ${Number(config.tshock.serverPort || 7777)} 端口）。要换世界先点「停止」。`,
-      code: 'RUNNING',
-    });
-  }
-  try {
-    const name = String(body.name || '').trim();
-    try { ownerAccount.ensureOwnerAccount(dir, DATA_DIR, logLine, savedir); } catch {}
-    syncTshockRestPort(savedir, config.tshock.restPort || 7878);
-    const wantMax = body.maxPlayers !== undefined ? Number(body.maxPlayers) : Number((act && act.maxPlayers) || 16);
-    const maxPlayers = Number.isInteger(wantMax) && wantMax >= 1 && wantMax <= 255 ? wantMax : 16;
-    const serverPassword = body.password !== undefined ? String(body.password) : String((act && act.serverPassword) || '');
-    const r = proc.launch(dir, {
-      port: Number(config.tshock.serverPort || 7777),
-      maxPlayers,
-      password: serverPassword,
-      worldPath: worldsDir,
-      worldsDir,
-      savedir,
-      dataDir: savedir,
-      createWorld: creating,
-      world: String(body.world || '').trim(),
-      size: Number(body.size || 2),
-      diff: Number(body.diff || 1),
-      evil: Number(body.evil || 2),
-      name: name || 'Terraria',
-      seed: body.seed ? String(body.seed) : '',
-      seedType: body.seedType === undefined ? '1' : String(body.seedType),
-      debug: !!body.debug,
-    });
-    config.tshock.dir = dir;
-    saveConfig();
-    // 开服自动放行游戏端口（关服时由退出回调 / stop 路由自动收回）
-    const gamePort = Number(config.tshock.serverPort || 7777);
-    const fw = await autoFirewallPort(gamePort, true);
-    if (fw.ok) logLine(`[防火墙] 开服自动放行端口 ${gamePort}：${fw.note}`);
-    else logLine(`[防火墙] 自动放行端口 ${gamePort} 失败：${fw.note}`);
-    // 服务器起来后 7878 才可用，令牌又随进程重建，所以隔一会儿自动续几张试试
-    [8000, 18000, 32000, 50000].forEach((ms) => {
-      setTimeout(() => {
-        autoRefreshToken().catch(() => {});
-      }, ms);
-    });
-    audit(req, 'server.proc.launch', { dir, pid: r.pid, creating, fw: fw.ok }, fw.ok ? 'ok' : 'warn');
-    const fwNote = fw.ok ? `；已自动放行端口 ${gamePort}/tcp` : `；端口自动放行失败（${fw.note}）`;
-    sendJson(res, 200, {
-      ok: true,
-      data: Object.assign({ firewall: fw }, r),
-      note: (creating
-        ? `开始生成世界「${name || 'Terraria'}」（PID ${r.pid}）。面板会自动替你回答菜单，进度打在下面的服务器输出里。中小世界通常几十秒到两分钟。`
-        : `已启动（PID ${r.pid}），服务器输出会实时打到下面的窗口。等它把世界载完、7878 起来，面板就能连了。`) + fwNote,
-    });
-  } catch (err) {
-    audit(req, 'server.proc.launch', { dir, code: err.code || '' }, err.message);
-    sendJson(res, err.code === 'ALREADY' ? 409 : 400, { ok: false, error: err.message, code: err.code || '' });
-  }
 });
 
 route('POST', '/api/server/proc/input', async (req, res) => {
   const body = await readBody(req);
+  const blockI = localProcBlock();
+  if (blockI.error) return sendJson(res, 403, { ok: false, error: blockI.error });
   const line = String(body.line == null ? '' : body.line);
   try {
     proc.sendInput(line);
@@ -2929,6 +4668,13 @@ route('GET', '/api/server/proc/log', async (req, res, url) => {
 });
 
 route('POST', '/api/server/proc/window', async (req, res) => {
+  const blockW = localProcBlock();
+  if (blockW.error) return sendJson(res, 403, { ok: false, error: blockW.error });
+  const actW = activeServerOf(config);
+  const curW = await instanceRunningState(actW);
+  if (curW.state !== 'stopped') return sendJson(res, 409, { ok: false, error: curW.state === 'running' ? '服务器已经在运行了，别再开一个窗口双开' : `状态问不到（${curW.reason}），没开窗口免得双开` });
+  const unitW = await localSystemdInfo(actW).catch(() => null);
+  if (unitW) return sendJson(res, 409, { ok: false, error: `这台由 systemd 单元 ${unitW.unit} 托管，请用开启按钮走 systemctl，不要另开窗口 spawn` });
   const dir = config.tshock.dir || '';
   try {
     const r = proc.openWindow(dir, {
@@ -2951,9 +4697,15 @@ route('POST', '/api/server/proc/stop', async (req, res) => {
   const body = await readBody(req);
   const s = activeServerOf(config);
   if (!s) return sendJson(res, 404, { ok: false, error: '面板里没有服务器' });
-  const r = await stopInstance(s, !!body.force);
+  if (s.remote) return sendJson(res, 403, { ok: false, error: '这台是远程世界，请用总览卡片上的停止按钮' });
+  const r = await withInstanceLock(s, async () => {
+    const prep = await prepareStop(s, 'stop', body.confirmPlayers !== undefined ? !!body.confirmPlayers : true);
+    if (!prep.ok) return prep;
+    if (prep.alreadyStopped) return { ok: true, data: { id: s.id, via: 'none' }, note: `「${s.name || s.id}」本来就没在跑` };
+    return stopInstance(s, !!body.force);
+  });
   audit(req, 'server.proc.stop', { id: s.id, via: (r.data && r.data.via) || '', ok: !!r.ok }, r.ok ? 'ok' : 'warn');
-  if (!r.ok) return sendJson(res, 500, r);
+  if (!r.ok) return sendJson(res, r.status || 500, { ok: false, error: r.error || '停止失败', data: r.needConfirm ? { playercount: r.playercount, needConfirm: true } : (r.data || undefined) });
   sendJson(res, 200, { ok: true, data: r.data, note: r.note });
 });
 
@@ -3071,6 +4823,8 @@ route('POST', '/api/group/update', async (req, res) => {
           group: body.group,
           parent: body.parent || '',
           chatcolor: body.chatcolor || '',
+          prefix: body.prefix || '',
+          suffix: body.suffix || '',
           permissions: body.permissions
         });
   audit(req, 'group.update', { group: body.group }, r.ok ? 'ok' : r.error);
@@ -3083,6 +4837,8 @@ route('POST', '/api/group/create', async (req, res) => {
     group: body.group,
     parent: body.parent || '',
     chatcolor: body.chatcolor || '',
+    prefix: body.prefix || '',
+    suffix: body.suffix || '',
     permissions: body.permissions || ''
   });
   audit(req, 'group.create', { group: body.group }, r.ok ? 'ok' : r.error);
@@ -3129,33 +4885,114 @@ route('POST', '/api/bans/destroy', async (req, res) => {
 route('GET', '/api/characters', async (req, res) => {
   if (activeIsVanilla()) return sendJson(res,200,{ok:true,characters:[],note:'原版服没有 SSC 人物存档'});
   const act = activeServerOf(config);
+  if (act && act.remote) {
+    const ch = remoteChannelOf(act);
+    if (!ch || !channelAuthReady(ch)) return sendJson(res,200,{ok:true,characters:[],source:instanceSource(act),note:'这是远程世界，还没绑定配好 SSH（私钥或密码）的远程机器，人物存档读不到（不会拿本机数据库冒充）'});
+    const py = "import sqlite3,glob,json,os\npaths=glob.glob(os.path.expanduser('~/terraria-backends/**/tshock.sqlite'),recursive=True)+glob.glob('/root/terraria-backends/**/tshock.sqlite',recursive=True)+glob.glob('/data/**/tshock.sqlite',recursive=True)\nfor p in paths:\n try:\n  db=sqlite3.connect('file:'+p+'?mode=ro',uri=True);rows=db.execute('SELECT u.Username,u.Usergroup,u.LastAccessed,c.Health,c.MaxHealth,c.Mana,c.MaxMana,c.Inventory,c.deathsPVE,c.deathsPVP FROM Users u LEFT JOIN tsCharacter c ON c.Account=u.ID').fetchall();print(json.dumps({'path':p,'rows':rows}));break\n except Exception: pass";
+    const r = await sshRunBuf(ch, 'python3 -c ' + shellQuote(py), 30000);
+    try {
+      const data = JSON.parse(r.buf.toString('utf8').trim().split('\n').pop());
+      const characters = (data.rows||[]).map(x=>({name:x[0],group:x[1],lastAccessed:x[2],health:x[3]??'-',maxHealth:x[4]??'-',mana:x[5]??'-',maxMana:x[6]??'-',items:x[7]?String(x[7]).split('~').filter(v=>v&&!v.startsWith('0,')).length:0,deathsPVE:x[8]??0,deathsPVP:x[9]??0}));
+      return sendJson(res,200,{ok:true,characters,source:instanceSource(act),note:'来自远程机器 '+data.path});
+    } catch { return sendJson(res,200,{ok:true,characters:[],source:instanceSource(act),note:'经 SSH 读远程人物存档失败：'+(r.error||'没找到 tshock.sqlite 或受限钥匙不放行')}); }
+  }
   const candidates = [
     act && act.dir ? path.join(act.dir,'tshock','tshock.sqlite') : '',
     config.tshock.dir ? path.join(config.tshock.dir,'tshock','tshock.sqlite') : ''
   ].filter(Boolean);
   const dbPath = candidates.find(p=>{try{return fs.existsSync(p)}catch{return false}});
-  if(!dbPath) return sendJson(res,200,{ok:true,characters:[],note:'没找到 tshock.sqlite'});
+  if(!dbPath) return sendJson(res,200,{ok:true,characters:[],note:'没找到 tshock.sqlite',source:instanceSource(act)});
+  const SQL=`SELECT u.Username name,u.Usergroup grp,u.LastAccessed last,c.Health health,c.MaxHealth maxHealth,c.Mana mana,c.MaxMana maxMana,c.Inventory inv,c.deathsPVE deathsPVE,c.deathsPVP deathsPVP FROM Users u LEFT JOIN tsCharacter c ON c.Account=u.ID ORDER BY u.ID`;
+  let rows=null; let lastErr=null;
   try{
+    // node:sqlite 是 Node 22+ 内置；老 Node 没有时走 python3 兜底（与 charadmin/owner 一致）
     const {DatabaseSync}=require('node:sqlite');
     const db=new DatabaseSync(dbPath,{readOnly:true});
-    const rows=db.prepare(`SELECT u.Username name,u.Usergroup grp,u.LastAccessed last,c.Health health,c.MaxHealth maxHealth,c.Mana mana,c.MaxMana maxMana,c.Inventory inv,c.deathsPVE deathsPVE,c.deathsPVP deathsPVP FROM Users u LEFT JOIN tsCharacter c ON c.Account=u.ID ORDER BY u.ID`).all();
-    db.close();
-    const characters=rows.map(r=>({name:r.name,group:r.grp,lastAccessed:r.last,health:r.health??'-',maxHealth:r.maxHealth??'-',mana:r.mana??'-',maxMana:r.maxMana??'-',deathsPVE:r.deathsPVE??0,deathsPVP:r.deathsPVP??0,items:r.inv?String(r.inv).split('~').filter(x=>x&&!x.startsWith('0,')).length:0}));
-    sendJson(res,200,{ok:true,characters});
-  }catch(e){ sendJson(res,200,{ok:true,characters:[],note:'读取人物存档失败：'+e.message}); }
+    try{ rows=db.prepare(SQL).all(); } finally { db.close(); }
+  }catch(e){ lastErr=e; }
+  if(!rows){
+    const py="import sqlite3,json,sys\ndb=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\ndb.row_factory=sqlite3.Row\nprint(json.dumps([dict(r) for r in db.execute(sys.argv[2]).fetchall()]))";
+    for(const bin of ['python3','python']){
+      try{
+        rows=await new Promise((resolve,reject)=>{
+          execFile(bin,['-c',py,dbPath,SQL],{timeout:15000,windowsHide:true,maxBuffer:16*1024*1024},(err,stdout)=>{
+            if(err) return reject(err);
+            try{ resolve(JSON.parse(String(stdout).trim().split('\n').pop())); }catch(e2){ reject(e2); }
+          });
+        });
+        break;
+      }catch(e){ lastErr=e; if(e && e.code!=='ENOENT') break; }
+    }
+  }
+  if(!rows){
+    logLine('characters.sqlite', (lastErr && (lastErr.stack || lastErr.message)) || String(lastErr));
+    return sendJson(res,200,{ok:true,characters:[],note:'读取人物存档失败：这台机器的 Node 没有内置 sqlite（要 Node 22+），也没有可用的 python3 兜底。升级 Node 到 22+ 或装 python3 后再看角色页。',source:instanceSource(act)});
+  }
+  const characters=rows.map(r=>({name:r.name,group:r.grp,lastAccessed:r.last,health:r.health??'-',maxHealth:r.maxHealth??'-',mana:r.mana??'-',maxMana:r.maxMana??'-',deathsPVE:r.deathsPVE??0,deathsPVP:r.deathsPVP??0,items:r.inv?String(r.inv).split('~').filter(x=>x&&!x.startsWith('0,')).length:0}));
+  sendJson(res,200,{ok:true,characters,source:instanceSource(act)});
 });
 
 /* ---- 存档文件 ---- */
 route('GET', '/api/files', async (req, res, url) => {
   const kind = url.searchParams.get('kind') === 'players' ? 'players' : 'worlds';
-  const listed = store.listFiles(fileKindDir(kind), extOf(kind));
-  sendJson(res, 200, { ok: true, kind, ...listed });
+  const act = activeServerOf(config);
+  if (act && act.remote) {
+    const listed = await remoteListFiles(act, kind);
+    return sendJson(res, 200, { ok: listed.ok, kind, source: instanceSource(act), ...listed });
+  }
+  const listed = store.listFiles(localKindDir(act, kind) || fileKindDir(kind), extOf(kind));
+  sendJson(res, 200, { ok: true, kind, source: instanceSource(act), ...listed });
+});
+
+route('POST', '/api/files/upload', async (req, res) => {
+  const body = await readBody(req, 140 * 1024 * 1024);
+  const kind = body.kind === 'players' ? 'players' : 'worlds';
+  const name = String(body.name || '').trim();
+  const ext = kind === 'worlds' ? '.wld' : '.plr';
+  if (!name || /[\\/]/.test(name) || name.includes('..') || !name.toLowerCase().endsWith(ext)) return sendJson(res, 400, { ok: false, error: '文件名不合法，只接受 ' + ext + ' 文件' });
+  const buf = Buffer.from(String(body.dataBase64 || ''), 'base64');
+  if (!buf.length) return sendJson(res, 400, { ok: false, error: '文件是空的' });
+  if (buf.length > 100 * 1024 * 1024) return sendJson(res, 400, { ok: false, error: '文件超过 100 MB，不传' });
+  const act = activeServerOf(config);
+  if (kind === 'worlds' && body.overwrite) {
+    if (!act) return sendJson(res, 409, { ok: false, error: '还没有接入世界，分不清这张图是不是正在运行，没覆盖' });
+    const guard = await assertMapNotInUse(act, name);
+    if (!guard.ok) return sendJson(res, guard.status || 409, { ok: false, error: guard.error.replace('没删', '没覆盖') });
+  }
+  try {
+    if (act && act.remote) {
+      const r = await remoteWriteFile(act, kind, name, buf, !!body.overwrite);
+      audit(req, 'file.upload.remote', { kind, name, size: buf.length }, 'ok');
+      return sendJson(res, 200, { ok: true, name, size: buf.length, source: instanceSource(act), dir: r.dir });
+    }
+    const dir = localKindDir(act, kind) || fileKindDir(kind);
+    if (!dir) return sendJson(res, 400, { ok: false, error: '还没有配置存档目录' });
+    fs.mkdirSync(dir, { recursive: true });
+    const target = store.safeJoin(dir, name);
+    if (fs.existsSync(target) && !body.overwrite) return sendJson(res, 409, { ok: false, error: '已有同名文件，勾选覆盖再传' });
+    if (fs.existsSync(target)) fs.copyFileSync(target, target + '.before-upload-' + store.stamp());
+    fs.writeFileSync(target + '.panel-uploading', buf);
+    fs.renameSync(target + '.panel-uploading', target);
+    audit(req, 'file.upload', { kind, name, size: buf.length }, 'ok');
+    sendJson(res, 200, { ok: true, name, size: buf.length, source: instanceSource(act), dir });
+  } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
 });
 
 route('GET', '/api/files/download', async (req, res, url) => {
   const kind = url.searchParams.get('kind') === 'players' ? 'players' : 'worlds';
   const name = url.searchParams.get('name') || '';
-  const dir = fileKindDir(kind);
+  const actDl = activeServerOf(config);
+  if (actDl && actDl.remote) {
+    if (!name || /[\\/]/.test(name)) return sendJson(res, 400, { ok: false, error: '文件名不合法' });
+    try {
+      const r = await remoteReadFile(actDl, kind, name);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': r.buf.length, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` });
+      res.end(r.buf);
+      audit(req, 'file.download.remote', { kind, name }, 'ok');
+    } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
+    return;
+  }
+  const dir = localKindDir(actDl, kind) || fileKindDir(kind);
   if (!dir) return sendJson(res, 400, { ok: false, error: '还没有配置存档目录' });
   try {
     const full = store.safeJoin(dir, name);
@@ -3179,7 +5016,21 @@ route('POST', '/api/files/delete', async (req, res) => {
   const kind = body.kind === 'players' ? 'players' : 'worlds';
   const name = String(body.name || '').trim();
   if (!name || /[\\/]/.test(name) || name.includes('..')) return sendJson(res, 400, { ok: false, error: '文件名不合法' });
-  const dir = fileKindDir(kind);
+
+  const actDel = activeServerOf(config);
+  if (kind === 'worlds') {
+    if (!actDel) return sendJson(res, 409, { ok: false, error: '还没有接入世界，分不清这张图是不是正在运行，没删' });
+    const guard = await assertMapNotInUse(actDel, name);
+    if (!guard.ok) return sendJson(res, guard.status || 409, { ok: false, error: guard.error });
+  }
+  if (actDel && actDel.remote) {
+    try {
+      const r = await remoteRecycleFile(actDel, kind, name);
+      audit(req, 'file.delete.remote', { kind, name }, 'ok');
+      return sendJson(res, 200, { ok: true, moved: [name], trash: r.trash, source: instanceSource(actDel) });
+    } catch (err) { return sendJson(res, 400, { ok: false, error: err.message }); }
+  }
+  const dir = localKindDir(actDel, kind) || fileKindDir(kind);
   if (!dir) return sendJson(res, 400, { ok: false, error: '还没有配置存档目录' });
   let target = '';
   try {
@@ -3188,25 +5039,6 @@ route('POST', '/api/files/delete', async (req, res) => {
     return sendJson(res, 400, { ok: false, error: err.message });
   }
   if (!fs.existsSync(target)) return sendJson(res, 404, { ok: false, error: '文件不存在' });
-
-  // 服务器正开着的时候，删它正加载的那个世界等于白删：关服时会重新写回来
-  if (kind === 'worlds') {
-    const st = await proc.status(config.tshock.dir || '', {
-      host: config.tshock.host || '127.0.0.1',
-      restPort: Number(config.tshock.restPort || 7878),
-      serverPort: Number(config.tshock.serverPort || 7777),
-      worldsDir: instanceWorldsDir(activeServerOf(config)) || config.paths.worlds || ''
-    });
-    if (st.running) {
-      const cur = String(st.worldFile || '').split(/[\\/]/).pop();
-      if (!cur) {
-        return sendJson(res, 409, { ok: false, error: '服务器正开着，但认不出它加载的是哪个世界。先「停止服务器」再删，免得关服时又把这个存档写回来' });
-      }
-      if (cur.toLowerCase() === name.toLowerCase()) {
-        return sendJson(res, 409, { ok: false, error: `服务器现在正用 ${cur} 跑，先停服再删（否则关服时会重新保存一份）` });
-      }
-    }
-  }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const trashDir = path.join(__dirname, 'data', 'recycle', stamp);
@@ -3258,9 +5090,10 @@ function normCmd(x) {
 
 /** 找出属于某一台实例的 TShock 进程：看 -savedirectory / -port 认人，别看对外端口（云上是 Dimensions 代理在听） */
 async function instanceProcs(s) {
-  if (!s || s.type === 'vanilla') return [];
+  if (!s || s.remote || s.type === 'vanilla') return []; // 本机进程表只认本机实例，远程世界绝不匹配本机进程
   let all = [];
   try { all = await proc.listProcsDetailed(); } catch { return []; }
+  all = all.filter((p) => Number(p.pid) !== process.pid);
   if (!all.length) return [];
   const sd = normCmd(instanceSaveDir(s)).replace(/\/+$/, '');
   const port = Number(s.serverPort || 7777);
@@ -3282,7 +5115,7 @@ async function serverRunningNow(s) {
     try { return !!(await vanilla.status({})).running; } catch { return false; }
   }
   // 远程实例：REST 是经 SSH 隧道转发的，本地隧道端口永远在听，后端死了也测不出来。
-  // 必须真发一次 REST 状态请求，通了才算在跑（2026-12-20 天顶被误杀后误判恢复就是这个坑）。
+  // 必须真发一次 REST 状态请求，通了才算在跑（远程世界被误杀后误判恢复就是这个坑）。
   if (s.remote) return !!(await instanceRuntime(s).catch(() => null));
   // TShock：REST 端口在听，或者本机有匹配这台实例的 TShock.Server 进程，才算在跑。
   // 不能看对外游戏端口：云上 7777/7779 由 Dimensions 代理监听，TShock 关了它还在。
@@ -3295,15 +5128,21 @@ route('GET', '/api/world/instances', async (req, res) => {
   const list = config.servers || [];
   const items = await Promise.all(
     list.map(async (s) => {
-      const worldsDir = instanceWorldsDir(s);
+      let worldsDir = instanceWorldsDir(s);
       let worlds = [];
-      try {
-        worlds = (store.listFiles(worldsDir, store.WORLD_EXT).files || []).map((f) => ({
-          ...f,
-          file: f.name,
-          name: f.name.replace(/\.wld$/i, ''),
-        }));
-      } catch {}
+      if (s.remote) {
+        const listed = await remoteListFiles(s, 'worlds').catch(() => null);
+        if (listed && listed.ok) {
+          worldsDir = listed.dir || '';
+          worlds = (listed.files || []).map((f) => ({ ...f, file: f.name, name: f.name.replace(/\.wld$/i, '') }));
+        }
+      } else {
+        try {
+          worlds = (store.listFiles(worldsDir, store.WORLD_EXT).files || []).map((f) => ({
+            ...f, file: f.name, name: f.name.replace(/\.wld$/i, ''),
+          }));
+        } catch {}
+      }
       return {
         id: s.id,
         name: s.name || s.id,
@@ -3311,6 +5150,7 @@ route('GET', '/api/world/instances', async (req, res) => {
         port: serverPortOf(s),
         running: await serverRunningNow(s),
         isActive: s.id === activeId,
+        remote: !!s.remote,
         worldsDir,
         worlds,
       };
@@ -3326,6 +5166,45 @@ route('POST', '/api/world/move', async (req, res) => {
   const to = list.find((x) => x.id === String(body.toId || ''));
   if (!from || !to) return sendJson(res, 404, { ok: false, error: '找不到源实例或目标实例' });
   if (from.id === to.id) return sendJson(res, 400, { ok: false, error: '源实例和目标实例是同一台' });
+  const moveMode = body.mode === 'copy' ? 'copy' : 'move';
+  if (from.remote || to.remote) {
+    // 跨机移动真走 SSH 搬文件，绝不拿本机同名目录冒充远程
+    let mname = String(body.name || '').trim();
+    if (mname && !/\.wld$/i.test(mname)) mname += '.wld';
+    if (!/^[^\\/:*?"<>|]+\.wld$/i.test(mname) || mname.includes('..')) return sendJson(res, 400, { ok: false, error: '世界文件名不合法' });
+    const fromState = await instanceRunningState(from);
+    if (fromState.state !== 'stopped') return sendJson(res, 409, { ok: false, error: fromState.state === 'running' ? `「${from.name || from.id}」正在运行，先停止它再移世界` : `「${from.name || from.id}」状态问不到（${fromState.reason}），没移世界` });
+    const toState = await instanceRunningState(to);
+    if (toState.state !== 'stopped') return sendJson(res, 409, { ok: false, error: toState.state === 'running' ? `「${to.name || to.id}」正在运行，先停止它再移世界` : `「${to.name || to.id}」状态问不到（${toState.reason}），没移世界` });
+    try {
+      let buf;
+      if (from.remote) buf = (await remoteReadFile(from, 'worlds', mname)).buf;
+      else {
+        const sd = instanceWorldsDir(from);
+        if (!sd || !fs.existsSync(path.join(sd, mname))) return sendJson(res, 404, { ok: false, error: '源实例里没有这个世界：' + mname });
+        buf = fs.readFileSync(path.join(sd, mname));
+      }
+      if (to.remote) await remoteWriteFile(to, 'worlds', mname, buf, false);
+      else {
+        const dd = instanceWorldsDir(to);
+        if (!dd) return sendJson(res, 400, { ok: false, error: '目标实例还没有世界目录' });
+        fs.mkdirSync(dd, { recursive: true });
+        if (fs.existsSync(path.join(dd, mname))) return sendJson(res, 409, { ok: false, error: `「${to.name || to.id}」里已经有同名世界 ${mname}` });
+        fs.writeFileSync(path.join(dd, mname + '.panel-uploading'), buf);
+        fs.renameSync(path.join(dd, mname + '.panel-uploading'), path.join(dd, mname));
+      }
+      if (moveMode === 'move') {
+        if (from.remote) await remoteRecycleFile(from, 'worlds', mname);
+        else fs.unlinkSync(path.join(instanceWorldsDir(from), mname));
+      }
+      audit(req, 'world.move.cross', { fromId: from.id, toId: to.id, name: mname, mode: moveMode }, 'ok');
+      return sendJson(res, 200, { ok: true, data: { fromId: from.id, toId: to.id, name: mname, mode: moveMode, files: [mname] },
+        note: `${moveMode === 'copy' ? '复制' : '移入'}成功：${mname} 现在归「${to.name || to.id}」使用（跨机只搬 .wld 本体，.bak 不跟）` });
+    } catch (err) {
+      audit(req, 'world.move.cross', { fromId: from.id, toId: to.id, name: mname, mode: moveMode }, err.message);
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
   let name = String(body.name || '').trim();
   if (name && !/\.wld$/i.test(name)) name += '.wld';
   if (!/^[^\\/:*?"<>|]+\.wld$/i.test(name) || name.includes('..')) {
@@ -3338,11 +5217,13 @@ route('POST', '/api/world/move', async (req, res) => {
     return sendJson(res, 409, { ok: false, error: '两台实例用的是同一个世界目录，不需要移动；先给它们分不同目录' });
   }
   if (!fs.existsSync(path.join(srcDir, name))) return sendJson(res, 404, { ok: false, error: '源实例里没有这个世界：' + name });
-  if (await serverRunningNow(from)) {
-    return sendJson(res, 409, { ok: false, error: `「${from.name || from.id}」正在运行，先停止它再移世界（运行中移走地图会写入冲突）` });
+  const fromState2 = await instanceRunningState(from);
+  if (fromState2.state !== 'stopped') {
+    return sendJson(res, 409, { ok: false, error: fromState2.state === 'running' ? `「${from.name || from.id}」正在运行，先停止它再移世界（运行中移走地图会写入冲突）` : `「${from.name || from.id}」状态问不到（${fromState2.reason}），没移世界` });
   }
-  if (await serverRunningNow(to)) {
-    return sendJson(res, 409, { ok: false, error: `「${to.name || to.id}」正在运行，先停止它再移世界（避免正在加载的地图被覆盖）` });
+  const toState2 = await instanceRunningState(to);
+  if (toState2.state !== 'stopped') {
+    return sendJson(res, 409, { ok: false, error: toState2.state === 'running' ? `「${to.name || to.id}」正在运行，先停止它再移世界（避免正在加载的地图被覆盖）` : `「${to.name || to.id}」状态问不到（${toState2.reason}），没移世界` });
   }
   if (from.type === 'vanilla' || to.type === 'vanilla') {
     if (vanilla.alive()) return sendJson(res, 409, { ok: false, error: '原版服正在运行，先停止原版服再移世界' });
@@ -3405,20 +5286,81 @@ route('POST', '/api/world/move', async (req, res) => {
 
 /* ---- 备份 ---- */
 route('GET', '/api/backups', async (req, res) => {
-  sendJson(res, 200, { ok: true, backups: store.listBackups(config.paths.backups), root: config.paths.backups });
+  sendJson(res, 200, { ok: true, backups: store.listBackups(config.paths.backups), root: config.paths.backups, source: instanceSource(activeServerOf(config)) });
+});
+
+route('GET', '/api/backups/files', async (req, res, url) => {
+  const name = url.searchParams.get('name') || '';
+  try {
+    const dir = store.safeJoin(config.paths.backups, name);
+    const files = [];
+    for (const kind of ['worlds', 'players']) {
+      const sub = path.join(dir, kind);
+      if (!fs.existsSync(sub)) continue;
+      for (const f of fs.readdirSync(sub)) {
+        const full = path.join(sub, f);
+        if (fs.statSync(full).isFile()) files.push({ kind, name: f, size: fs.statSync(full).size });
+      }
+    }
+    sendJson(res, 200, { ok: true, files });
+  } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
+});
+
+route('POST', '/api/backups/delete', async (req, res) => {
+  const body = await readBody(req);
+  const name = String(body.name || '').trim();
+  if (!name || /[\\/]/.test(name) || name.includes('..')) return sendJson(res, 400, { ok: false, error: '备份名不合法' });
+  try {
+    const dir = store.safeJoin(config.paths.backups, name);
+    if (!fs.existsSync(dir)) return sendJson(res, 404, { ok: false, error: '备份不存在' });
+    const trash = path.join(__dirname, 'data', 'recycle', 'backup-' + store.stamp());
+    fs.mkdirSync(path.dirname(trash), { recursive: true });
+    try { fs.renameSync(dir, trash); } catch { fs.cpSync(dir, trash, { recursive: true }); fs.rmSync(dir, { recursive: true, force: true }); }
+    audit(req, 'backup.delete', { name }, 'ok');
+    sendJson(res, 200, { ok: true, trash });
+  } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
 });
 
 route('POST', '/api/backups/create', async (req, res) => {
   const body = await readBody(req);
   const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds : ['worlds', 'players'];
-  if (!config.paths.worlds && !config.paths.players) return sendJson(res, 400, { ok: false, error: '先在世界/角色页设置存档目录' });
+  const actBk = activeServerOf(config);
+  if (actBk && actBk.remote) {
+    try {
+      const name = `${store.stamp()}-manual`;
+      const target = path.join(config.paths.backups, name);
+      const copied = [];
+      for (const kind of kinds) {
+        const listed = await remoteListFiles(actBk, kind);
+        if (!listed.ok) throw new Error(listed.error || '远程文件读不到');
+        fs.mkdirSync(path.join(target, kind), { recursive: true });
+        for (const f of listed.files) {
+          const r = await remoteReadFile(actBk, kind, f.name);
+          fs.writeFileSync(path.join(target, kind, f.name), r.buf);
+          copied.push({ kind, name: f.name, size: r.buf.length });
+        }
+      }
+      fs.writeFileSync(path.join(target, 'backup.json'), JSON.stringify({ name, createdAt: Date.now(), label: 'manual', kinds, copied, source: instanceSource(actBk) }, null, 2), 'utf8');
+      audit(req, 'backup.create.remote', { name, count: copied.length }, 'ok');
+      return sendJson(res, 200, { ok: true, backup: { name, count: copied.length }, source: instanceSource(actBk) });
+    } catch (err) { return sendJson(res, 400, { ok: false, error: err.message }); }
+  }
+  const worldsDir = localKindDir(actBk, 'worlds') || config.paths.worlds;
+  const playersDir = localKindDir(actBk, 'players') || config.paths.players;
+  if (!worldsDir && !playersDir) return sendJson(res, 400, { ok: false, error: '先在世界/角色页设置存档目录' });
   const backup = store.createBackup({
     backupRoot: config.paths.backups,
-    worldsDir: config.paths.worlds,
-    playersDir: config.paths.players,
+    worldsDir,
+    playersDir,
     kinds,
     label: body.label || 'manual'
   });
+  try {
+    const metaPath = path.join(backup.dir, 'backup.json');
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    meta.source = instanceSource(actBk);
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+  } catch {}
   audit(req, 'backup.create', { name: backup.name, count: backup.copied.length }, 'ok');
   sendJson(res, 200, { ok: true, backup: { name: backup.name, count: backup.copied.length } });
 });
@@ -3442,14 +5384,29 @@ route('GET', '/api/backups/download', async (req, res, url) => {
 route('POST', '/api/backups/restore', async (req, res) => {
   const body = await readBody(req);
   try {
-    const result = store.restoreFile({
-      backupRoot: config.paths.backups,
-      backupName: body.backup,
-      kind: body.kind === 'players' ? 'players' : 'worlds',
-      fileName: body.name,
-      worldsDir: config.paths.worlds,
-      playersDir: config.paths.players
-    });
+    const actRs = activeServerOf(config);
+    const kindRs = body.kind === 'players' ? 'players' : 'worlds';
+    if (kindRs === 'worlds') {
+      if (!actRs) throw new Error('还没有接入世界，分不清这张图是不是正在运行，没恢复覆盖');
+      const guard = await assertMapNotInUse(actRs, String(body.name || ''));
+      if (!guard.ok) throw new Error(guard.error.replace('没删', '没恢复覆盖'));
+    }
+    let result;
+    if (actRs && actRs.remote) {
+      const src = store.safeJoin(path.join(store.safeJoin(config.paths.backups, String(body.backup || '')), kindRs), String(body.name || ''));
+      if (!fs.existsSync(src)) throw new Error('备份里没有这个文件');
+      const r = await remoteWriteFile(actRs, kindRs, String(body.name || ''), fs.readFileSync(src), true);
+      result = { restored: body.name, destDir: r.dir, source: instanceSource(actRs) };
+    } else {
+      result = store.restoreFile({
+        backupRoot: config.paths.backups,
+        backupName: body.backup,
+        kind: kindRs,
+        fileName: body.name,
+        worldsDir: localKindDir(actRs, 'worlds') || config.paths.worlds,
+        playersDir: localKindDir(actRs, 'players') || config.paths.players
+      });
+    }
     audit(req, 'backup.restore', { backup: body.backup, kind: body.kind, name: body.name }, 'ok');
     sendJson(res, 200, { ok: true, result });
   } catch (err) {
@@ -3474,13 +5431,89 @@ route('GET', '/api/store', async (req, res, url) => {
   sendJson(res, r.ok ? 200 : 502, r);
 });
 
+/* 插件落点守卫：当前是远程世界就经 SSH 装到那台的 ServerPlugins；
+ * 零实例直接拒绝。绝不因为投影路径还在就装进本机。 */
+async function remoteUploadPlugin(s, name, buf) {
+  const safe = String(name || '').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '').slice(0, 120);
+  if (!safe) throw new Error('插件文件名不合法');
+  const listed = await remoteListFiles(s, 'plugins');
+  let dir = listed && listed.dir ? listed.dir : '';
+  if (!dir) {
+    const m = machineOf(s);
+    dir = String(s.remotePluginsDir || (m && m.pluginsDir) || '').trim();
+  }
+  if (!dir) throw new Error((listed && listed.error) || '远程插件目录读不到，先在设置里给这台机器填插件目录');
+  const ch = remoteChannelOf(s);
+  if (!ch || !channelAuthReady(ch)) throw new Error('这台远程世界还没绑定配好 SSH（私钥或密码）的远程机器，插件装不过去（不会装进本机冒充）');
+  const target = dir.replace(/\/+$/, '') + '/' + safe;
+  const script = `mkdir -p ${shellQuote(dir)} && cat > ${shellQuote(target + '.panel-uploading')} && mv ${shellQuote(target + '.panel-uploading')} ${shellQuote(target)} && echo OK`;
+  const r = await sshRunBuf(ch, script, 120000, buf);
+  if (!r.ok || !r.buf.toString().includes('OK')) throw new Error('远程装插件失败：' + (r.error || 'SSH 没通或受限钥匙不放行'));
+  return { file: safe, dir };
+}
+function noInstancePlugin(res) {
+  return sendJson(res, 400, { ok: false, error: '面板里还没有世界，先在设置 → 远程机器连接一台云服务器，或创造世界，再装插件' });
+}
 route('GET', '/api/store/installed', async (req, res) => {
-  sendJson(res, 200, { ok: true, ...storeEngine().installed() });
+  const act = activeServerOf(config);
+  if (!act) return sendJson(res, 200, { ok: true, dir: '', exists: false, plugins: [], source: instanceSource(null), error: '面板里还没有世界' });
+  if (act && act.remote) {
+    const listed = await remoteListFiles(act, 'plugins');
+    const plugins = (listed.files || []).map((f) => ({ file: f.name, base: f.name.replace(/\.disabled$/i, ''), size: f.size, mtime: f.mtime, enabled: !/\.disabled$/i.test(f.name) }));
+    return sendJson(res, 200, { ok: listed.ok, dir: listed.dir || '', exists: !!listed.exists, plugins, source: instanceSource(act), error: listed.error || '' });
+  }
+  const eng = storeEngine();
+  const prev = eng.pluginsDir;
+  eng.pluginsDir = localKindDir(act, 'plugins') || prev;
+  const out = eng.installed();
+  eng.pluginsDir = prev;
+  sendJson(res, 200, { ok: true, ...out, source: instanceSource(act) });
+});
+
+route('POST', '/api/store/uninstall', async (req, res) => {
+  const body = await readBody(req);
+  const file = String(body.file || '').trim();
+  if (!file || /[\\/]/.test(file) || !/\.dll(\.disabled)?$/i.test(file)) return sendJson(res, 400, { ok: false, error: '插件文件名不合法' });
+  const act = activeServerOf(config);
+  if (!act) return noInstancePlugin(res);
+  try {
+    if (act && act.remote) {
+      const r = await remoteRecycleFile(act, 'plugins', file);
+      audit(req, 'plugin.uninstall.remote', { file }, 'ok');
+      return sendJson(res, 200, { ok: true, file, trash: r.trash, note: '已移到远程机器回收站，重启服务器后不再加载' });
+    }
+    const dir = localKindDir(act, 'plugins') || config.paths.plugins;
+    const src = store.safeJoin(dir, file);
+    if (!fs.existsSync(src)) return sendJson(res, 404, { ok: false, error: '插件目录里没有 ' + file });
+    const trashDir = path.join(__dirname, 'data', 'recycle', 'plugin-' + store.stamp());
+    fs.mkdirSync(trashDir, { recursive: true });
+    fs.renameSync(src, path.join(trashDir, file));
+    audit(req, 'plugin.uninstall', { file }, 'ok');
+    sendJson(res, 200, { ok: true, file, trash: trashDir, note: '已移到面板回收站，重启服务器后不再加载' });
+  } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
 });
 
 route('POST', '/api/store/toggle', async (req, res) => {
   const body = await readBody(req);
-  const r = storeEngine().toggle(String(body.file || ''));
+  const actTg = activeServerOf(config);
+  if (!actTg) return noInstancePlugin(res);
+  if (actTg && actTg.remote) {
+    const file = String(body.file || '').trim();
+    if (!file || /[\\/]/.test(file)) return sendJson(res, 400, { ok: false, error: '插件文件名不合法' });
+    const listed = await remoteListFiles(actTg, 'plugins');
+    if (!listed.ok || !listed.dir) return sendJson(res, 400, { ok: false, error: listed.error || '远程插件目录读不到' });
+    const toName = /\.disabled$/i.test(file) ? file.replace(/\.disabled$/i, '') : file + '.disabled';
+    const ch = remoteChannelOf(actTg);
+    const r = await sshRunBuf(ch, `mv ${shellQuote(listed.dir + '/' + file)} ${shellQuote(listed.dir + '/' + toName)} && echo OK`, 60000);
+    const ok = r.ok && r.buf.toString().includes('OK');
+    audit(req, 'plugin.toggle.remote', { file }, ok ? 'ok' : r.error);
+    return sendJson(res, ok ? 200 : 400, ok ? { ok: true, enabled: !/\.disabled$/i.test(toName), file: toName, note: '重启服务器后生效' } : { ok: false, error: '远程启停插件失败：' + (r.error || 'SSH 没通') });
+  }
+  const eng = storeEngine();
+  const prev = eng.pluginsDir;
+  eng.pluginsDir = localKindDir(actTg, 'plugins') || prev;
+  const r = eng.toggle(String(body.file || ''));
+  eng.pluginsDir = prev;
   audit(req, 'plugin.toggle', { file: body.file, enabled: r.enabled }, r.ok ? 'ok' : r.error);
   sendJson(res, r.ok ? 200 : 400, r);
 });
@@ -3488,9 +5521,27 @@ route('POST', '/api/store/toggle', async (req, res) => {
 route('POST', '/api/store/download', async (req, res) => {
   const body = await readBody(req);
   if (!body.url) return sendJson(res, 400, { ok: false, error: '缺少下载地址' });
+  const actDl2 = activeServerOf(config);
+  if (!actDl2) return noInstancePlugin(res);
   let r;
   try {
-    r = await storeEngine().download(String(body.url), String(body.name || ''));
+    if (actDl2.remote) {
+      const u = new URL(String(body.url));
+      if (!/^https?:$/.test(u.protocol)) throw new Error('只支持 http / https 下载');
+      const base = path.basename(u.pathname) || '';
+      const hint = String(body.name || '');
+      if (!/\.(dll|zip)$/i.test(base) && !/\.(dll|zip)$/i.test(hint)) throw new Error('只接受 .dll 或 .zip 的下载地址');
+      const resp = await fetch(u, { signal: AbortSignal.timeout(30000) });
+      if (!resp.ok) throw new Error(`下载失败：HTTP ${resp.status}`);
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length > 20 * 1024 * 1024) throw new Error('文件超过 20 MB，拒绝落盘');
+      const up = await remoteUploadPlugin(actDl2, /\.(dll|zip)$/i.test(hint) ? hint : base, buf);
+      r = { ok: true, file: up.file, dir: up.dir, bytes: buf.length, note: '已装到远程机器，重启服务器后加载' };
+    } else {
+      const eng = storeEngine(); const prev = eng.pluginsDir;
+      eng.pluginsDir = localKindDir(actDl2, 'plugins') || prev;
+      try { r = await eng.download(String(body.url), String(body.name || '')); } finally { eng.pluginsDir = prev; }
+    }
   } catch (err) {
     r = { ok: false, error: '下载失败：' + err.message };
   }
@@ -3506,10 +5557,9 @@ route('POST', '/api/store/download', async (req, res) => {
  * 现在改成一个后台任务：立刻返回 jobId，前端轮询 /progress 画进度条，/cancel 能真掐断连接。
  */
 const dlJobs = new Map(); // id -> job
-let dlSeq = 0;
 
 function newDlJob(url, name) {
-  const id = 'dl' + Date.now().toString(36) + (++dlSeq).toString(36);
+  const id = newJobId('dl_');
   const ac = new AbortController();
   const job = {
     id,
@@ -3651,14 +5701,56 @@ route('POST', '/api/store/unpack-local', async (req, res) => {
 
 route('POST', '/api/store/install-staged', async (req, res) => {
   const body = await readBody(req);
-  const r = storeEngine().installStaged(String(body.token || ''), body.files);
+  const actIs = activeServerOf(config);
+  if (!actIs) return noInstancePlugin(res);
+  let r;
+  if (actIs.remote) {
+    try {
+      const eng = storeEngine();
+      const stage = eng.readStage(String(body.token || ''));
+      if (!stage) throw new Error('这次解压的临时文件过期了，重新解压一次');
+      const want = (Array.isArray(body.files) ? body.files : []).map(String);
+      if (!want.length) throw new Error('一个都没勾');
+      const added = []; const skipped = []; let dir = '';
+      for (const n of want) {
+        const hit = stage.files.find((f) => f.name === n);
+        if (!hit) { skipped.push(n); continue; }
+        const src = path.join(stage.dir, hit.name.replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '').slice(0, 120));
+        try {
+          const up = await remoteUploadPlugin(actIs, hit.name, fs.readFileSync(src));
+          dir = up.dir; added.push({ file: up.file, size: hit.size });
+        } catch (e) { skipped.push(`${n}（${e.message}）`); }
+      }
+      r = added.length
+        ? { ok: true, dir, added, skipped, note: `已装 ${added.length} 个到远程机器，重启服务器后才加载` }
+        : { ok: false, error: '一个都没装进去：' + skipped.join('、') };
+    } catch (e) { r = { ok: false, error: e.message }; }
+  } else {
+    const eng = storeEngine(); const prev = eng.pluginsDir;
+    eng.pluginsDir = localKindDir(actIs, 'plugins') || prev;
+    try { r = eng.installStaged(String(body.token || ''), body.files); } finally { eng.pluginsDir = prev; }
+  }
   audit(req, 'plugin.installStaged', { token: body.token, files: body.files }, r.ok ? 'ok' : r.error);
   sendJson(res, r.ok ? 200 : 400, r);
 });
 
 route('POST', '/api/store/install-dll', async (req, res) => {
   const body = await readBody(req);
-  const r = storeEngine().installLocalDll(String(body.path || ''));
+  const actId = activeServerOf(config);
+  if (!actId) return noInstancePlugin(res);
+  let r;
+  if (actId.remote) {
+    try {
+      const pth = String(body.path || '').trim();
+      if (!/\.dll$/i.test(pth)) throw new Error('请选择 .dll 文件');
+      const up = await remoteUploadPlugin(actId, path.basename(pth), fs.readFileSync(pth));
+      r = { ok: true, file: up.file, dir: up.dir, note: '已装到远程机器，重启服务器后加载' };
+    } catch (e) { r = { ok: false, error: e.message }; }
+  } else {
+    const eng = storeEngine(); const prev = eng.pluginsDir;
+    eng.pluginsDir = localKindDir(actId, 'plugins') || prev;
+    try { r = eng.installLocalDll(String(body.path || '')); } finally { eng.pluginsDir = prev; }
+  }
   audit(req, 'plugin.installDll', { path: body.path || '' }, r.ok ? 'ok' : r.error);
   sendJson(res, r.ok ? 200 : 400, r);
 });
@@ -3701,9 +5793,74 @@ route('GET', '/api/store/translate/stats', async (req, res) => {
   sendJson(res, 200, { ok: true, ...translatorEngine().stats() });
 });
 
-/* ---- 自动环境检测（打开面板自动体检） ---- */
+/* ---- 自动环境检测（打开面板自动体检） ----
+ * 智能化口径：
+ *  - 按机器探一次：SSH 状态、TShock 版本每台机器只探一次并复用到该机全部世界；
+ *    每个世界只发一次 REST 状态（不再顺带拉用户列表），同机多世界不再重复 SSH。
+ *  - 每项带 reason 码（机器可读），前端原样展示，方便定位与反馈。
+ *  - 暂停 / 故意停不计分：SSH 确认服务 inactive、本机进程没跑、或标了暂停/临时
+ *    的机器连不上，都记 skip 并排除出分数分母；systemd failed 才算故障。
+ *  - 整机连不上只在机器层记一项故障，该机世界记 skip，避免一台机器挂掉
+ *    按世界数重复扣分。
+ *  - 结果缓存 60 秒并带 deadline；?force=1 强制重探，并发请求合并成一次探测。 */
 
-route('GET', '/api/detect/auto', async (req, res) => {
+const DETECT_CACHE_TTL_MS = 60 * 1000;
+let detectCache = { at: 0, deadline: 0, fingerprint: '', data: null };
+let detectInflight = null;
+
+function detectFingerprint() {
+  const slice = {
+    servers: (config.servers || []).map((s) => [s.id, s.name, s.type, s.remote, s.remoteMachineId, s.machine, s.host, s.serverPort, s.port, s.restPort, !!s.token, s.dir, s.serviceName, s.controlNote, s.paused, s.intentionallyStopped, s.expectedRunning]),
+    machines: remoteMachines().map((m) => [m.id, m.name, m.host, m.port, m.user, m.startCmd, m.stopCmd, m.statusCmd, m.proxy, m.paused]),
+    tshock: [config.tshock && config.tshock.dir, config.tshock && config.tshock.restPort, config.tshock && config.tshock.serverPort, !!(config.tshock && config.tshock.token)],
+    paths: config.paths,
+    passwordLen: String(config.panelPassword || '').length,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(slice)).digest('hex');
+}
+
+/** 暂停/故意停的显式或文字信号：字段优先，其次备注/名字里的「暂停/临时」 */
+function detectPausedHint(sv, machine) {
+  if (!sv && !machine) return false;
+  if (sv && (sv.paused || sv.intentionallyStopped || sv.expectedRunning === false)) return true;
+  if (machine && machine.paused) return true;
+  const text = [sv && sv.controlNote, sv && sv.name, sv && sv.machine, machine && machine.name].filter(Boolean).join(' ');
+  return /暂停|临时|故意停|还没开启|未开启|paused|temporary/i.test(text);
+}
+
+/** 单个世界只探一次 REST 状态（自检不需要用户列表） */
+async function probeWorldForDetect(sv, stats) {
+  if (sv.type === 'vanilla') {
+    const running = await serverRunningNow(sv).catch(() => false);
+    return { state: running ? 'running' : 'stopped', reason: running ? 'ok' : 'intentionally_stopped', playercount: null, maxplayers: null };
+  }
+  const token = sv.token || (!sv.remote ? (config.tshock && config.tshock.token) || '' : '');
+  if (!token) {
+    // 没令牌探不了 REST；本机还能看进程/端口，远程只能报配置缺口
+    if (!sv.remote) {
+      const running = await serverRunningNow(sv).catch(() => false);
+      return { state: running ? 'running' : 'stopped', reason: running ? 'ok' : 'intentionally_stopped', playercount: null, maxplayers: null, noToken: true };
+    }
+    return { state: 'unknown', reason: 'no_rest_token', playercount: null, maxplayers: null, noToken: true };
+  }
+  const client = () => new TShockClient({ host: sv.host || '127.0.0.1', restPort: Number(sv.restPort || 7878), token, timeoutMs: sv.remote ? 6000 : 2500 });
+  stats.restProbes++;
+  const r = await client().call('/v2/server/status', { players: false }).catch(() => null);
+  if (r && r.ok && r.data) {
+    return { state: 'running', reason: 'ok', playercount: Number(r.data.playercount || 0), maxplayers: Number(r.data.maxplayers || 0) || null };
+  }
+  if (!sv.remote) {
+    // 本机能直接确认：进程/REST 端口都没在跑 = 故意停/未开启，不计分；
+    // 进程在跑但 REST 不通才是真故障。
+    const running = await serverRunningNow(sv).catch(() => false);
+    if (!running) return { state: 'stopped', reason: 'intentionally_stopped', playercount: null, maxplayers: null };
+  }
+  return { state: 'unreachable', reason: 'rest_unreachable', playercount: null, maxplayers: null };
+}
+
+async function runDetectAuto() {
+  const startedAt = Date.now();
+  const stats = { machines: 0, restProbes: 0, sshProbes: 0, versionProbes: 0, durationMs: 0 };
   let procStatus = null;
   try {
     procStatus = await proc.status(config.tshock.dir || '', {
@@ -3714,21 +5871,245 @@ route('GET', '/api/detect/auto', async (req, res) => {
   } catch {
     procStatus = null;
   }
-  let r;
-  try {
-    r = await detect.run({
-      config,
-      procStatus: async () => procStatus,
-      restProbe: async () => {
-        const rr = await callTs('/v2/server/status', { players: false });
-        return { ok: !!rr.ok, error: rr.error || '' };
-      }
-    });
-  } catch (err) {
-    return sendJson(res, 500, { ok: false, error: '检测失败：' + err.message });
+  const r = await detect.run({
+    config,
+    procStatus: async () => procStatus,
+    restProbe: async () => {
+      const rr = await callTs('/v2/server/status', { players: false });
+      return { ok: !!rr.ok, error: rr.error || '' };
+    }
+  });
+
+  const machines = allMachines();
+  const servers = config.servers || [];
+  const machineById = new Map(machines.map((m) => [m.id, m]));
+  const REASON_BY_KEY = {
+    dir: 'server_dir', cfg: 'tshock_config', 'rest-enable': 'rest_disabled', 'rest-port': 'rest_port_down',
+    proc: 'process_down', token: 'token_invalid', worlds: 'worlds_dir', plugins: 'plugins_dir',
+    players: 'players_dir', backup: 'backup_stale', dotnet: 'dotnet_runtime', password: 'panel_password',
+    lan: 'lan_address', 'panel-standalone': 'panel_standalone', 'servers-none': 'no_servers', 'scan-all': 'scan_error',
+  };
+  const panelKeys = new Set(['password', 'backup', 'panel-standalone', 'servers-none', 'scan-all']);
+  for (const it of r.items) {
+    it.reason = it.status === 'ok' ? 'ok' : it.status === 'skip' ? 'prerequisite_missing' : (REASON_BY_KEY[it.key] || it.key);
+    it.scored = it.status !== 'skip';
+    if (panelKeys.has(it.key)) { it.machineId = 'panel'; it.machine = '面板自身'; }
+    else { it.machineId = LOCAL_MACHINE_ID; it.machine = localMachineName(); }
   }
-  audit(req, 'detect.auto', { score: r.score, fail: r.counts.fail }, 'ok');
-  sendJson(res, 200, r);
+  if (!localWorlds().length) {
+    // 面板单独部署：本机没世界不是故障，去掉本机服务端那套检查，只留面板自身项
+    const localOnly = new Set(['dir', 'cfg', 'rest-enable', 'rest-port', 'proc', 'token', 'worlds', 'plugins', 'players', 'dotnet', 'lan']);
+    r.items = r.items.filter((it) => !localOnly.has(it.key));
+    r.items.unshift({ key: 'panel-standalone', label: '面板部署', status: 'ok', reason: 'panel_standalone', scored: true, machineId: 'panel', machine: '面板自身', detail: '面板单独部署（这台没有世界），下面逐台扫描远程云服务器' });
+  }
+
+  /* 按机器分组：每台机器的 SSH 状态与版本只探一次 */
+  const groups = new Map();
+  const groupOf = (sv) => {
+    const mid = machineIdOf(sv) || ('remote:' + String(sv.host || sv.machine || 'unknown'));
+    if (!groups.has(mid)) {
+      const m = machineById.get(mid) || null;
+      groups.set(mid, {
+        machineId: mid,
+        machine: String(sv.machine || (m ? m.name : (!sv.remote ? localMachineName() : '远程服务器'))),
+        local: mid === LOCAL_MACHINE_ID,
+        worlds: [],
+        version: '',
+        ssh: null, // { probed, ok, state } 整机只探一次
+      });
+    }
+    return groups.get(mid);
+  };
+  for (const sv of servers) groupOf(sv).worlds.push(sv);
+  // 没绑定世界的远程机器也成组，UI 里能看到它还没部署
+  for (const m of machines) {
+    if (!m.local && !groups.has(m.id)) {
+      groups.set(m.id, { machineId: m.id, machine: m.name || m.id, local: false, worlds: [], version: '', ssh: null });
+    }
+  }
+  stats.machines = groups.size;
+
+  const portSeen = new Map();
+  const groupResults = await Promise.all([...groups.values()].map(async (g) => {
+    const machine = machineById.get(g.machineId) || null;
+    const rawMachine = remoteMachines().find((m) => m.id === g.machineId) || null;
+    // 1) 每世界一次 REST 状态（同机并行）
+    const probes = await Promise.all(g.worlds.map((sv) => probeWorldForDetect(sv, stats).catch(() => ({ state: 'unreachable', reason: 'rest_unreachable', playercount: null, maxplayers: null }))));
+    // 同机有世界活着、个别探不通，多半是隧道偶发超时：只重试这几个；
+    // 整机都探不通就不再逐世界重试，下面 SSH 探一次整机定性。
+    if (probes.some((p) => p.state === 'running')) {
+      await Promise.all(g.worlds.map(async (sv, i) => {
+        if (sv.remote && probes[i].state === 'unreachable') {
+          probes[i] = await probeWorldForDetect(sv, stats).catch(() => probes[i]);
+        }
+      }));
+    }
+    // 2) 有世界探不通时，整机 SSH 只探一次来定性：inactive=故意停 / failed=故障 / 连不上=机器暂停或网络问题
+    const needSsh = g.worlds.some((sv, i) => sv.remote && probes[i].state === 'unreachable');
+    if (needSsh) {
+      const probeSv = g.worlds.find((sv) => { const ch = remoteChannelOf(sv); return ch && ch.commands.status; });
+      if (probeSv) {
+        stats.sshProbes++;
+        const res = await channelAction(probeSv, 'status').catch(() => null);
+        const out = String((res && res.state) || '').toLowerCase();
+        g.ssh = {
+          probed: true,
+          ok: !!(res && (out.includes('active') || out.includes('inactive') || out.includes('failed'))),
+          state: out.includes('failed') ? 'failed' : out.includes('inactive') ? 'inactive' : (out.includes('active') ? 'active' : 'unreachable'),
+        };
+      } else {
+        g.ssh = { probed: false, ok: false, state: 'no_channel' };
+      }
+    }
+    // 3) 版本每台只问一次：优先问正在跑的世界，问不到退到任一世界的库记录
+    const versionSv = g.worlds.find((sv, i) => sv.type !== 'vanilla' && probes[i].state === 'running')
+      || g.worlds.find((sv) => sv.type !== 'vanilla' && (sv.tshockVersion || sv.libraryId || (!sv.remote && sv.dir)));
+    if (versionSv) {
+      stats.versionProbes++;
+      g.version = await tshockVersionOf(versionSv).catch(() => '');
+    }
+    const allUnreachable = g.worlds.length > 0 && probes.every((p) => p.state === 'unreachable' || p.state === 'unknown');
+    const machinePaused = allUnreachable && g.worlds.every((sv) => detectPausedHint(sv, rawMachine || machine));
+    const items = [];
+    g.worlds.forEach((sv, i) => {
+      const ov = probes[i];
+      const port = sv.type === 'vanilla' ? Number(sv.port || 7778) : Number(sv.serverPort || 7777);
+      let state = ov.state;
+      let status; let reason;
+      const bits = [`端口 ${port}`];
+      if (state === 'running') {
+        status = 'ok'; reason = 'ok';
+        bits.push(`运行中${ov.playercount != null ? `，在线 ${ov.playercount}${ov.maxplayers ? '/' + ov.maxplayers : ''}` : ''}`);
+      } else if (state === 'stopped' || (state === 'unreachable' && g.ssh && g.ssh.state === 'inactive')) {
+        // 明确停着 = 故意停/未开启，不计分
+        state = 'stopped'; status = 'skip'; reason = 'intentionally_stopped';
+        bits.push('已停止（故意停/未开启，不计分）');
+      } else if (state === 'unreachable' && g.ssh && g.ssh.state === 'failed') {
+        status = 'fail'; reason = 'service_failed';
+        bits.push('服务启动失败（systemd failed），去看那台机器的日志');
+      } else if (state === 'unreachable' && g.ssh && g.ssh.state === 'active') {
+        status = 'warn'; reason = 'service_starting'; state = 'starting';
+        bits.push('服务在跑但 REST 还没通（启动中或令牌失效）');
+      } else if (machinePaused || (state === 'unreachable' && detectPausedHint(sv, rawMachine || machine))) {
+        status = 'skip'; reason = 'machine_paused'; state = 'paused';
+        bits.push('机器暂停/临时机没开（不计分），唤醒后会自动恢复检测');
+      } else if (state === 'unknown') {
+        status = 'warn'; reason = ov.reason || 'no_rest_token';
+        bits.push('没配 REST 令牌，探不到状态');
+      } else if (allUnreachable && g.worlds.length > 1) {
+        // 整机连不上只在机器层记一次故障（见下），世界层不重复扣分
+        status = 'skip'; reason = 'machine_unreachable';
+        bits.push('整机连不上，已在机器层记一项，不重复扣分');
+      } else {
+        status = 'fail'; reason = 'rest_unreachable';
+        bits.push('连不上（世界已停、REST 不通或机器没开）');
+      }
+      if (g.version) bits.push('TShock ' + g.version);
+      if (sv.type !== 'vanilla' && !sv.token && !( !sv.remote && config.tshock && config.tshock.token)) {
+        bits.push('没配 REST 令牌');
+        if (status === 'ok') { status = 'warn'; reason = 'no_rest_token'; }
+      }
+      if (sv.remote && !canRemoteControl(sv)) {
+        bits.push('没配远程启停通道');
+        if (status === 'ok') { status = 'warn'; reason = 'no_remote_control'; }
+      }
+      if (!sv.remote && sv.dir && !fs.existsSync(sv.dir)) {
+        bits.push('服务端目录不存在：' + sv.dir);
+        status = 'fail'; reason = 'server_dir_missing';
+      }
+      const pk = g.machineId + ':' + port;
+      if (portSeen.has(pk)) {
+        bits.push(`与「${portSeen.get(pk)}」同机端口冲突`);
+        status = 'fail'; reason = 'port_conflict';
+      } else portSeen.set(pk, sv.name || sv.id);
+      items.push({ key: 'server:' + sv.id, label: sv.name || sv.id, status, reason, scored: status !== 'skip', detail: bits.join(' · '), machine: g.machine, machineId: g.machineId, state });
+    });
+    // 整机连不上（多世界）：机器层只记一项故障；暂停机不记
+    if (allUnreachable && g.worlds.length > 1 && !machinePaused && !(g.ssh && (g.ssh.state === 'inactive' || g.ssh.state === 'failed' || g.ssh.state === 'active'))) {
+      items.unshift({ key: 'machine:' + g.machineId, label: g.machine, status: 'fail', reason: 'machine_unreachable', scored: true, detail: `整机连不上（${g.worlds.length} 个世界都探不到，只记这一项）：机器没开、网络不通或 SSH/REST 通道断了`, machine: g.machine, machineId: g.machineId, state: 'unreachable' });
+    }
+    if (!g.local && !g.worlds.length) {
+      items.push({ key: 'machine:' + g.machineId, label: g.machine, status: 'warn', reason: 'machine_no_worlds', scored: true, detail: '这台云服务器还没绑定/部署世界，去设置 → 远程机器一键部署', machine: g.machine, machineId: g.machineId });
+    }
+    return { group: g, items };
+  }));
+
+  for (const { items } of groupResults) r.items.push(...items);
+  if (!servers.length) {
+    r.items.push({ key: 'servers-none', label: '全部服务器', status: 'warn', reason: 'no_servers', scored: true, machineId: 'panel', machine: '面板自身', detail: '还没有任何世界：面板这台有服务端就添加已有服务器，单独部署就添加远程云服务器一键部署' });
+  }
+  /* 本机世界全是故意停时，本机那套「进程没跑/REST 没通」不重复扣分 */
+  const localItems = r.items.filter((it) => it.machineId === LOCAL_MACHINE_ID && it.key.startsWith('server:'));
+  if (localItems.length && localItems.every((it) => it.status === 'skip')) {
+    for (const it of r.items) {
+      if (it.machineId === LOCAL_MACHINE_ID && ['proc', 'rest-port', 'token'].includes(it.key) && it.status !== 'ok') {
+        it.status = 'skip'; it.reason = 'intentionally_stopped'; it.scored = false;
+        it.detail += '（本机世界故意停着，不计分）';
+      }
+    }
+  }
+
+  r.machines = machines.map((m) => ({ id: m.id, name: m.name, local: !!m.local, worlds: (m.worlds || []).length }));
+  r.serverCount = servers.length;
+  const counts = { ok: 0, warn: 0, fail: 0, skip: 0 };
+  for (const it of r.items) counts[it.status] = (counts[it.status] || 0) + 1;
+  r.counts = counts;
+  r.excluded = counts.skip;
+  const total = counts.ok + counts.warn + counts.fail;
+  r.score = total ? Math.round(((counts.ok + counts.warn * 0.5) / total) * 100) : 100;
+  /* 按机器分组汇总给 UI：面板自身一组，每台机器一组 */
+  const groupOrder = ['panel', ...[...groups.keys()]];
+  r.groups = groupOrder.map((mid) => {
+    const its = r.items.filter((it) => it.machineId === mid);
+    if (!its.length) return null;
+    const g = groups.get(mid);
+    const c = { ok: 0, warn: 0, fail: 0, skip: 0 };
+    for (const it of its) c[it.status] = (c[it.status] || 0) + 1;
+    const t = c.ok + c.warn + c.fail;
+    return {
+      machineId: mid,
+      machine: mid === 'panel' ? '面板自身' : (g ? g.machine : mid),
+      local: mid === LOCAL_MACHINE_ID,
+      worlds: g ? g.worlds.length : 0,
+      version: g ? g.version : '',
+      sshProbed: !!(g && g.ssh && g.ssh.probed),
+      counts: c,
+      score: t ? Math.round(((c.ok + c.warn * 0.5) / t) * 100) : null,
+    };
+  }).filter(Boolean);
+  stats.durationMs = Date.now() - startedAt;
+  r.probe = stats;
+  r.at = Date.now();
+  r.deadline = r.at + DETECT_CACHE_TTL_MS;
+  r.cache = { hit: false, ttlMs: DETECT_CACHE_TTL_MS, at: r.at, deadline: r.deadline };
+  return r;
+}
+
+route('GET', '/api/detect/auto', async (req, res, url) => {
+  const force = !!(url && (url.searchParams.get('force') || url.searchParams.get('fresh')));
+  const now = Date.now();
+  const fingerprint = detectFingerprint();
+  if (!force && detectCache.data && detectCache.fingerprint === fingerprint && now < detectCache.deadline) {
+    const hit = JSON.parse(JSON.stringify(detectCache.data));
+    hit.cache = { hit: true, ttlMs: DETECT_CACHE_TTL_MS, at: detectCache.at, deadline: detectCache.deadline };
+    hit.deadline = detectCache.deadline;
+    return sendJson(res, 200, hit);
+  }
+  try {
+    if (!detectInflight) {
+      detectInflight = runDetectAuto()
+        .then((data) => {
+          detectCache = { at: data.at, deadline: data.deadline, fingerprint, data };
+          return data;
+        })
+        .finally(() => { detectInflight = null; });
+    }
+    const r = await detectInflight;
+    audit(req, 'detect.auto', { score: r.score, fail: r.counts.fail, skip: r.counts.skip, servers: r.serverCount || 0, sshProbes: r.probe.sshProbes, durationMs: r.probe.durationMs }, 'ok');
+    sendJson(res, 200, r);
+  } catch (err) {
+    sendJson(res, 500, { ok: false, error: '检测失败：' + err.message });
+  }
 });
 
 /* ---- 定时自动备份（世界 + 角色，只保留最近 N 份） ---- */
@@ -3849,6 +6230,11 @@ route('GET', '/api/autorestart', async (req, res) => {
     count: Number(st.count || 0),
     lastSkip: st.lastSkip || '',
     lastSkipAt: Number(st.lastSkipAt || 0),
+    instances: (config.servers || []).filter((sv) => sv.type !== 'vanilla').map((sv) => {
+      const rec = (st.instances && st.instances[sv.id]) || {};
+      const disabled = Array.isArray((config.autoRestart || {}).disabledIds) && config.autoRestart.disabledIds.includes(sv.id);
+      return { id: sv.id, name: sv.name || sv.id, machine: instanceSource(sv).machine, remote: !!sv.remote, disabled, nextDue: disabled ? 0 : Number(rec.nextDue || 0), lastRestart: Number(rec.lastRestart || 0), lastSkip: rec.lastSkip || '', lastSkipAt: Number(rec.lastSkipAt || 0) };
+    }),
   });
 });
 
@@ -3860,6 +6246,12 @@ route('POST', '/api/autorestart', async (req, res) => {
     config.autoRestart.everyHours = Math.min(168, Math.max(1, Number(body.everyHours) || 6));
   }
   if (typeof body.idleOnly === 'boolean') config.autoRestart.idleOnly = body.idleOnly;
+  if (Array.isArray(body.disabledIds)) config.autoRestart.disabledIds = body.disabledIds.map(String).filter((id) => (config.servers || []).some((sv) => sv.id === id));
+  if (body.toggleInstanceId) {
+    const cur = new Set(Array.isArray(config.autoRestart.disabledIds) ? config.autoRestart.disabledIds : []);
+    if (body.instanceDisabled) cur.add(String(body.toggleInstanceId)); else cur.delete(String(body.toggleInstanceId));
+    config.autoRestart.disabledIds = [...cur];
+  }
   saveConfig();
   if (body.runNow) {
     const r = await runAutoRestart(true);
@@ -4115,6 +6507,9 @@ route('POST', '/api/vanilla/start', async (req, res) => {
   if (vanilla.buildingWorld()) {
     return sendJson(res, 409, { ok: false, error: '正在建世界，等它跑完再启动（下面输出里有进度）' });
   }
+  if (vanilla.status({}).running || await vanilla.adoptIfRunning(config.vanilla.exe).catch(() => false)) {
+    return sendJson(res, 409, { ok: false, error: '原版服已经在运行了，别重复开启（防双开）' });
+  }
   try {
     const r = vanilla.start({ dir, exe: config.vanilla.exe, configFile: vanillaConfPath(), dataDir: vanillaDataDir(), worldsDir: vanillaWorldsDir() });
     config.vanilla.dir = dir;
@@ -4244,7 +6639,7 @@ route('POST', '/api/vanilla/world/use', async (req, res) => {
   if (!/^[^\\/:*?"<>|]+\.wld$/i.test(name)) return sendJson(res, 400, { ok: false, error: '世界文件名不合法' });
   const full = path.join(vanillaWorldsDir(), name);
   if (!fs.existsSync(full)) return sendJson(res, 404, { ok: false, error: '文件不存在：' + name });
-  if (vanilla.alive()) return sendJson(res, 409, { ok: false, error: '原版服正在跑，先点「停止」再换世界（换的是启动配置，要重启才生效）' });
+  if (vanilla.status({}).running || await vanilla.adoptIfRunning(config.vanilla.exe).catch(() => false)) return sendJson(res, 409, { ok: false, error: '原版服正在跑，先点「停止」再换世界（换的是启动配置，要重启才生效）' });
   const f = patchVanillaConfig({ world: full, worldname: name.replace(/\.wld$/i, ''), worldpath: vanillaWorldsDir() });
   audit(req, 'vanilla.world.use', { name }, 'ok');
   sendJson(res, 200, { ok: true, config: f, note: `已把 serverconfig 指向 ${name}，点「启动」就进这个世界` });
@@ -4257,9 +6652,9 @@ route('POST', '/api/vanilla/world/delete', async (req, res) => {
   if (vanillaCurrentWorld().toLowerCase() === name.toLowerCase()) {
     return sendJson(res, 409, { ok: false, error: `${name} 现在是 serverconfig 指向的世界，先在列表里把别的世界「设为默认」再来删` });
   }
-  if (vanilla.alive()) {
+  if (vanilla.status({}).running || vanilla.buildingWorld() || await vanilla.adoptIfRunning(config.vanilla.exe).catch(() => false)) {
     const st = vanilla.status({});
-    return sendJson(res, 409, { ok: false, error: st.building ? '正在建世界，等它跑完再删' : '原版服正在跑，先停止再删（否则关服时又会写回来）' });
+    return sendJson(res, 409, { ok: false, error: st.building ? '正在建世界，等它跑完再删' : '原版服正在跑（包括面板外拉起的），先停止再删（否则关服时又会写回来）' });
   }
   const dir = vanillaWorldsDir();
   const dstamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -4577,7 +6972,13 @@ async function procStatusNow() {
 async function stopServerProc(force) {
   const s = activeServerOf(config);
   if (!s) return { ok: false, error: '面板里没有服务器' };
-  const r = await stopInstance(s, !!force);
+  if (s.remote) return { ok: false, error: '这台是远程世界，请用总览卡片上的停止按钮' };
+  const r = await withInstanceLock(s, async () => {
+    const prep = await prepareStop(s, 'stop', true);
+    if (!prep.ok) return prep;
+    if (prep.alreadyStopped) return { ok: true, data: { via: 'none' } };
+    return stopInstance(s, !!force);
+  });
   return Object.assign({ ok: r.ok, via: (r.data && r.data.via) || '' }, r.ok ? {} : { error: r.error });
 }
 
@@ -4646,8 +7047,8 @@ function agentTools() {
       },
     },
     {
-      name: 'server_command',
-      level: 'write',
+ name: 'server_command',
+ level: 'danger', // 任意 REST 命令等同控制台全权，confirm 档必须先经用户确认
       desc: '用 TShock REST 执行一条服务器命令（不用带斜杠也行），比如 time noon、invade goblins、give 玩家 4956 20',
       args: { command: '命令原文，如 "time noon" 或 "/time noon"' },
       run: async (a) => {
@@ -4661,8 +7062,8 @@ function agentTools() {
       },
     },
     {
-      name: 'server_input',
-      level: 'write',
+ name: 'server_input',
+ level: 'danger', // 直写 stdin 同样是全权通道，confirm 档必须先经用户确认
       desc: '直接往服务器进程的 stdin 敲一行（REST 没令牌时用这个；也能替它回答启动菜单）',
       args: { line: '要输入的一行文本，命令带斜杠' },
       run: async (a) => {
@@ -4751,28 +7152,13 @@ function agentTools() {
       run: async (a) => {
         const dir = dirOf();
         if (!dir) return { ok: false, error: '还没设置服务器目录' };
-        const st = await procStatusNow();
-        if (st.running) return { ok: false, error: '服务器已经在跑了，别重复开（会抢 7777）' };
-        const worlds = st.worldList || [];
-        let world = String(a.world || '').replace(/\.wld$/i, '').trim();
-        if (!world) {
-          if (!worlds.length) return { ok: false, error: 'Worlds 里没有存档，得先用 world_create 建一个' };
-          if (worlds.length > 1) return { ok: false, error: '有多个世界，得指定一个：' + worlds.map((w) => w.name).join('、') };
-          world = worlds[0].name;
-        }
         const act = activeServerOf(config);
-        const wdir = instanceWorldsDir(act) || worldsDirOf();
-        const r = proc.launch(dir, {
-          port: Number(config.tshock.serverPort || 7777),
-          maxPlayers: 8,
-          worldPath: wdir,
-          worldsDir: wdir,
-          savedir: path.dirname(wdir),
-          world,
-          debug: false,
-        });
+        if (!act || act.remote) return { ok: false, error: '当前世界不在本机，AI 开服只管本机世界' };
+        const world = String(a.world || '').replace(/\.wld$/i, '').trim();
+        const r = await withInstanceLock(act, () => startLocalInstance(act, { dir, world, maxPlayers: 8 }));
+        if (!r.ok) return r;
         [8000, 18000, 32000, 50000].forEach((ms) => setTimeout(() => autoRefreshToken().catch(() => {}), ms));
-        return { ok: true, note: '已启动（PID ' + r.pid + '），世界 ' + world + '，等它载完 7878 就能连', pid: r.pid };
+        return { ok: true, note: r.via === 'systemd' ? `已用 systemctl 启动 ${r.unit}` : `已启动（PID ${r.pid}），世界文件 ${r.worldFile}，等它载完 REST 就能连`, pid: r.pid || 0 };
       },
     },
     {
@@ -4801,24 +7187,15 @@ function agentTools() {
       run: async (a) => {
         const dir = dirOf();
         if (!dir) return { ok: false, error: '还没设置服务器目录' };
-        const st = await procStatusNow();
-        if (st.running) return { ok: false, error: '服务器在跑，先 server_stop 再建世界' };
         const name = String(a.name || 'Terraria').replace(/[\\/:*?"<>|]/g, '').trim() || 'Terraria';
         const act = activeServerOf(config);
-        const wdir = instanceWorldsDir(act) || worldsDirOf();
-        const r = proc.launch(dir, {
-          port: Number(config.tshock.serverPort || 7777),
-          maxPlayers: 8,
-          worldPath: wdir,
-          worldsDir: wdir,
-          savedir: path.dirname(wdir),
-          createWorld: true,
-          size: Number(a.size || 2),
-          diff: Number(a.difficulty || 1),
-          evil: Number(a.evil || 2),
-          name,
+        if (!act || act.remote) return { ok: false, error: '当前世界不在本机，AI 建世界只管本机' };
+        const r = await withInstanceLock(act, () => startLocalInstance(act, {
+          dir, createWorld: true, maxPlayers: 8, name,
+          size: Number(a.size || 2), diff: Number(a.difficulty || 1), evil: Number(a.evil || 2),
           seed: a.seed ? String(a.seed) : '',
-        });
+        }));
+        if (!r.ok) return r;
         [8000, 18000, 32000, 50000].forEach((ms) => setTimeout(() => autoRefreshToken().catch(() => {}), ms));
         return { ok: true, note: '开始生成世界「' + name + '」（PID ' + r.pid + '），进度在 server_log 里看', pid: r.pid };
       },
@@ -5008,13 +7385,15 @@ function agentTools() {
       args: { key: '配置点路径，可空' },
       run: async (a) => {
         const key = String(a.key || '').trim();
+        // 递归打码：任何层级的 password/token/secret/apiKey/dsn 都不给模型看原文
+        const SECRET_KEY = /(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|dsn|credential)/i;
         const mask = (o) => {
+          if (Array.isArray(o)) return o.map(mask);
           if (!o || typeof o !== 'object') return o;
-          const c = JSON.parse(JSON.stringify(o));
-          if (c.apiKey) c.apiKey = '***' + String(c.apiKey).slice(-4);
-          if (c.tshock && c.tshock.token) c.tshock.token = '***';
-          if (c.tshock && c.tshock.secret) c.tshock.secret = '***';
-          if (c.panelPassword) c.panelPassword = '***';
+          const c = {};
+          for (const [k, v] of Object.entries(o)) {
+            c[k] = SECRET_KEY.test(k) && v ? '***' : mask(v);
+          }
           return c;
         };
         if (!key) return { ok: true, note: '面板配置概览', config: mask(config) };
@@ -5023,7 +7402,8 @@ function agentTools() {
           if (cur == null || typeof cur !== 'object') return { ok: false, error: '没有这个配置项：' + key };
           cur = cur[seg];
         }
-        return { ok: true, note: key + ' = ' + JSON.stringify(cur), key, value: cur };
+        const shown = mask(cur);
+        return { ok: true, note: key + ' = ' + JSON.stringify(shown), key, value: shown };
       },
     },
     {
@@ -5033,10 +7413,14 @@ function agentTools() {
       args: { key: '点路径，如 ai.permission', value: '新值（字符串/数字/布尔）' },
       run: async (a) => {
         const key = String(a.key || '').trim();
-        const allow = /^(panelPort|panelHost|pollMs|panelPassword|autoBackup\.(enabled|everyHours|keep)|ai\.(enabled|protocol|baseUrl|apiKey|model|temperature|timeoutMs|permission|maxSteps|autoBest|autoBestEveryMin)|tshock\.(dir|host|restPort|serverPort))$/;
+        const allow = /^(panelPort|panelHost|pollMs|autoBackup\.(enabled|everyHours|keep)|ai\.(enabled|protocol|baseUrl|apiKey|model|temperature|timeoutMs|permission|maxSteps|autoBest|autoBestEveryMin)|tshock\.(dir|host|restPort|serverPort))$/;
         if (!allow.test(key)) return { ok: false, error: '这个配置项不在白名单里：' + key };
         // 可见范围只能由用户在设置页改，AI 不能给自己扩权
         if (key === 'ai.toolScope') return { ok: false, error: 'AI 不能改自己的可见范围，这个得用户在设置页改' };
+        // 面板密码不在 AI 白名单里：改密走设置页并验当前密码，AI 不能替用户换锁
+        if (key === 'panelHost' && !['127.0.0.1', 'localhost', '::1', '0.0.0.0', '::'].includes(String(a.value || ''))) {
+          return { ok: false, error: 'panelHost 只能是 127.0.0.1 或 0.0.0.0' };
+        }
         const segs = key.split('.');
         let cur = config;
         for (let i = 0; i < segs.length - 1; i++) {
@@ -5049,7 +7433,7 @@ function agentTools() {
         cur[segs[segs.length - 1]] = v;
         saveConfig();
         if (key.startsWith('ai.')) aiClient.set(config.ai);
-        return { ok: true, note: key + ' 已改成 ' + JSON.stringify(v) + (/(panelHost|panelPort|panelPassword)/.test(key) ? '（这项要重启面板才生效）' : '') };
+        return { ok: true, note: key + ' 已改成 ' + (/(password|apiKey)/i.test(key) ? '***' : JSON.stringify(v)) + (/(panelHost|panelPort)/.test(key) ? '（这项要重启面板才生效）' : '') };
       },
     },
     {
@@ -5708,6 +8092,27 @@ route('POST', '/api/ai/config', async (req, res) => {
   sendJson(res, 200, Object.assign({ ok: true, enabled: !!config.ai.enabled, note: '已保存' }, aiClient.status()));
 });
 
+route('POST', '/api/ai/nl2cmd', async (req, res) => {
+  const b = await readBody(req);
+  const text = String(b.text || '').trim().slice(0, 500);
+  if (!text) return sendJson(res, 400, { ok: false, error: '说点什么，例如「把时间调到晚上」' });
+  const ai = config.ai || {};
+  if (!ai.enabled || !ai.baseUrl || !ai.model) return sendJson(res, 400, { ok: false, error: 'AI 还没配置或开关没开，去设置里配 baseURL 和模型' });
+  const r = await aiLib.chatOnce(
+    { baseUrl: ai.baseUrl, apiKey: ai.apiKey || '', model: ai.model, protocol: aiLib.normProtocol(ai.protocol), temperature: 0, timeoutMs: Number(ai.timeoutMs || 60000) },
+    [
+      { role: 'system', content: '你是 Terraria TShock 服务器命令翻译器。把用户的话翻成 TShock 游戏内命令，每行一条，以 / 开头，不要解释。做不到就只回复一行：无法翻译' },
+      { role: 'user', content: text },
+    ],
+    { maxTokens: 300, temperature: 0 }
+  );
+  if (!r.ok) return sendJson(res, 502, { ok: false, error: r.error });
+  const commands = String(r.content || '').split(/\n+/).map((x) => x.trim().replace(/^`+|`+$/g, '')).filter((x) => x.startsWith('/')).slice(0, 10);
+  if (!commands.length) return sendJson(res, 200, { ok: false, error: '没翻出命令，换个说法试试，例如「把时间调到晚上」' });
+  const dangerous = commands.some((c) => /^\/(ban|kick|butcher|kill|stop|exit|reload|user|group|world)/i.test(c));
+  audit(req, 'ai.nl2cmd', { text, commands }, 'ok');
+  sendJson(res, 200, { ok: true, commands, dangerous });
+});
 route('POST', '/api/ai/test', async (req, res) => {
   const b = await readBody(req);
   const savedBase = String(config.ai.baseUrl || '').trim().replace(/\/+$/, '');
@@ -6141,12 +8546,44 @@ function netTargets(id) {
   return out;
 }
 
+function netTargetMeta(id) {
+  const list = config.servers || [];
+  const s = list.find((x) => x.id === (id || config.activeServer)) || list.find((x) => x.type === 'tshock') || null;
+  const panelLocalOnly = ['127.0.0.1', 'localhost', '::1'].includes(String(config.panelHost || '127.0.0.1'));
+  if (!s) return { id: '', name: '', machine: '本机', remote: false, panelLocalOnly, publicHost: '', publicPort: 0, publicIp: '' };
+  return {
+    id: s.id, name: s.name || s.id,
+    machine: String(s.machine || (machineOf(s) ? machineOf(s).name || machineOf(s).id : (s.remote ? '远程服务器' : '本机'))),
+    remote: !!s.remote, panelLocalOnly,
+    publicHost: String(s.publicHost || ''), publicPort: Number(s.publicPort || 0), publicIp: String(s.publicIp || '')
+  };
+}
+
 route('GET', '/api/net/check', async (req, res, url) => {
   const q = (url && url.searchParams) || new URLSearchParams();
   const id = q.get('id') || '';
   const withIp = q.get('ip') !== '0';
   try {
-    const data = await online.check(netTargets(id), { withIp });
+    const target = netTargetMeta(id);
+    if (target.remote) {
+      // 远程世界：面板看不到那台的防火墙，也不许去 connect 游戏端口（半开连接会废掉泰拉瑞亚服务端）。
+      // 只用 REST/状态通道确认世界在不在跑，并给出朋友要填的公网地址（如有登记）。
+      const list = config.servers || [];
+      const s = list.find((x) => x.id === target.id);
+      const running = s ? await serverRunningNow(s).catch(() => false) : false;
+      const gamePort = target.publicPort || Number((s && s.serverPort) || 7777);
+      const data = {
+        target, remote: true, running,
+        ports: [{ kind: 'game', label: target.name, port: gamePort, listening: running, firewall: { allowed: null } }],
+        publicIp: target.publicIp, cloud: {}, manual: [],
+        todo: [running
+          ? { level: 'ok', text: '世界在运行。朋友填上面的地址进；连不上再查那台机器的防火墙/安全组', action: '', ports: [] }
+          : { level: 'info', text: '世界没在运行，先开启这个世界', action: '', ports: [] }]
+      };
+      return sendJson(res, 200, { ok: true, data });
+    }
+    const data = await online.check(netTargets(id), { withIp, panelLocalOnly: target.panelLocalOnly });
+    data.target = target;
     // 顺手把内网地址也带上：界面上「填给朋友」要用
     const lan = netlan.collect({
       gamePort: (data.ports.find((p) => p.kind === 'game') || {}).port || Number(config.tshock.serverPort || 7777),
@@ -6633,7 +9070,9 @@ if source_db and os.path.exists(source_db):
             except Exception:
                 pass
             if not dst.execute("SELECT 1 FROM GroupList WHERE GroupName='owner'").fetchone():
-                dst.execute("INSERT INTO GroupList (GroupName, Parent, Commands, ChatColor, Prefix, Suffix) VALUES ('owner', '', '', '255,070,070', '[腐竹] ', '')")
+                dst.execute("INSERT INTO GroupList (GroupName, Parent, Commands, ChatColor, Prefix, Suffix) VALUES ('owner', 'superadmin', '*', '255,070,070', '[腐竹] ', '')")
+            else:
+                dst.execute("UPDATE GroupList SET Parent='superadmin', Commands='*' WHERE GroupName='owner'")
             now = time.strftime("%Y-%m-%d %H:%M:%S")
             dst.execute("INSERT INTO Users (Username, Password, UUID, Usergroup, Registered, LastAccessed, KnownIPs) VALUES (?, ?, '', 'owner', ?, ?, '')",
                         (username, h, now, now))
@@ -6793,6 +9232,38 @@ route('POST', '/api/settings/paths', async (req, res) => {
   sendJson(res, 200, { ok: true, rootDir: config.rootDir, paths: config.paths, defaultPaths: defaults });
 });
 
+/* 每台远程云服务器自己的目录：根目录/世界/人物/插件都是那台机器上的路径，
+   与本机 rootDir/paths 分开存；保存后同步到绑定这台机器的每个世界
+   （remoteRootDir/remoteWorldsDir 等），地图管理/文件读写/建世界都按这个找。 */
+route('POST', '/api/settings/machine-paths', async (req, res) => {
+  const body = await readBody(req);
+  if (String(body.machineId || '') === LOCAL_MACHINE_ID) return sendJson(res, 400, { ok: false, error: '本机目录在上面「本机」一组里改' });
+  const m = remoteMachines().find((x) => x.id === String(body.machineId || ''));
+  if (!m) return sendJson(res, 404, { ok: false, error: '没有这台云服务器，先去「远程机器」里添加' });
+  const fields = { rootDir: '服务器根目录', worldsDir: '世界存档目录', playersDir: '人物存档目录', pluginsDir: '插件目录' };
+  for (const [key, label] of Object.entries(fields)) {
+    if (body[key] === undefined) continue;
+    const raw = String(body[key]).trim().slice(0, 500);
+    // 路径之后会进 SSH 命令（已 shellQuote），这里再挡一层命令注入字符
+    if (/[\u0000-\u001f\u007f`$;|&<>]/.test(raw) || raw.includes('$(')) {
+      return sendJson(res, 400, { ok: false, error: `${label}里有不能用的字符（反引号、$、;、|、&、<、>），填那台机器上的普通路径就行` });
+    }
+    m[key] = raw;
+  }
+  let bound = 0;
+  for (const sv of config.servers || []) {
+    if (sv.remoteMachineId !== m.id) continue;
+    bound++;
+    sv.remoteRootDir = m.rootDir || '';
+    sv.remoteWorldsDir = m.worldsDir || '';
+    sv.remotePlayersDir = m.playersDir || '';
+    sv.remotePluginsDir = m.pluginsDir || '';
+  }
+  saveConfig();
+  audit(req, 'settings.machinePaths', { machineId: m.id, name: m.name, rootDir: m.rootDir, worldsDir: m.worldsDir, playersDir: m.playersDir, pluginsDir: m.pluginsDir, bound }, 'ok');
+  sendJson(res, 200, { ok: true, machine: publicMachine(m), bound });
+});
+
 route('GET', '/api/audit', async (req, res, url) => {
   const limit = Number(url.searchParams.get('limit')) || 200;
   sendJson(res, 200, { ok: true, logs: readAudit(Math.min(limit, 1000)) });
@@ -6818,6 +9289,8 @@ function serveStatic(req, res, pathname) {
   let rel;
   try { rel = decodeURIComponent(pathname); } catch { res.writeHead(400); return res.end('bad request'); }
   if (rel === '/' || rel === '') rel = '/index.html';
+  // 安全：备份/隐藏文件不对外（public 里散落的 .bak 曾可公网下载）
+  if (/(^|\/)\./.test(rel) || /\.bak($|[-.])/i.test(rel)) { res.writeHead(404); return res.end('not found'); }
   const full = path.join(PUBLIC_DIR, path.normalize(rel));
   if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + path.sep)) {
     res.writeHead(403);
@@ -6894,8 +9367,14 @@ const server = http.createServer(async (req, res) => {
 
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  if (!pathname.startsWith('/api/')) {
+ res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+ if (pathname === '/healthz') {
+   if (req.method!== 'GET' && req.method!== 'HEAD') { res.writeHead(405); return res.end();}
+   const body = JSON.stringify({ ok: true, service: 'tshock-server-console', version: VERSION, uptimeSec: Math.floor(process.uptime())});
+   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'});
+   return res.end(req.method === 'HEAD'? undefined: body);
+ }
+if (!pathname.startsWith('/api/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405);
       return res.end();
@@ -6903,40 +9382,54 @@ const server = http.createServer(async (req, res) => {
     return serveStatic(req, res, pathname);
   }
 
-  // CSRF：写请求带 Origin 且与 Host 不一致直接拒（同源请求 Origin 必然一致）
-  if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers.origin) {
-    let originHost = '';
-    try { originHost = new URL(req.headers.origin).host; } catch { originHost = 'invalid'; }
-    if (originHost !== req.headers.host) {
+  // CSRF / DNS rebinding：写请求三道校验
+  // 1) Origin（或 Referer）与 Host 不一致拒；2) Sec-Fetch-Site 跨站/同站（子域）拒；
+  // 3) Host 白名单（攻击者域名解析到本机时前两道都看不出来，只有 Host 能分辨）
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const originLike = req.headers.origin || req.headers.referer || '';
+    if (originLike) {
+      let originHost = '';
+      try { originHost = new URL(originLike).host; } catch { originHost = 'invalid'; }
+      if (originHost !== req.headers.host) {
+        return sendJson(res, 403, { ok: false, error: '跨站请求已被拒绝' });
+      }
+    }
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite === 'cross-site' || secFetchSite === 'same-site') {
       return sendJson(res, 403, { ok: false, error: '跨站请求已被拒绝' });
+    }
+    if (!writeHostAllowed(req)) {
+      return sendJson(res, 403, { ok: false, error: '这个域名不在面板的 Host 白名单里。把域名填进 config.json 的 allowedHosts（或 publicHost），或用 127.0.0.1 打开面板。' });
     }
   }
   const handler = routes.find((r) => r.method === req.method && r.pathname === pathname);
-  if (!handler) return sendJson(res, 404, { ok: false, error: `接口不存在: ${pathname}` });
+  if (!handler) return sendJson(res, 404, { ok: false, error: '接口不存在' });
+  // 未登录限流（含 /api/info 等公开接口；登录有自己的锁定+在途计数，不重复计）
+  if (pathname !== '/api/login' && passwordOnFor(req) && !getSession(req) && guestRateLimited(req)) {
+    return sendJson(res, 429, { ok: false, error: '请求太频繁，稍等一下再试', needLogin: true, guest: true });
+  }
 
   /* 参观模式（没登录只读）：没输密码也能把各个页面先看看，但只能看，改不了。
-     只读接口（GET/HEAD）放行，敏感只读接口（GUEST_DENY）和所有写接口一律 401 needLogin，
+     只读接口（GET/HEAD）放行，不在参观白名单（GUEST_ALLOW）的只读接口和所有写接口一律 401 needLogin，
      让前端提示「先登录」；登录后拿到会话就照常走。 */
-  if (handler.auth && passwordOn() && !getSession(req)) {
+  if (handler.auth && passwordOnFor(req) && !getSession(req)) {
     const isRead = req.method === 'GET' || req.method === 'HEAD';
-    // 参观模式：真实数据接口回演示数据，界面能看、真数据不外露
-    if (isRead) {
+    // 参观模式白名单（默认全拒）：只有白名单内的只读接口回演示数据；
+    // 白名单里没有演示数据的也一律 401，绝不落到真实 handler（新增接口默认参观不可见）。
+    // /api/backups/files、/api/remote-machines/deploy/status 这类真实接口不在白名单，未登录直接 401。
+    if (isRead && GUEST_ALLOW.has(pathname) && url.searchParams.get('force') !== '1') {
       const demoData = guestDemo(pathname, url);
       if (demoData) return sendJson(res, 200, demoData);
     }
-    // force=1 会触发对外请求/刷缓存，参观模式不许
-    const forceGuest = isRead && url.searchParams.get('force') === '1' && (pathname === '/api/store' || pathname === '/api/update/check');
-    if (forceGuest || !(isRead && !GUEST_DENY.has(pathname))) {
-      audit(req, 'guest.block', { method: req.method, path: pathname }, 'needLogin');
-      return sendJson(res, 401, {
-        ok: false,
-        error: isRead
-          ? '这个页面要登录后才能看。点右上角「登录」输入面板密码。'
-          : '参观模式只能看，不能改。先点右上角「登录」输入面板密码。',
-        needLogin: true,
-        guest: true
-      });
-    }
+    audit(req, 'guest.block', { method: req.method, path: pathname }, 'needLogin');
+    return sendJson(res, 401, {
+      ok: false,
+      error: isRead
+        ? '这个页面要登录后才能看。点右上角「登录」输入面板密码。'
+        : '参观模式只能看，不能改。先点右上角「登录」输入面板密码。',
+      needLogin: true,
+      guest: true
+    });
   }
 
   // 首次使用还没设置自己的密码：登录后只放行改密码/看信息/退出，设完才能用其他功能。
@@ -6958,7 +9451,10 @@ const server = http.createServer(async (req, res) => {
   try {
     await handler.handler(req, res, url);
   } catch (err) {
-    sendJson(res, 500, { ok: false, error: err && err.message ? err.message : '服务器内部错误' });
+    try { sentry.captureException(err, { tags: { kind: 'api-500' }, extra: { method: req.method, path: pathname } }); } catch {}
+    logLine('api500', req.method + ' ' + pathname + ' ' + ((err && (err.stack || err.message)) || err));
+    // 未捕获异常只回一句通用话，细节（路径/堆栈）只进日志与 Sentry
+    sendJson(res, 500, { ok: false, error: '服务器内部错误，细节已记进面板日志' });
   }
 });
 
@@ -7009,7 +9505,12 @@ try {
   builtinPlugins = createBuiltinPlugins({
     dataDir: DATA_DIR,
     log: logLine,
-    sendBroadcast: (msg) => (currentMode() === "demo" ? Promise.resolve(demo.broadcast({ msg })) : callTs("/v2/server/broadcast", { msg })),
+    sendBroadcast: async (msg) => {
+      if (currentMode() === "demo") return demo.broadcast({ msg });
+      const target = await verifyActiveRestTarget();
+      if (!target.ok) return { ok: false, error: target.error };
+      return callTs("/v2/server/broadcast", { msg });
+    },
   });
 } catch (e) {
   logLine('panelplugin.init', (e && e.message) || String(e));

@@ -53,10 +53,24 @@ if ! command -v dotnet >/dev/null 2>&1; then
 fi
 
 # ---- 首次运行：没有 config.json 就先生成一份 --------------------------------
+# 示例配置默认只听 127.0.0.1（panelHost），公网访问走反向代理域名，不要裸奔改 0.0.0.0
 if [ ! -f config.json ]; then
-  echo "第一次运行，正在生成 config.json（面板密码、端口都在里面改）"
+  echo "第一次运行，正在生成 config.json（面板密码、端口都在里面改；默认只听 127.0.0.1）"
   cp config.example.json config.json
+  chmod 600 config.json 2>/dev/null || true
+fi
+if grep -Eq '"panelHost"\s*:\s*"0\.0\.0\.0"' config.json 2>/dev/null; then
+  echo "提示：config.json 的 panelHost 是 0.0.0.0，面板对局域网开放；只想本机用就改回 127.0.0.1。"
+fi
+
+# PORT 环境变量换端口（命令行 --port 优先）
+ARGS=("$@")
+if [ -n "${PORT:-}" ]; then
+  case " $* " in
+    *" --port "*) ;;
+    *) ARGS=(--port "$PORT" "${ARGS[@]}") ;;
+  esac
 fi
 
 echo "面板起来后，浏览器打开日志里打印的地址（默认 http://127.0.0.1:8791）"
-exec "$NODE_BIN" server.js "$@"
+exec "$NODE_BIN" server.js "${ARGS[@]}"

@@ -4,7 +4,7 @@ agent-runtime/
 node_modules/
 
 # 本机运行数据：玩家缓存、审计日志、备份、模型列表
-data/
+/data/
 !public/data/
 !public/data/**
 
@@ -30,3 +30,26 @@ desktop.ini
 # 随包分发的小组件要进仓库（上面 *.exe 会把它们误伤）
 !bin/winpty/winpty.exe
 !bin/winpty/winpty-agent.exe
+
+# 面板密码与配置备份（含真实密码，绝对不能提交）
+panel-password.txt
+config.json.bak-*
+config.json.bak*
+config.json.last-good
+*.panel-backup-*.sqlite
+
+# 密钥与证书
+*.pem
+*.key
+
+# 游戏服务端本体与存档（体积大且含玩家数据）
+ServerPlugins/
+*.dll
+*.wld
+*.sqlite
+*.sqlite-*
+*.plr
+
+# 本地备份包
+public-backup-*.tar.gz
+backup-*/

@@ -1,7 +1,7 @@
 {
   "panelPort": 8791,
   "panelHost": "127.0.0.1",
-  "panelPassword": "改成你自己的强密码",
+  "panelPassword": "",
   "pollMs": 5000,
   "tshock": {
     "mode": "auto",
@@ -48,5 +48,12 @@
   "gameHost": "",
   "publicHost": "",
   "autoFirewallMode": "none",
-  "autoFirewallPorts": []
+  "autoFirewallPorts": [],
+  "panelPasswordSet": false,
+  "panelPasswordEnabled": true,
+  "trustedProxy": false,
+  "allowedHosts": [],
+  "classesRestPath": "",
+  "sentryDsn": "",
+  "homeUrl": ""
 }
