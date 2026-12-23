@@ -1,0 +1,4 @@
+Contact: https://github.com/xwx2007/tshock-server-console/issues
+Preferred-Languages: zh, en
+Expires: 2027-06-21T00:00:00.000Z
+Canonical: https://panel.wenxin07.me/.well-known/security.txt

@@ -2,11 +2,43 @@
 # 前提：域名 DNS 已解析到这台机器，安全组/防火墙放行 80 和 443。
 # 面板本身只监听 127.0.0.1:8791（config.json 的 panelHost），8791 不要在安全组放行，
 # 公网只从 443 进来。
+
+# 关掉 Caddy 自动 HTTP->HTTPS 跳转（它会按请求 Host 头拼跳转地址，陌生 Host 也跳，
+# 等于开放跳转）；下面自己写一条只认固定域名的跳转。证书的 HTTP 验证不受影响。
+{
+    auto_https disable_redirects
+}
+
+http://panel.example.com {
+    redir https://panel.example.com{uri} permanent
+}
+
 panel.example.com {
-    reverse_proxy 127.0.0.1:8791
+    reverse_proxy 127.0.0.1:8791 {
+        # 把真实客户端 IP 写进 X-Forwarded-For（覆盖客户端自带的伪造段），
+        # 面板只在对端是 127.0.0.1 时信任这个头做登录限流/审计。
+        header_up X-Forwarded-For {remote_host}
+    }
+    header {
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://*.ingest.sentry.io https://*.ingest.us.sentry.io https://*.ingest.de.sentry.io; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'"
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        X-Frame-Options DENY
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+        -Alt-Svc
+    }
     # 说明：
-    # - Caddy 默认透传 X-Forwarded-For / X-Forwarded-Proto，面板据此识别真实 IP
-    #   （登录限流、审计日志）和 HTTPS（会话 cookie 自动带 Secure）。不用额外配置；
-    #   如果你前面还套了另一层代理/CDN，确保它也透传这两个头，且只信任你自己的代理。
+    # - 面板据 X-Forwarded-For 识别真实 IP（登录限流、审计日志），据
+    #   X-Forwarded-Proto 识别 HTTPS（会话 cookie 自动带 Secure）。
+    #   如果 Caddy 前面还套了另一层代理：HTTP 层代理要透传这两个头；
+    #   TCP/SNI 分流（如 nginx stream 按 SNI 转发）透传不了 HTTP 头，
+    #   必须让它发 PROXY protocol、Caddy 这边在全局块加
+    #   servers 127.0.0.1:<https端口> { listener_wrappers { proxy_protocol { allow 127.0.0.1/32 } tls } }
+    #   （需 Caddy 2.7+；servers 地址要和站点实际监听地址一致才生效），
+    #   否则面板看到的来源 IP 全是 127.0.0.1，登录锁定会变成全局锁定。
     # - 不要把 reverse_proxy 指向 0.0.0.0 监听再把 8791 也放行公网，那等于绕过 HTTPS 裸奔。
+    # - 上面 CSP 的 connect-src 里三条 sentry.io 是给前端报错上报用的，没配 Sentry
+    #   也可以留着，不发请求就没影响；script-src 不要加 'unsafe-inline'。
 }

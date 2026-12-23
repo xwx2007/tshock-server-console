@@ -6,7 +6,7 @@
 
 **开服、管世界、管玩家、装插件、备份存档、排查联机问题——打开浏览器，一个页面全搞定。**
 
-[![version](https://img.shields.io/badge/version-1.2.10-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
+[![version](https://img.shields.io/badge/version-1.2.11-f59e0b?style=flat-square)](https://github.com/xwx2007/tshock-server-console/releases)
 [![license](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 [![node](https://img.shields.io/badge/Node.js-%E2%89%A518-3c873a?style=flat-square)](https://nodejs.org/)
 [![platform](https://img.shields.io/badge/Windows%20%7C%20Linux-10b981?style=flat-square)](#下载)
@@ -216,7 +216,7 @@
 | Windows（免安装） | [`ServerConsole-Portable.zip`](https://github.com/xwx2007/tshock-server-console/releases/latest/download/ServerConsole-Portable.zip)（约 71 MB） | 解压到任意目录，双击 `start.bat`，不写注册表 |
 | Linux / 云服务器 | Releases 页 Assets 里的 `ServerConsole-Linux-<版本>.tar.gz`（约 3.7 MB） | 解压后 `./start.sh`；云服务器直接 `sudo bash scripts/deploy-linux.sh` 一把装好 |
 
-> **版本口径**：仓库源码与 Releases 现成包均为 1.2.10。想要装好即用下现成包，想改代码从源码跑。Linux 包文件名带版本号，所以上表不写死直链，去 Releases 页 Assets 里找对应版本。
+> **版本口径**：仓库源码与 Releases 现成包均为 1.2.11。想要装好即用下现成包，想改代码从源码跑。Linux 包文件名带版本号，所以上表不写死直链，去 Releases 页 Assets 里找对应版本。
 >
 > 包内**不含**泰拉瑞亚 / TShock 服务端本体，也**不含** `config.json` 和 `data/`（首次运行自动生成）。
 >

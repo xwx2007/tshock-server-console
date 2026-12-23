@@ -39,7 +39,7 @@ done
 for f in lib/*.js; do copy_file "$f"; done
 
 # public：只收前端静态文件（html/css/js），data 只收 .js
-for f in public/*.html public/*.css public/*.js public/data/*.js; do
+for f in public/*.html public/*.css public/*.js public/data/*.js public/robots.txt public/.well-known/security.txt; do
   [ -e "$f" ] && copy_file "$f"
 done
 
@@ -81,8 +81,8 @@ node -e "
 const fs = require('fs');
 for (const f of process.argv.slice(1)) {
   const c = JSON.parse(fs.readFileSync(f, 'utf8'));
-  if (c.panelPassword !== '' || c.panelPasswordSet !== false) {
-    console.error('打包自检失败：' + f + ' 的 panelPassword 必须为空且 panelPasswordSet=false');
+  if ((c.panelPassword && c.panelPassword !== '') || (c.panelPasswordHash && c.panelPasswordHash !== null) || c.panelPasswordSet !== false) {
+    console.error('打包自检失败：' + f + ' 的 panelPassword/panelPasswordHash 必须为空且 panelPasswordSet=false');
     process.exit(1);
   }
 }" "$DEST/config.example.json" "$DEST/config/config.linux.example.json"

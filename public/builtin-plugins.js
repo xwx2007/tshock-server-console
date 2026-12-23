@@ -55,6 +55,7 @@
   }
 
   function pollPlayers() {
+    if (document.hidden) return; // 后台不轮询，回前台下一轮补
     var alertP = plugin('online-alert');
     var statusP = plugin('statusbar');
     if ((!alertP || !alertP.enabled) && (!statusP || !statusP.enabled)) return;
@@ -118,8 +119,8 @@
       '<div class="bp-head"><span>' + esc(p.icon || '🧩') + '</span><b>' + esc(p.name) + '</b>' +
       '<span class="mini muted">v' + esc(p.version) + '</span>' +
       '<label class="bp-switch"><input type="checkbox" data-bp-toggle="' + esc(p.id) + '"' + (p.enabled ? ' checked' : '') + '><i></i></label></div>' +
-      '<div class="mini muted" style="margin-top:6px">' + esc(p.description) + '</div>' +
-      '<div class="mini muted">作者：' + esc(p.author || '') + (p.enabled ? ' · <span style="color:var(--ok)">已启用</span>' : ' · 已停用') + '</div>' +
+      '<div class="mini muted" data-u="u15">' + esc(p.description) + '</div>' +
+      '<div class="mini muted">作者：' + esc(p.author || '') + (p.enabled ? ' · <span data-u="u118">已启用</span>' : ' · 已停用') + '</div>' +
       (p.settings && p.settings.length ? '<div class="bp-set">' + p.settings.map(function (s) { return settingHtml(p, s); }).join('') +
         '<button class="btn small" data-bp-save="' + esc(p.id) + '">保存设置</button></div>' : '') +
       extra + '</div>';
@@ -165,7 +166,11 @@
       var cmd = e.target.closest('[data-bp-cmd]');
       if (cmd) {
         cmd.disabled = true;
-        api('/api/cmd', { cmd: cmd.dataset.bpCmd }).then(function (r) {
+        api('/api/cmd', { cmd: cmd.dataset.bpCmd }).then(async function (r) {
+          if (!r.ok && r.data && r.data.needConfirm && typeof window.confirmDialog === 'function') {
+            const ok = await window.confirmDialog({ title: '危险命令', body: String(r.error || cmd.dataset.bpCmd).replace(/</g, '&lt;'), okText: '确认执行' });
+            if (ok) r = await api('/api/cmd', { cmd: cmd.dataset.bpCmd, confirmDanger: true });
+          }
           cmd.disabled = false;
           toast(r.ok ? '命令已发送' : '发送失败', cmd.dataset.bpCmd + (r.ok ? '' : '：' + (r.error || '')));
         });
@@ -188,6 +193,7 @@
 
   var lastSig = '';
   function load() {
+    if (document.hidden) return;
     api('/api/builtin-plugins').then(function (r) {
       if (!r.ok) return;
       state.list = r.list || [];
@@ -199,6 +205,7 @@
     });
   }
   new MutationObserver(function (muts) {
+    if (!/plugins/.test(location.hash || '')) return; // 锚点只在插件页，别在每页扫新增节点
     for (var i = 0; i < muts.length; i++) for (var j = 0; j < muts[i].addedNodes.length; j++) {
       var n = muts[i].addedNodes[j];
       if (n.nodeType === 1 && (n.id === 'panelPluginCard' || (n.querySelector && n.querySelector('#panelPluginCard')))) { ensureBox(); return; }

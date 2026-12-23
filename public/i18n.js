@@ -39,17 +39,18 @@
   function loadDicts() {
     if (dictsLoaded) return Promise.resolve();
     if (dictsLoading) return dictsLoading;
-    dictsLoading = DICT_FILES.reduce(function (chain, src) {
-      return chain.then(function () {
-        return new Promise(function (resolve) {
-          var sc = document.createElement('script');
-          sc.src = src;
-          sc.onload = resolve;
-          sc.onerror = resolve;
-          document.head.appendChild(sc);
-        });
+    /* 26 个语言包并行下载、按插入顺序执行（async=false 保证后包覆盖先包的顺序不变）；
+       旧写法串行链式加载，非简中用户首屏要等 26 个往返。 */
+    dictsLoading = Promise.all(DICT_FILES.map(function (src) {
+      return new Promise(function (resolve) {
+        var sc = document.createElement('script');
+        sc.async = false;
+        sc.src = src;
+        sc.onload = resolve;
+        sc.onerror = resolve;
+        document.head.appendChild(sc);
       });
-    }, Promise.resolve()).then(function () {
+    })).then(function () {
       dictsLoaded = true;
       EFFECTIVE = null; EFFECTIVE_FOR = '';
     });
@@ -106,6 +107,7 @@
    *   key 以 * 开头 -> 前缀替换，例：'*本机 '
    */
   function compileRules() {
+    if (typeof lookupCache !== 'undefined' && lookupCache) lookupCache.clear();
     RULES.tpl = [];
     RULES.prefix = [];
     var t = table();
@@ -131,9 +133,18 @@
     RULES.prefix.sort(function (a, b) { return b.k.length - a.k.length; });
   }
 
+  var lookupCache = new Map();
   function lookup(key) {
     var t = table();
     if (!t) return null;
+    /* 动态文案每轮轮询都重查：模板正则逐条试很贵，结果缓存（切语言时清空） */
+    if (lookupCache.has(key)) return lookupCache.get(key);
+    var out = lookupUncached(key, t);
+    if (lookupCache.size > 3000) lookupCache.clear();
+    lookupCache.set(key, out);
+    return out;
+  }
+  function lookupUncached(key, t) {
     var exact = t[key];
     if (typeof exact === 'string' && exact) return exact;
     /* 文案里夹着换行和缩进时，折叠空白再查一次 */

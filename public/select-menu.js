@@ -164,8 +164,8 @@
 
     var wrap = document.createElement('div');
     wrap.className = 'csel' + (sel.className ? ' ' + sel.className : '');
-    if (sel.getAttribute('style')) wrap.setAttribute('style', sel.getAttribute('style'));
-    sel.removeAttribute('style');
+    if (sel.getAttribute('data-u')) wrap.setAttribute('data-u', sel.getAttribute('data-u'));
+    sel.removeAttribute('data-u');
 
     var trigger = document.createElement('button');
     trigger.type = 'button';
@@ -233,15 +233,22 @@
     if (e.key === 'Escape' && openState) closeMenu(true);
   });
   window.addEventListener('resize', function () { if (openState) position(openState); });
+  var scrollQueued = false;
   document.addEventListener('scroll', function (e) {
-    if (openState && !(e.target && e.target.classList && e.target.classList.contains('csel-menu'))) position(openState);
+    if (!openState || scrollQueued) return;
+    if (e.target && e.target.classList && e.target.classList.contains('csel-menu')) return;
+    scrollQueued = true;
+    requestAnimationFrame(function () { scrollQueued = false; if (openState) position(openState); });
   }, true);
 
   var queued = false;
+  var scanRoots = new Set();
   new MutationObserver(function (muts) {
-    var needScan = false;
     muts.forEach(function (m) {
-      if (m.addedNodes && m.addedNodes.length) needScan = true;
+      /* 只扫新增子树里的 select：旧写法任何 DOM 变动都全文档 scan 一遍 */
+      if (m.addedNodes) m.addedNodes.forEach(function (n) {
+        if (n.nodeType === 1 && (n.tagName === 'SELECT' || (n.querySelector && n.querySelector('select')))) scanRoots.add(n);
+      });
       var t = m.target;
       if (t && t.tagName === 'SELECT' && t.__csel) sync(t);
       if (t && (t.tagName === 'OPTION' || t.tagName === 'OPTGROUP')) {
@@ -251,9 +258,13 @@
       if (m.type === 'attributes' && t && t.tagName === 'SELECT' && t.__csel) sync(t);
     });
     if (openState && !document.contains(openState.sel)) closeMenu(false);
-    if (!needScan || queued) return;
+    if (!scanRoots.size || queued) return;
     queued = true;
-    requestAnimationFrame(function () { queued = false; scan(document.body); });
+    requestAnimationFrame(function () {
+      queued = false;
+      var roots = Array.from(scanRoots); scanRoots.clear();
+      roots.forEach(function (r) { if (r.isConnected) scan(r); });
+    });
   }).observe(document.documentElement, {
     childList: true, subtree: true, attributes: true,
     attributeFilter: ['disabled', 'title', 'aria-label', 'selected', 'label']

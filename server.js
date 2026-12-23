@@ -27,6 +27,7 @@ const { TShockClient } = require('./lib/rest');
 const store = require('./lib/files');
 const demo = require('./lib/demo');
 const { Store } = require('./lib/store');
+const { fetchPublic, isPrivateIp, assertNotPrivateUrl } = require('./lib/ssrf');
 const proc = require('./lib/proc');
 const vanilla = require('./lib/vanilla');
 const detect = require('./lib/detect');
@@ -152,6 +153,41 @@ function panelPasswordProblem(pw) {
   return '';
 }
 
+/* 面板密码 scrypt 哈希存储：config.json 只存哈希不存明文。
+   旧明文配置启动时自动迁移（算哈希、删明文、原子写回），旧密码照常能登录，不锁老用户。
+   手改 config 加回 panelPassword 明文 = 重置密码，重启会自动迁移成哈希。 */
+let tempPanelPassword = ''; // 首启临时密码只留内存，交互终端打印一次，绝不落盘
+function hashPanelPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(pw), salt, 32, { N: 16384, r: 8, p: 1 });
+  return { algo: 'scrypt', N: 16384, r: 8, p: 1, salt: salt.toString('base64'), hash: hash.toString('base64') };
+}
+function validPasswordHash(h) {
+  if (!h || h.algo !== 'scrypt') return false;
+  const N = Number(h.N), r = Number(h.r), pp = Number(h.p);
+  if (!Number.isInteger(N) || N < 16384 || N > 262144 || (N & (N - 1)) !== 0) return false;
+  if (r !== 8 || pp !== 1) return false;
+  try {
+    return Buffer.from(String(h.salt || ''), 'base64').length >= 16
+      && Buffer.from(String(h.hash || ''), 'base64').length === 32;
+  } catch { return false; }
+}
+function verifyPanelPasswordHash(pw, h) {
+  try {
+    const salt = Buffer.from(h.salt, 'base64');
+    const expect = Buffer.from(h.hash, 'base64');
+    if (!salt.length || !expect.length || expect.length > 128) return false;
+    const got = crypto.scryptSync(String(pw || ''), salt, expect.length,
+      { N: Number(h.N) || 16384, r: Number(h.r) || 8, p: Number(h.p) || 1 });
+    return got.length === expect.length && crypto.timingSafeEqual(got, expect);
+  } catch { return false; }
+}
+function setPanelPassword(cfg, pw) {
+  cfg.panelPasswordHash = hashPanelPassword(pw);
+  cfg.panelPasswordLen = String(pw).length;
+  delete cfg.panelPassword;
+}
+
 /* 游戏域名清洗：只留主机名（去协议/路径/端口），非法返回 ''。
    游戏地址和面板地址是两回事：面板常挂 panel. 子域名，玩家填的应是游戏域名。 */
 function cleanHost(raw) {
@@ -232,15 +268,30 @@ function loadConfig() {
   // 登录后（启动窗口或 config.json 里看）强制弹出设置自己的密码，设完 panelPasswordSet=true。
   // 已有配置里是非占位的正式密码时视为已设置（线上老用户绝不被弹、绝不被锁）。
   const rawPassword = String(cfg.panelPassword || '');
+  const hasHash = validPasswordHash(cfg.panelPasswordHash);
   if (typeof cfg.panelPasswordSet !== 'boolean') {
-    cfg.panelPasswordSet = !fresh && !isPlaceholderPassword(rawPassword);
+    cfg.panelPasswordSet = !fresh && (hasHash || !isPlaceholderPassword(rawPassword));
   }
-  if (CLI.password && !isPlaceholderPassword(CLI.password)) { cfg.panelPassword = CLI.password; cfg.panelPasswordSet = true; }
-  else if (isPlaceholderPassword(rawPassword) || CLI.password) {
-    cfg.panelPassword = randomPassword();
-    cfg.panelPasswordSet = false;
+  let pwMigrated = false;
+  if (CLI.password && !isPlaceholderPassword(CLI.password)) {
+    setPanelPassword(cfg, CLI.password); cfg.panelPasswordSet = true; pwMigrated = true;
+  } else if (!isPlaceholderPassword(rawPassword)) {
+    // 旧明文（含手改 config 重置密码）：迁移成哈希后删明文，旧密码不变、照常登录
+    setPanelPassword(cfg, rawPassword); pwMigrated = true;
+    if (!cfg.panelPasswordSet) {
+      // 还没设过自己的密码（临时密码阶段）：明文已删、重启后无从得知，
+      // 直接换一枚新的临时密码并只在内存/终端出现，避免拿旧临时密码登不进又找不到
+      tempPanelPassword = randomPassword();
+      setPanelPassword(cfg, tempPanelPassword);
+    }
+  } else if (!hasHash || !cfg.panelPasswordSet || CLI.password) {
+    tempPanelPassword = randomPassword();
+    setPanelPassword(cfg, tempPanelPassword);
+    cfg.panelPasswordSet = false; pwMigrated = true;
+  } else {
+    delete cfg.panelPassword; // 已是哈希存储，清掉可能残留的空明文字段
   }
-  // panelPasswordSet=false 且已有随机临时密码时保留原临时密码，重启不换，免得窗口里记的失效
+  if (pwMigrated) Object.defineProperty(cfg, '_pwMigrated', { value: true, enumerable: false });
   cfg.homeUrl = String(cfg.homeUrl || '').trim();
   // Sentry 报错上报（可选）：填 DSN 才开，留空完全不加载；也可走环境变量 SENTRY_DSN
   cfg.sentryDsn = String(cfg.sentryDsn || '').trim();
@@ -273,7 +324,7 @@ function loadConfig() {
       model: '',
       timeoutMs: 60000,
       temperature: 0.3,
-      // 代理的权限档位：readonly 只查 / confirm 改要确认 / full 全放行
+      // 代理的权限档位：readonly 只查 / confirm 改要确认 / full 查改全放行（危险档仍确认）
       permission: 'confirm',
       maxSteps: 8,
       // 自动选优：定时把网关下所有模型测一遍，自动切到最快可用的那个
@@ -344,7 +395,7 @@ function loadConfig() {
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) fs.mkdirSync(p, { recursive: true });
     } catch {}
   }
-  if (fresh || migrated || dirsChanged || rootChanged || recovered ||!cfg.panelPasswordSet) writeConfigFile(cfg);
+  if (fresh || migrated || dirsChanged || rootChanged || recovered || cfg._pwMigrated ||!cfg.panelPasswordSet) writeConfigFile(cfg);
   else {
     // 老配置第一次跑新版时也补一份 last-good，之后 config 坏了有得恢复
     try { if (!fs.existsSync(CONFIG_LAST_GOOD)) atomicWriteFile(CONFIG_LAST_GOOD, JSON.stringify(cfg, null, 2));} catch {}
@@ -609,9 +660,11 @@ function initPanelPlugins() {
  */
 async function refreshToken() {
   const user = String(config.tshock.user || '').trim();
-  const secret = config.tshock.secret ? Buffer.from(config.tshock.secret, 'base64').toString('utf8') : '';
+  const secret = tshockSecret();
   if (!user || !secret) return { ok: false, error: '没记住 TShock 账号密码：去「设置」里连接一次，之后重启服务器会自动续令牌' };
-  const { host, restPort } = config.tshock;
+  const hv = validateTshockHost(config.tshock.host, config.tshock.restPort);
+  if (!hv.ok) return { ok: false, error: hv.error };
+  const { host, restPort } = { host: hv.host, restPort: hv.port };
   const url = `http://${host}:${restPort}/v2/token/create?username=${encodeURIComponent(user)}&password=${encodeURIComponent(secret)}`;
   try {
     const r = await fetch(url, { headers: { 'User-Agent': 'tshock-plaza' }, signal: AbortSignal.timeout(8000) });
@@ -637,7 +690,7 @@ async function refreshToken() {
 
 let lastAutoRefresh = 0;
 async function autoRefreshToken() {
-  if (!config.tshock.user || !config.tshock.secret) return false;
+  if (!config.tshock.user || !hasTshockSecret()) return false;
   if (Date.now() - lastAutoRefresh < 10000) return false;
   lastAutoRefresh = Date.now();
   const r = await refreshToken();
@@ -658,20 +711,27 @@ const SESSION_ABS_TTL = 30 * 24 * 60 * 60 * 1000; // 续期绝对上限：再活
 const SESSION_FILE = path.join(DATA_DIR, 'sessions.json');
 const sessionKey = (sid) => crypto.createHash('sha256').update(String(sid)).digest('hex');
 
+function pwFingerprint() {
+  const h = (typeof config !== 'undefined' && config && config.panelPasswordHash) || null;
+  return crypto.createHash('sha256').update(JSON.stringify(h || '')).digest('hex').slice(0, 16);
+}
 function saveSessions() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = SESSION_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 });
-    fs.renameSync(tmp, SESSION_FILE);
-    try { fs.chmodSync(SESSION_FILE, 0o600); } catch {}
-  } catch {}
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    atomicWriteFile(SESSION_FILE, JSON.stringify(Object.fromEntries(sessions)));
+    return true;
+  } catch (e) { try { logLine('session', 'sessions.json 保存失败：' + e.message); } catch {} return false; }
 }
 try {
   const saved = JSON.parse(fs.readFileSync(SESSION_FILE, 'utf8'));
   const now = Date.now();
   for (const [k, v] of Object.entries(saved || {})) {
-    if (v && v.expires > now) sessions.set(k, v);
+    if (!/^[0-9a-f]{64}$/.test(k) || !v || typeof v !== 'object') continue;
+    const exp = Number(v.expires), created = Number(v.createdAt || v.renewedAt || 0);
+    if (!Number.isFinite(exp) || exp <= now || exp > now + SESSION_ABS_TTL) continue;
+    if (!Number.isFinite(created) || created > now + 60000 || now - created > SESSION_ABS_TTL) continue;
+    sessions.set(k, v);
+    if (sessions.size >= 200) break;
   }
 } catch {}
 
@@ -681,7 +741,7 @@ function createSession(ip) {
     oldest.slice(0, sessions.size - 200).forEach(([k]) => sessions.delete(k));
   }
   const sid = crypto.randomBytes(24).toString('hex');
-  sessions.set(sessionKey(sid), { expires: Date.now() + SESSION_TTL, ip, createdAt: Date.now(), renewedAt: Date.now() });
+  sessions.set(sessionKey(sid), { expires: Date.now() + SESSION_TTL, ip, createdAt: Date.now(), renewedAt: Date.now(), pw: pwFingerprint() });
   saveSessions();
   return sid;
 }
@@ -693,6 +753,8 @@ function getSession(req) {
   const key = sessionKey(sid);
   const s = sessions.get(key);
   if (!s) return null;
+  // 密码已重置/改过（CLI、手改 config、API 改密）后旧会话一律作废
+  if (s.pw && s.pw !== pwFingerprint()) { sessions.delete(key); saveSessions(); return null; }
   const now = Date.now();
   const createdAt = Number(s.createdAt || s.renewedAt || (s.expires - SESSION_TTL));
   if (s.expires < now || now - createdAt > SESSION_ABS_TTL) {
@@ -715,21 +777,33 @@ function parseCookies(str) {
   str.split(';').forEach((part) => {
     const idx = part.indexOf('=');
     if (idx < 0) return;
-    try { out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim()); } catch { /* 坏 cookie 忽略 */ }
+    const name = part.slice(0, idx).trim();
+    if (name in out) { out[name] = ''; return; } // 同名重复 cookie（子域 tossing）直接作废
+    try { out[name] = decodeURIComponent(part.slice(idx + 1).trim()); } catch { /* 坏 cookie 忽略 */ }
   });
   return out;
 }
-
-function passwordOk(input) {
-  // 先哈希再定长比较：不泄露密码长度，时序恒定
-  const a = crypto.createHash('sha256').update(String(input || ''), 'utf8').digest();
-  const b = crypto.createHash('sha256').update(String(config.panelPassword || ''), 'utf8').digest();
-  return crypto.timingSafeEqual(a, b);
+function sessionCookie(req, sid, maxAgeSec) {
+  return `plaza_sid=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.max(0, Math.floor(maxAgeSec))}` + (isHttpsReq(req) ? '; Secure' : '');
 }
 
-/* 登录限流：同 IP 10 分钟内失败 5 次锁定 15 分钟，重复锁定翻倍（上限 2 小时）。
+function passwordOk(input) {
+  if (validPasswordHash(config.panelPasswordHash)) return verifyPanelPasswordHash(input, config.panelPasswordHash);
+  // 兜底：哈希缺失但明文还在（迁移写回失败等极端情况）时仍能登录，绝不锁死
+  const a = crypto.createHash('sha256').update(String(input || ''), 'utf8').digest();
+  const b = crypto.createHash('sha256').update(String(config.panelPassword || ''), 'utf8').digest();
+  return !!config.panelPassword && crypto.timingSafeEqual(a, b);
+}
+
+/* 登录限流：按「来源 IP + 账号」计数，10 分钟内失败 5 次锁定 15 分钟，重复锁定翻倍（上限 2 小时）。
+   不做全局锁定：攻击者刷错误密码只锁他自己那个 IP+账号，锁不到服主（安全扫描中1）。
+   面板目前只有一个面板密码、无账号体系，账号缺省记为 panel；将来加多账号时前端传 username 即自动分开计数。
    面板在 Caddy 后面时 remoteAddress 是 127.0.0.1，此时才信任 X-Forwarded-For。 */
-const loginFails = new Map(); // ip -> {count, firstAt, lockUntil, locks}
+const loginFails = new Map(); // ip|account -> {count, firstAt, lockUntil, locks}
+function loginKey(ip, account) {
+  const acct = String(account || 'panel').trim().toLowerCase().slice(0, 64) || 'panel';
+  return String(ip || 'unknown') + '|' + acct;
+}
 function clientIp(req) {
   const ra = (req.socket && req.socket.remoteAddress) || '';
   const loopback = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
@@ -742,14 +816,14 @@ function clientIp(req) {
   }
   return ra;
 }
-function loginLockLeft(ip) {
-  const e = loginFails.get(ip);
+function loginLockLeft(key) {
+  const e = loginFails.get(key);
   if (!e || !e.lockUntil) return 0;
   return Math.max(0, e.lockUntil - Date.now());
 }
-function noteLoginFail(ip) {
+function noteLoginFail(key) {
   const now = Date.now();
-  let e = loginFails.get(ip);
+  let e = loginFails.get(key);
   if (!e || now - e.firstAt > 10 * 60 * 1000) e = { count: 0, firstAt: now, lockUntil: 0, locks: (e && e.locks) || 0 };
   e.count++;
   if (e.count >= 5) {
@@ -760,17 +834,17 @@ function noteLoginFail(ip) {
   }
   // LRU：刷新插入顺序；超上限只淘汰最旧的（优先淘汰没在锁定的），绝不全清——
   // 全清等于攻击者刷满 5000 个 IP 就能把自己的锁定记录一起抹掉。
-  loginFails.delete(ip);
-  loginFails.set(ip, e);
+  loginFails.delete(key);
+  loginFails.set(key, e);
   if (loginFails.size > 5000) {
     const now2 = Date.now();
     for (const [k, v] of loginFails) {
       if (loginFails.size <= 5000) break;
-      if (k !== ip && !(v.lockUntil > now2)) loginFails.delete(k);
+      if (k !== key && !(v.lockUntil > now2)) loginFails.delete(k);
     }
     for (const k of loginFails.keys()) {
       if (loginFails.size <= 5000) break;
-      if (k !== ip) loginFails.delete(k);
+      if (k !== key) loginFails.delete(k);
     }
   }
 }
@@ -847,18 +921,18 @@ function guestRateLimited(req) {
   return e.count > 300;
 }
 
-/* 登录在途计数：失败延迟期间并行爆破不能绕过锁定——同 IP 最多 2 个在途、全站 32 个。 */
-const loginInFlight = new Map(); // ip -> count
+/* 登录在途计数：失败延迟期间并行爆破不能绕过锁定——同 IP+账号最多 2 个在途、全站 32 个。 */
+const loginInFlight = new Map(); // ip|account -> count
 let loginInFlightTotal = 0;
-function loginSlotAcquire(ip) {
-  if ((loginInFlight.get(ip) || 0) >= 2 || loginInFlightTotal >= 32) return false;
-  loginInFlight.set(ip, (loginInFlight.get(ip) || 0) + 1);
+function loginSlotAcquire(key) {
+  if ((loginInFlight.get(key) || 0) >= 2 || loginInFlightTotal >= 32) return false;
+  loginInFlight.set(key, (loginInFlight.get(key) || 0) + 1);
   loginInFlightTotal++;
   return true;
 }
-function loginSlotRelease(ip) {
-  const n = (loginInFlight.get(ip) || 0) - 1;
-  if (n <= 0) loginInFlight.delete(ip); else loginInFlight.set(ip, n);
+function loginSlotRelease(key) {
+  const n = (loginInFlight.get(key) || 0) - 1;
+  if (n <= 0) loginInFlight.delete(key); else loginInFlight.set(key, n);
   loginInFlightTotal = Math.max(0, loginInFlightTotal - 1);
 }
 
@@ -1062,37 +1136,39 @@ function route(method, pathname, handler, opts = {}) {
 /* ---- 公开 ---- */
 route('POST', '/api/login', async (req, res) => {
   const ip = clientIp(req);
-  if (!loginSlotAcquire(ip)) {
+  const body = await readBody(req).catch(() => ({}));
+  const key = loginKey(ip); // 无账号体系：忽略请求体 username，防轮换字段绕锁定
+  if (!loginSlotAcquire(key)) {
     return sendJson(res, 429, { ok: false, error: '登录请求太频繁，稍等一下再试' });
   }
   try {
-  const lockLeft = loginLockLeft(ip);
+  const lockLeft = loginLockLeft(key);
   if (lockLeft > 0) {
     audit(req, 'login.locked', { ip }, 'locked');
     return sendJson(res, 429, { ok: false, error: `登录失败次数太多，已锁定，请 ${Math.ceil(lockLeft / 60000)} 分钟后再试` });
   }
-  const body = await readBody(req);
   const input = typeof body.password === 'string' ? body.password : '';
   if (!input || input.length > 256 || !passwordOk(input)) {
-    noteLoginFail(ip);
+    noteLoginFail(key);
     audit(req, 'login.fail', { ip }, 'bad-password');
     await new Promise((r) => setTimeout(r, 600)); // 失败延迟，拖慢爆破
     return sendJson(res, 401, { ok: false, error: '面板密码不正确' });
   }
-  loginFails.delete(ip);
+  loginFails.delete(key);
   const sid = createSession(ip);
-  res.setHeader('Set-Cookie', `plaza_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL / 1000}` + (isHttpsReq(req) ? '; Secure' : ''));
+  res.setHeader('Set-Cookie', sessionCookie(req, sid, SESSION_TTL / 1000));
   audit(req, 'login.ok', null, 'ok');
   sendJson(res, 200, { ok: true, mustSetPassword: !config.panelPasswordSet });
   } finally {
-    loginSlotRelease(ip);
+    loginSlotRelease(key);
   }
 }, { auth: false });
 
-// 前端报错上报配置：只下发 DSN（公开标识，非密钥）；没配 Sentry 时返回空，前端脚本直接退出
+// 前端报错上报配置：DSN 是写入标识，未登录不下发（防灌假事件打满配额），登录后才给；
+// 没配 Sentry 时返回空，前端脚本直接退出。未登录走默认鉴权回 401，不进参观白名单。
 route('GET', '/api/sentry-config', async (req, res) => {
   sendJson(res, 200, { ok: true, dsn: sentry.publicDsn(), release: 'tshock-server-console@' + VERSION });
-}, { auth: false });
+});
 
 // 登录后手动触发一条测试错误，验证 Sentry 通路（后端+前端各一条）
 route('POST', '/api/sentry/test', async (req, res) => {
@@ -1107,7 +1183,7 @@ route('GET', '/api/info', async (req, res) => {
   if (passwordOnFor(req) && !session) {
     return sendJson(res, 200, {
       ok: true,
-      version: VERSION,
+      version: '', // 版本号不告诉未登录的人，登录后才下发
       needsLogin: true,
       passwordEnabled: true,
       guestView: true,
@@ -1116,14 +1192,14 @@ route('GET', '/api/info', async (req, res) => {
       mode: 'demo',
       pollMs: config.pollMs,
       activeServer: 'demo-1',
-      tshock: { host: '127.0.0.1', serverPort: 7777, restPort: 7878, hasToken: false, longTerm: false, localDb: false, mode: 'demo', dir: '', hasDir: false },
+      tshock: { serverPort: 7777, hasToken: false, longTerm: false, localDb: false, mode: 'demo', hasDir: false },
       paths: { worlds: '', players: '', plugins: '', backups: '' },
       rootDir: '',
       defaultPaths: { worlds: '', players: '' },
       gameHost: '',
       publicHost: '',
       lanOpen: false,
-      servers: demo.servers().map((x) => ({ id: x.id, name: x.name, type: x.type, dir: '', port: x.port, restPort: x.restPort, host: '127.0.0.1', active: x.active, worldsDir: '' })),
+      servers: demo.servers().map((x) => ({ id: x.id, name: x.name, type: x.type, port: x.port, active: x.active })),
     });
   }
   sendJson(res, 200, {
@@ -1186,7 +1262,7 @@ route('GET', '/api/info', async (req, res) => {
 
 /* ---- 多服务器：清单 / 切换 / 增删 ---- */
 /** 端口探测：本机看监听表，远程真连一次 */
-async function probeServerPort(host, port) {
+async function probeServerPort(host, port, opts) {
   const h = String(host || '127.0.0.1');
   const p = Number(port || 0);
   if (!p) return false;
@@ -1197,6 +1273,7 @@ async function probeServerPort(host, port) {
       return false;
     }
   }
+  if (!opts || !opts.allowConnect) return false; // 远程游戏端口绝不真连，会卡 accept 循环
   const net = require('net');
   return new Promise((resolve) => {
     const s = net.connect({ host: h, port: p }, () => {
@@ -1233,13 +1310,21 @@ async function tshockVersionOf(s) {
   return version;
 }
 const _runningCache = new Map();
+const _runningInflight = new Map(); // id -> Promise，防过期后每次调用都再发一轮探活堆积
+function refreshRunning(s) {
+  if (_runningInflight.has(s.id)) return _runningInflight.get(s.id);
+  const p = serverRunningNow(s)
+    .then((v) => { _runningCache.set(s.id, { v, at: Date.now() }); return v; })
+    .catch(() => false)
+    .finally(() => { _runningInflight.delete(s.id); });
+  _runningInflight.set(s.id, p);
+  return p;
+}
 async function serverRunningCached(s) {
   const hit = _runningCache.get(s.id);
   if (hit && Date.now() - hit.at < 10000) return hit.v;
-  if (hit) { serverRunningNow(s).then((v) => _runningCache.set(s.id, { v, at: Date.now() })).catch(() => {}); return hit.v; }
-  const v = await serverRunningNow(s).catch(() => false);
-  _runningCache.set(s.id, { v, at: Date.now() });
-  return v;
+  if (hit) { refreshRunning(s); return hit.v; }
+  return refreshRunning(s);
 }
 
 /* ---- 功能安全底座：运行判定 fail-closed / 启停锁 / systemd / 世界文件 / REST 目标绑定 ----
@@ -1290,7 +1375,7 @@ async function verifyRestTarget(s) {
 /** 当前世界广播同样绑 status：投影的 host/restPort/token 必须真指向当前登记世界 */
 async function verifyActiveRestTarget() {
   const act = activeServerOf(config);
-  if (!act) return { ok: false, error: '面板里还没有世界，没发广播' };
+  if (!act) return { ok: false, error: '面板里还没有世界，没发这个操作' };
   const eff = { ...act, token: act.token || config.tshock.token || '', host: config.tshock.host || act.host, restPort: config.tshock.restPort || act.restPort };
   return verifyRestTarget(eff);
 }
@@ -1370,7 +1455,7 @@ async function instanceRunningState(s) {
       if (out === 'inactive' || out === 'failed' || out === 'deactivating') return { state: 'stopped', reason: `systemd 单元 ${info.unit} 是 ${out}` };
       return { state: 'unknown', reason: `systemd 单元 ${info.unit} 状态问不到（${r.error || out || '无输出'}）` };
     }
-    if (await probeServerPort(s.host || '127.0.0.1', Number(s.restPort || 7878)).catch(() => false)) {
+    if (await probeServerPort(s.host || '127.0.0.1', Number(s.restPort || 7878), { allowConnect: true }).catch(() => false)) {
       return { state: 'unknown', reason: 'REST 端口在听但状态问不到（正在启动、令牌失效或串到别的世界）' };
     }
     return { state: 'stopped', reason: '本机无进程、REST 端口没在听' };
@@ -1584,6 +1669,32 @@ function saveMachinePassword(id, password) {
   fs.writeFileSync(p, payload, { mode: 0o600 });
   try { fs.chmodSync(p, 0o600); } catch {}
 }
+/* TShock 账号密码 AES-256-GCM 加密存 config（主密钥 data/keys/.panel-secret），不再 base64 */
+function encryptTshockSecret(password) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', panelSecret(), iv);
+  cipher.setAAD(Buffer.from('tshock-secret'));
+  const data = Buffer.concat([cipher.update(String(password), 'utf8'), cipher.final()]);
+  return { v: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
+}
+function decryptTshockSecret(enc) {
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', panelSecret(), Buffer.from(enc.iv, 'base64'));
+    decipher.setAAD(Buffer.from('tshock-secret'));
+    decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(enc.data, 'base64')), decipher.final()]).toString('utf8');
+  } catch { return ''; }
+}
+function tshockSecret() {
+  if (config.tshock.secretEnc) return decryptTshockSecret(config.tshock.secretEnc);
+  if (config.tshock.secret) { // 旧 base64 迁移
+    const plain = Buffer.from(config.tshock.secret, 'base64').toString('utf8');
+    if (plain) { config.tshock.secretEnc = encryptTshockSecret(plain); delete config.tshock.secret; saveConfig(); }
+    return plain;
+  }
+  return '';
+}
+function hasTshockSecret() { return !!(config.tshock.secretEnc || config.tshock.secret); }
 /** 登录方式：显式 authMethod 优先；旧数据有私钥走私钥、只有密码走密码 */
 function authMethodOf(m) {
   if (!m) return 'key';
@@ -1774,6 +1885,29 @@ function channelAction(s, action) {
 
 /* ---- 按选中实例读文件：本机走实例目录，远程经 SSH（受限钥匙读不了会如实报错，不拿本机文件冒充） ---- */
 function shellQuote(v){return "'"+String(v).replace(/'/g,"'\\''")+"'";}
+/* 远程路径展开：只认 ~、~/、$HOME、$HOME/ 四种前缀，无副作用展开，绝不用 eval（配置里的 $(...) 不会被执行） */
+function shellExpandVar(v){return 'case "$'+v+'" in "~") '+v+'="$HOME";; "~/"*) '+v+'="$HOME/${'+v+'#?/}";; \'$HOME\') '+v+'="$HOME";; \'$HOME/\'*) '+v+'="$HOME/${'+v+'#??????}";; esac;';}
+/* 写接口共用校验（登录后审计）：命令只能一行、限长、无控制字符；
+   审计日志里命令可能带密码（/user add、/login 等），落盘前打码。 */
+function validGameCmd(cmd) {
+  return !!cmd && cmd.length <= 1000 && !/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(cmd);
+}
+/* 危险命令服务端二次确认：前端弹窗只是体验，服务端不带 confirmDanger 一律不执行，
+   防脚本/AI/误触直接把 /off、/ban 这类命令打出去。 */
+const DANGER_CMDS = new Set(['off','exit','stop','restart','shutdown','kick','ban','unban','butcher','kill','clear','settle','hardmode','user','group','perm','sudo','world','give','item','tp','teleport','heal','buff','godmode','mute','unmute','boss','sm','reload','createaccount','register','password','passwd','auth']);
+function isDangerCmd(cmd) {
+  const m = String(cmd || '').trim().match(/^\/?([A-Za-z][A-Za-z0-9_-]*)/);
+  return !!(m && DANGER_CMDS.has(m[1].toLowerCase()));
+}
+function redactCmd(cmd) {
+  return String(cmd || '')
+    .replace(/(\/(?:user|login|register|password|passwd|auth)\b[^\s]*(?:\s+\S+){0,2}\s+)\S+/gi, '$1***')
+    .slice(0, 200);
+}
+function validRemoteFileName(name) {
+  const n = String(name || '');
+  return !!n && n.length <= 180 && !/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(n) && !n.startsWith('.') && !n.includes('..');
+}
 function sshRunBuf(ch,cmd,timeoutMs,input){
   if(!ch||!cmd) return Promise.resolve({ok:false,error:'没配命令',buf:Buffer.alloc(0)});
   const built=buildSsh(ch,cmd);
@@ -1817,7 +1951,7 @@ async function remoteListFiles(s,kind){
   if(!ch||!channelAuthReady(ch))return {ok:false,exists:false,dir:'',files:[],error:'这台远程世界还没绑定配好 SSH（私钥或密码）的远程机器，读不到它的文件（不会拿本机文件冒充）'};
   const exts=kind==='worlds'?['.wld']:kind==='players'?['.plr']:['.dll','.dll.disabled'];
   const dirs=remoteCandidateDirs(s,kind);
-  const script=`for d in ${dirs.map(shellQuote).join(' ')}; do d=$(eval echo "$d"); if [ -d "$d" ]; then echo "DIR\t$d"; for f in "$d"/*; do [ -f "$f" ] || continue; n=$(basename "$f"); case "$n" in ${exts.map(e=>'*'+e).join('|')}) printf 'F\t%s\t%s\t%s\n' "$n" "$(stat -c %s "$f" 2>/dev/null || echo 0)" "$(stat -c %Y "$f" 2>/dev/null || echo 0)";; esac; done; exit 0; fi; done; echo NODIR`;
+  const script=`for d in ${dirs.map(shellQuote).join(' ')}; do ${shellExpandVar('d')} if [ -d "$d" ]; then echo "DIR\t$d"; for f in "$d"/*; do [ -f "$f" ] || continue; n=$(basename "$f"); case "$n" in ${exts.map(e=>'*'+e).join('|')}) printf 'F\t%s\t%s\t%s\n' "$n" "$(stat -c %s "$f" 2>/dev/null || echo 0)" "$(stat -c %Y "$f" 2>/dev/null || echo 0)";; esac; done; exit 0; fi; done; echo NODIR`;
   const r=await sshRunBuf(ch,script,30000);
   const out=r.buf.toString('utf8');
   if(!r.ok&&!out.includes('DIR\t'))return {ok:false,exists:false,dir:'',files:[],error:'经 SSH 读远程文件失败：'+(r.error||'连不上')+'（受限钥匙只放行启停命令时读不了文件）'};
@@ -1828,6 +1962,7 @@ async function remoteListFiles(s,kind){
   return {ok:true,exists:true,dir,files};
 }
 async function remoteReadFile(s,kind,name){
+  if(!validRemoteFileName(name))throw new Error('文件名不合法');
   const listed=await remoteListFiles(s,kind);
   if(!listed.ok||!listed.dir)throw new Error(listed.error||'远程目录读不到');
   if(!listed.files.some(f=>f.name===name))throw new Error('远程机器上没有这个文件');
@@ -1837,17 +1972,19 @@ async function remoteReadFile(s,kind,name){
   return {buf:r.buf,dir:listed.dir};
 }
 async function remoteWriteFile(s,kind,name,buf,overwrite){
+  if(!validRemoteFileName(name))throw new Error('文件名不合法');
   const listed=await remoteListFiles(s,kind);
   if(!listed.ok||!listed.dir)throw new Error(listed.error||'远程目录读不到');
   if(!overwrite&&listed.files.some(f=>f.name===name))throw new Error('远程机器上已有同名文件，勾选覆盖再传');
   const ch=remoteChannelOf(s);
   const target=listed.dir+'/'+name;
-  const script=`cat > ${shellQuote(target+'.panel-uploading')} && mv ${shellQuote(target+'.panel-uploading')} ${shellQuote(target)} && echo OK`;
+  const script=`if [ -L ${shellQuote(target)} ] || [ -L ${shellQuote(target+'.panel-uploading')} ]; then echo SYMLINK; exit 3; fi; cat > ${shellQuote(target+'.panel-uploading')} && mv ${shellQuote(target+'.panel-uploading')} ${shellQuote(target)} && echo OK`;
   const r=await sshRunBuf(ch,script,120000,buf);
   if(!r.ok||!r.buf.toString().includes('OK'))throw new Error('远程上传失败：'+(r.error||'SSH 没通'));
   return {dir:listed.dir};
 }
 async function remoteRecycleFile(s,kind,name){
+  if(!validRemoteFileName(name))throw new Error('文件名不合法');
   const listed=await remoteListFiles(s,kind);
   if(!listed.ok||!listed.dir)throw new Error(listed.error||'远程目录读不到');
   const ch=remoteChannelOf(s);
@@ -1858,6 +1995,7 @@ async function remoteRecycleFile(s,kind,name){
   return {trash:listed.dir+'/.panel-recycle/'+stamp};
 }
 const overviewLastGood = new Map();
+const overviewAccountsCache = new Map(); // id -> {at, accounts}，账号表 5 分钟内不重复问 REST
 async function instanceOverview(s) {
   const ch = remoteChannelOf(s);
   const base = {
@@ -1882,7 +2020,9 @@ async function instanceOverview(s) {
   const clientOf = () => new TShockClient({ host: s.host || '127.0.0.1', restPort: Number(s.restPort || 7878), token, timeoutMs: s.remote ? 6000 : 2500 });
   let st = null, ul = null;
   if (token) {
-    [st, ul] = await Promise.all([clientOf().call('/v2/server/status', { players: true }).catch(() => null), clientOf().call('/v2/users/list').catch(() => null)]);
+    const acctHit = overviewAccountsCache.get(s.id);
+    const needUsers = !acctHit || Date.now() - acctHit.at >= 5 * 60 * 1000;
+    [st, ul] = await Promise.all([clientOf().call('/v2/server/status', { players: true }).catch(() => null), needUsers ? clientOf().call('/v2/users/list').catch(() => null) : Promise.resolve(null)]);
     if (!(st && st.ok && st.data) && s.remote) st = await clientOf().call('/v2/server/status', { players: true }).catch(() => null);
   }
   if (st && st.ok && st.data) {
@@ -1897,6 +2037,11 @@ async function instanceOverview(s) {
     }));
     if (ul && ul.ok && ul.data && Array.isArray(ul.data.users)) {
       base.accounts = ul.data.users.map((u) => ({ name: String(u.name || ''), group: String(u.group || '') }));
+      overviewAccountsCache.set(s.id, { at: Date.now(), accounts: base.accounts });
+      if (overviewAccountsCache.size > 64) overviewAccountsCache.delete(overviewAccountsCache.keys().next().value);
+    } else {
+      const acctHit2 = overviewAccountsCache.get(s.id);
+      if (acctHit2) base.accounts = acctHit2.accounts;
     }
     overviewLastGood.set(s.id, { at: Date.now(), world: base.world, playercount: base.playercount, maxplayers: base.maxplayers, players: base.players, accounts: base.accounts });
     return base;
@@ -1905,7 +2050,7 @@ async function instanceOverview(s) {
     const r = await channelAction(s, 'status').catch(() => null);
     const out = String((r && r.state) || '').toLowerCase();
     if (out.includes('active') && !out.includes('inactive')) base.state = 'starting';
-    else if (out.includes('inactive') || out.includes('failed')) { base.state = 'stopped'; overviewLastGood.delete(s.id); }
+    else if (out.includes('inactive') || out.includes('failed')) { base.state = 'stopped'; overviewLastGood.delete(s.id); overviewAccountsCache.delete(s.id); }
     else base.state = 'unreachable';
   }
   /* 探活偶发超时不把人数打回读不到：5 分钟内用上次成功值（明确停服的上面已清掉） */
@@ -1922,7 +2067,7 @@ let overviewInflight = null;
 function refreshOverview() {
   if (!overviewInflight) {
     overviewInflight = Promise.all((config.servers || []).map((s) => instanceOverview(s).catch(() => null)))
-      .then((items) => { overviewCache = { at: Date.now(), data: { servers: items.filter(Boolean), active: config.activeServer || '' } }; return overviewCache.data; })
+      .then((items) => { const slow = items.some((x) => x && x.state === 'unreachable'); overviewCache = { at: Date.now(), ttl: slow ? 30000 : 8000, data: { servers: items.filter(Boolean), active: config.activeServer || '' } }; return overviewCache.data; })
       .finally(() => { overviewInflight = null; });
   }
   return overviewInflight;
@@ -1932,7 +2077,7 @@ route('GET', '/api/servers/overview', async (req, res) => {
   const fresh = String(req.url || '').includes('fresh=1');
   /* stale-while-revalidate：有缓存先秒回旧的，后台刷新；冷启动才等探活（暂停的世界要等超时） */
   if (overviewCache.data && !fresh) {
-    if (now - overviewCache.at >= 8000) refreshOverview().catch(() => {});
+    if (now - overviewCache.at >= (overviewCache.ttl || 8000)) refreshOverview().catch(() => {});
     return sendJson(res, 200, { ok: true, data: overviewCache.data, cached: true });
   }
   const data = await refreshOverview();
@@ -2000,6 +2145,10 @@ route('POST', '/api/servers/instance-action', async (req, res) => {
     if (action === 'cmd') {
       const cmd = String(body.cmd || '').trim();
       if (!cmd) return sendJson(res, 400, { ok: false, error: '命令不能为空' });
+      if (!validGameCmd(cmd)) return sendJson(res, 400, { ok: false, error: '命令不合法：只能一行、最多 1000 字、不能带控制字符' });
+      if (isDangerCmd(cmd) && body.confirmDanger !== true) {
+        return sendJson(res, 409, { ok: false, needConfirm: true, dangerous: true, error: '这是危险命令（会停服/动玩家或世界数据），确认后再执行：' + redactCmd(cmd), data: { needConfirm: true, dangerous: true } });
+      }
       return done(await rest().call('/v3/server/rawcmd', { cmd }).catch((e) => ({ ok: false, error: e.message })), '命令已发到这个世界');
     }
     const player = String(body.player || '').trim();
@@ -2144,10 +2293,11 @@ function sshStreamLines(ch, cmd, input, onLine, timeoutMs) {
     const cp = execFile('ssh', built.args, { timeout: timeoutMs || 960000, maxBuffer: 16 * 1024 * 1024, env: built.env });
     let buf = ''; let errBuf = '';
     const feed = (chunk, isErr) => {
-      if (isErr) { errBuf += chunk; return; }
+      if (isErr) { errBuf = (errBuf + chunk).slice(-4000); return; }
       buf += chunk;
       let i;
       while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) onLine(line); }
+      if (buf.length > 65536) { onLine(buf.slice(0, 400)); buf = ''; } // 无换行洪流不许无限攒内存
     };
     if (cp.stdout) cp.stdout.on('data', (d) => feed(String(d), false));
     if (cp.stderr) cp.stderr.on('data', (d) => feed(String(d), true));
@@ -2218,7 +2368,7 @@ if (!name || /[\/\\:*?"<>|\u0000-\u001f]/.test(name) || name.startsWith('.')) {
             { timeout: 960000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, PANEL_TSHOCK_BIN: bin, PANEL_WORLDS_DIR: worldsDir } });
           let buf = ''; let errBuf = '';
           if (cp.stdout) cp.stdout.on('data', (d) => { buf += String(d); let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) say(l); } });
-          if (cp.stderr) cp.stderr.on('data', (d) => { errBuf += String(d); });
+          if (cp.stderr) cp.stderr.on('data', (d) => { errBuf = (errBuf + String(d)).slice(-4000); });
           cp.on('error', (e) => resolve({ ok: false, error: e.message }));
           cp.on('close', (code) => resolve({ ok: code === 0, code, error: errBuf.trim().slice(0, 300) }));
           try { cp.stdin.end(CREATE_WORLD_SCRIPT.replace("SEED=$5", "SEED=$5; [ \"$SEED\" = '-' ] && SEED=''")); } catch {}
@@ -2436,13 +2586,13 @@ async function scanRemoteMachine(m) {
     'b64(){ printf %s "$1" | base64 | tr -d "\\n"; }',
     'echo SCAN_BEGIN',
     'uname -s 2>/dev/null | sed "s/^/OS\\t/"',
-    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do r=$(eval echo "$r"); [ -d "$r" ] || continue;',
+    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do ' + shellExpandVar('r') + ' [ -d "$r" ] || continue;',
     ' find "$r" -maxdepth 7 \\( -name .cache -o -name .dotnet -o -name node_modules -o -name .local \\) -prune -o -type f \\( -name "TShock.Server" -o -name "TShock.Server.exe" -o -name "TerrariaServer*" \\) -print 2>/dev/null;',
     'done | sort -u | head -n 40 | while IFS= read -r f; do printf "BIN\\t%s\\n" "$(b64 "$f")"; done',
-    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do r=$(eval echo "$r"); [ -d "$r" ] || continue;',
+    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do ' + shellExpandVar('r') + ' [ -d "$r" ] || continue;',
     ' find "$r" -maxdepth 7 \\( -name .cache -o -name .dotnet -o -name node_modules -o -name .local \\) -prune -o -type f -name "*.wld" -print 2>/dev/null;',
     'done | sort -u | head -n 80 | while IFS= read -r f; do printf "WLD\\t%s\\t%s\\t%s\\n" "$(b64 "$f")" "$(stat -c %s "$f" 2>/dev/null || echo 0)" "$(stat -c %Y "$f" 2>/dev/null || echo 0)"; done',
-    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do r=$(eval echo "$r"); [ -d "$r" ] || continue;',
+    'for r in ' + roots.map((r) => shellQuote(String(r))).join(' ') + '; do ' + shellExpandVar('r') + ' [ -d "$r" ] || continue;',
     ' find "$r" -maxdepth 7 \\( -name .cache -o -name .dotnet -o -name node_modules -o -name .local \\) -prune -o -type f -path "*/tshock/config.json" -print 2>/dev/null;',
     'done | sort -u | head -n 40 | while IFS= read -r f; do sz=$(stat -c %s "$f" 2>/dev/null || echo 0); if [ "$sz" -lt 262144 ]; then printf "CFG\\t%s\\t%s\\n" "$(b64 "$f")" "$(base64 < "$f" | tr -d "\\n")"; fi; done',
     'if command -v systemctl >/dev/null 2>&1; then systemctl list-units --type=service --all --no-legend --no-pager 2>/dev/null | grep -iE "terraria|tshock" | head -n 40 | while read -r unit load active rest; do printf "SVC\\t%s\\t%s\\n" "$unit" "$active"; done; fi',
@@ -2585,6 +2735,13 @@ route('POST', '/api/remote-machines/scan', async (req, res) => {
  * Linux 全流程；Windows 目标机需先开 OpenSSH Server，面板用 PowerShell 命令部署。
  * 不覆盖已有目录；私钥不回显；下载只许 GitHub 官方 Release 与用户填的 https 插件链接。 */
 const deployJobs = new Map();
+function pruneDeployJobs() {
+  if (deployJobs.size <= 20) return;
+  for (const [k, v] of deployJobs) {
+    if (deployJobs.size <= 20) break;
+    if (v.state !== 'running') deployJobs.delete(k);
+  }
+}
 let tshockVersionsCache = { at: 0, data: null };
 async function tshockReleases() {
   if (tshockVersionsCache.data && Date.now() - tshockVersionsCache.at < 3600000) return tshockVersionsCache.data;
@@ -2623,6 +2780,7 @@ route('POST', '/api/remote-machines/deploy', async (req, res) => {
   const token = crypto.randomBytes(24).toString('hex');
   const job = { id: newJobId('dep_'), machineId: m.id, os: osKind, version, worldName, port, restPort, slug, dryRun: !!body.dryRun, state: 'running', steps: [], error: '', instanceId: '' };
   deployJobs.set(job.id, job);
+  pruneDeployJobs();
   const step = (name, ok, note) => job.steps.push({ name, ok: !!ok, note: String(note || '').slice(0, 300), at: Date.now() });
   sendJson(res, 200, { ok: true, data: { jobId: job.id } });
   (async () => {
@@ -2646,7 +2804,7 @@ if [ -e "$BASE" ]; then echo "目录已存在，不覆盖：$BASE"; exit 3; fi
 mkdir -p "$BASE/server" "$BASE/data/Worlds" "$BASE/data/tshock"
 cd "$BASE/server"
 curl -fsSL -o tshock.zip '${asset.url}'
-python3 -c "import zipfile;zipfile.ZipFile('tshock.zip').extractall('.')" || unzip -o tshock.zip >/dev/null
+python3 -c "import zipfile,sys;z=zipfile.ZipFile('tshock.zip');bad=[n for n in z.namelist() if n.startswith('/') or '..' in n.replace(chr(92),'/').split('/')];sys.exit(1) if bad else z.extractall('.')"
 chmod +x TShock.Server 2>/dev/null || true
 if ! command -v dotnet >/dev/null 2>&1 && [ ! -x "$HOME/.dotnet/dotnet" ]; then curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh && bash /tmp/dotnet-install.sh --channel 9.0 --install-dir "$HOME/.dotnet" >/dev/null; fi
 export PATH="$HOME/.dotnet:$PATH"
@@ -2708,6 +2866,9 @@ Write-Output DEPLOY_STARTED`;
       job.state = 'failed'; job.error = e.message;
       step('失败', false, e.message);
       audit(req, 'remote-machines.deploy', { machineId: m.id, os: osKind, version, worldName, port, ok: false }, 'warn');
+    } finally {
+      pruneDeployJobs();
+      setTimeout(() => deployJobs.delete(job.id), 30 * 60 * 1000).unref?.();
     }
   })();
 });
@@ -3568,7 +3729,7 @@ function httpsGetJson(url, resolve, reject) {
 route('POST', '/api/logout', async (req, res) => {
   const session = getSession(req);
   if (session) { sessions.delete(session.key); saveSessions(); }
-  res.setHeader('Set-Cookie', 'plaza_sid=; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
   sendJson(res, 200, { ok: true });
 });
 
@@ -3582,26 +3743,33 @@ route('POST', '/api/password', async (req, res) => {
   const current = body.currentPassword !== undefined ? body.currentPassword
     : (body.current !== undefined ? body.current : body.oldPassword);
   if (config.panelPasswordSet || current !== undefined) {
+    const pwKey = loginKey(clientIp(req) + '|pwchange');
+    if (loginLockLeft(pwKey) > 0) return sendJson(res, 429, { ok: false, error: '当前密码试错太多次，已锁定，请稍后再试' });
     if (typeof current !== 'string' || !current || !passwordOk(current)) {
+      noteLoginFail(pwKey);
       audit(req, 'panel.password', null, 'bad-current');
+      await new Promise((r) => setTimeout(r, 600));
       return sendJson(res, 403, { ok: false, error: '当前密码不对，没改成。改密码要先填现在的面板密码。' });
     }
+    loginFails.delete(pwKey);
   }
-  if (String(body.password) === String(config.panelPassword || '')) {
+  if (passwordOk(body.password)) {
     return sendJson(res, 400, { ok: false, error: '新密码和现在的一样，换一个' });
   }
-  config.panelPassword = String(body.password);
+  setPanelPassword(config, String(body.password));
   config.panelPasswordSet = true;
+  tempPanelPassword = '';
   saveConfig();
   // 吊销其他会话：改密往往就是因为怀疑泄露，旧会话不能继续挂着
   const me = getSession(req);
   let kicked = 0;
   for (const key of [...sessions.keys()]) {
-    if (me && key === me.key) continue;
     sessions.delete(key);
     kicked++;
   }
-  if (kicked) saveSessions();
+  // 当前会话也轮换新 sid（旧 sid 立即作废）
+  const newSid = createSession(clientIp(req));
+  res.setHeader('Set-Cookie', sessionCookie(req, newSid, SESSION_TTL / 1000));
   audit(req, 'panel.password', { kicked }, 'ok');
   sendJson(res, 200, { ok: true, kicked });
 });
@@ -3649,7 +3817,7 @@ route('GET', '/api/password/state', async (req, res) => {
   sendJson(res, 200, {
     ok: true,
     enabled: passwordOn(),
-    hasPassword: !!config.panelPassword,
+    hasPassword: !!(config.panelPasswordHash || config.panelPassword),
     lanOpen: String(config.panelHost || '127.0.0.1') !== '127.0.0.1' && String(config.panelHost) !== 'localhost',
     host: config.panelHost
   });
@@ -3696,6 +3864,29 @@ try {
   console.error('角色管理模块注册失败：', e && e.message);
 }
 
+
+/* 参观/demo 响应字段裁剪（安全扫描低1）：运维字段不给未登录的人看，
+   只留界面展示需要的。递归删，新增 demo 字段默认也过这一道。 */
+const GUEST_STRIP_KEYS = new Set([
+  'restPort', 'dir', 'worldsDir', 'playersDir', 'dataDir', 'root', 'exe',
+  'libraryId', 'sharedDir', 'canRemoteControl', 'machineId', 'remoteMachineId',
+  'serviceName', 'worldKey', 'host', 'startCmd', 'stopCmd', 'statusCmd', 'proxy',
+  'keyFingerprint', 'hasKey', 'hasPassword', 'sshTestOkAt', 'detectedBy', 'user',
+  'ip', 'uuid', 'pid', 'controlNote'
+]);
+function stripGuestFields(v) {
+  if (Array.isArray(v)) return v.map(stripGuestFields);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      if (GUEST_STRIP_KEYS.has(k)) continue;
+      out[k] = stripGuestFields(val);
+    }
+    return out;
+  }
+  return v;
+}
+
 /* 参观模式演示数据：真实接口收口后，界面靠这套假数据把各页走一遍，不碰真服务器。 */
 function guestDemo(pathname, url) {
   const servers = demo.servers();
@@ -3734,9 +3925,9 @@ function guestDemo(pathname, url) {
     case '/api/store/installed': return { ok: true, exists: true, dir: 'ServerPlugins（演示）', source: { label: active.name }, plugins: demo.installedPlugins() };
     case '/api/autobackup': return { ok: true, settings: { enabled: true, everyHours: 6, keep: 14 }, lastRun: Date.now() - 7200000, nextAt: Date.now() + 14400000, total: demo.backups().length, count: demo.backups().length, recent: demo.backups() };
     case '/api/autorestart': return { ok: true, settings: { enabled: true, everyHours: 6, idleOnly: true }, lastRestart: Date.now() - 10800000, lastRestartMode: 'auto', nextAt: Date.now() + 10800000, count: 42, lastSkip: '', lastSkipAt: 0, instances: demo.overview().map((x, i) => ({ id: x.id, name: x.name, machine: x.machine, disabled: false, nextDue: Date.now() + (i + 1) * 1200000, lastRestart: Date.now() - 10800000 + i * 1200000, lastSkip: '' })) };
-    case '/api/vanilla/status': return { ok: true, data: { running: false, port: 7778, portOpen: false, exe: '', dirExists: false, address: '', players: [], playercount: 0 } };
+    case '/api/vanilla/status': return { ok: true, _demo: true, data: { running: false, port: 7778, portOpen: false, exe: '', dirExists: false, address: '', players: [], playercount: 0, _demo: true } };
     case '/api/vanilla/worlds': return { ok: true, dir: '', current: '', worlds: [] };
-    case '/api/stats/online': return { ok: true, points: demo.onlineStats(), data: { points: demo.onlineStats() } };
+    case '/api/stats/online': return { ok: true, _demo: true, points: demo.onlineStats(), data: { points: demo.onlineStats(), _demo: true } };
     case '/api/panel-plugins': return { ok: true, data: { apiVersion: 1, dir: '', list: [] } };
     default: return null;
   }
@@ -3811,7 +4002,8 @@ async function mergePlayerClasses(status) {
   return status;
 }
 
-route('GET', '/api/state', async (req, res) => {
+let _stateInflight = null; // 并发轮询共用同一轮探活，REST 卡住时不堆积
+async function computeStatePayload() {
   const mode = currentMode();
   let status = null;
   let world = null;
@@ -3824,7 +4016,7 @@ route('GET', '/api/state', async (req, res) => {
     world = demo.world().data;
     conn.connected = true;
     conn.error = '';
-  } else if (config.tshock.token || (config.tshock.user && config.tshock.secret)) {
+  } else if (config.tshock.token || (config.tshock.user && hasTshockSecret())) {
     // 令牌可能在服务器重启后失效了，先试着自动续一张
     const [s0, w0] = config.tshock.token
       ? await Promise.all([callTs('/v2/server/status', { players: true, rules: false }), callTs('/world/read')])
@@ -3847,7 +4039,7 @@ route('GET', '/api/state', async (req, res) => {
   const worlds = store.listFiles(config.paths.worlds, store.WORLD_EXT);
   const players = store.listFiles(config.paths.players, store.PLAYER_EXT);
 
-  sendJson(res, 200, {
+  return {
     ok: true,
     mode,
     conn: { connected: conn.connected, error: conn.error, checkedAt: conn.checkedAt, latency: conn.latency },
@@ -3858,7 +4050,11 @@ route('GET', '/api/state', async (req, res) => {
       players: { dir: config.paths.players, exists: players.exists, count: players.files.length, latest: players.files[0] || null }
     },
     backups: store.listBackups(config.paths.backups).slice(0, 8)
-  });
+  };
+}
+route('GET', '/api/state', async (req, res) => {
+  if (!_stateInflight) _stateInflight = computeStatePayload().finally(() => { _stateInflight = null; });
+  sendJson(res, 200, await _stateInflight);
 });
 
 route('GET', '/api/status', async (req, res) => {
@@ -3961,8 +4157,17 @@ route('POST', '/api/cmd', async (req, res) => {
   const body = await readBody(req);
   const cmd = String(body.cmd || '').trim();
   if (!cmd) return sendJson(res, 400, { ok: false, error: '命令不能为空' });
+  if (!validGameCmd(cmd)) return sendJson(res, 400, { ok: false, error: '命令不合法：只能一行、最多 1000 字、不能带控制字符' });
+  if (isDangerCmd(cmd) && body.confirmDanger !== true) {
+    return sendJson(res, 409, { ok: false, needConfirm: true, dangerous: true, error: '这是危险命令（会停服/动玩家或世界数据），确认后再执行：' + redactCmd(cmd) });
+  }
+  // 命令和广播一样先绑目标世界：REST 端口/令牌串到别的世界时不发，防命令打错服
+  if (currentMode() !== 'demo') {
+    const target = await verifyActiveRestTarget();
+    if (!target.ok) return sendJson(res, 409, { ok: false, error: target.error });
+  }
   const r = await callTs('/v3/server/rawcmd', { cmd });
-  audit(req, 'console.cmd', { cmd }, r.ok ? 'ok' : r.error);
+  audit(req, 'console.cmd', { cmd: redactCmd(cmd) }, r.ok ? 'ok' : r.error);
   sendJson(res, r.ok ? 200 : 502, r.ok ? { ok: true, data: r.data } : { ok: false, error: r.error });
 });
 
@@ -4654,7 +4859,7 @@ route('POST', '/api/server/proc/input', async (req, res) => {
   const line = String(body.line == null ? '' : body.line);
   try {
     proc.sendInput(line);
-    audit(req, 'server.proc.input', { line: line.slice(0, 120) }, 'ok');
+    audit(req, 'server.proc.input', { line: redactCmd(line) }, 'ok');
     sendJson(res, 200, { ok: true });
   } catch (err) {
     sendJson(res, 400, { ok: false, error: err.message, code: err.code || '' });
@@ -4949,11 +5154,17 @@ route('POST', '/api/files/upload', async (req, res) => {
   const kind = body.kind === 'players' ? 'players' : 'worlds';
   const name = String(body.name || '').trim();
   const ext = kind === 'worlds' ? '.wld' : '.plr';
-  if (!name || /[\\/]/.test(name) || name.includes('..') || !name.toLowerCase().endsWith(ext)) return sendJson(res, 400, { ok: false, error: '文件名不合法，只接受 ' + ext + ' 文件' });
-  const buf = Buffer.from(String(body.dataBase64 || ''), 'base64');
+  if (!store.validSaveName(name, kind)) return sendJson(res, 400, { ok: false, error: '文件名不合法，只接受 ' + ext + ' 文件' });
+  const b64 = String(body.dataBase64 || '');
+  if (!b64 || b64.length > 140 * 1024 * 1024 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64.replace(/\s+/g, ''))) return sendJson(res, 400, { ok: false, error: '文件内容不是合法的 base64' });
+  const buf = Buffer.from(b64, 'base64');
   if (!buf.length) return sendJson(res, 400, { ok: false, error: '文件是空的' });
   if (buf.length > 100 * 1024 * 1024) return sendJson(res, 400, { ok: false, error: '文件超过 100 MB，不传' });
   const act = activeServerOf(config);
+  if (kind === 'players' && body.overwrite && act) {
+    const st = await instanceRunningState(act).catch(() => ({ state: 'unknown', reason: '状态问不到' }));
+    if (st.state !== 'stopped') return sendJson(res, 409, { ok: false, error: st.state === 'running' ? '这个世界正在运行，覆盖人物存档会被关服保存冲掉，先停服再传' : '这个世界状态问不到（' + (st.reason || '') + '），没覆盖人物存档' });
+  }
   if (kind === 'worlds' && body.overwrite) {
     if (!act) return sendJson(res, 409, { ok: false, error: '还没有接入世界，分不清这张图是不是正在运行，没覆盖' });
     const guard = await assertMapNotInUse(act, name);
@@ -4969,10 +5180,12 @@ route('POST', '/api/files/upload', async (req, res) => {
     if (!dir) return sendJson(res, 400, { ok: false, error: '还没有配置存档目录' });
     fs.mkdirSync(dir, { recursive: true });
     const target = store.safeJoin(dir, name);
+    if (store.isSymlink(target)) return sendJson(res, 409, { ok: false, error: '目标文件是符号链接，为安全没覆盖，先手动处理它' });
     if (fs.existsSync(target) && !body.overwrite) return sendJson(res, 409, { ok: false, error: '已有同名文件，勾选覆盖再传' });
     if (fs.existsSync(target)) fs.copyFileSync(target, target + '.before-upload-' + store.stamp());
-    fs.writeFileSync(target + '.panel-uploading', buf);
-    fs.renameSync(target + '.panel-uploading', target);
+    const tmpUp = target + '.panel-uploading-' + process.pid + '-' + Date.now();
+    fs.writeFileSync(tmpUp, buf, { flag: 'wx' });
+    fs.renameSync(tmpUp, target);
     audit(req, 'file.upload', { kind, name, size: buf.length }, 'ok');
     sendJson(res, 200, { ok: true, name, size: buf.length, source: instanceSource(act), dir });
   } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
@@ -5119,7 +5332,7 @@ async function serverRunningNow(s) {
   if (s.remote) return !!(await instanceRuntime(s).catch(() => null));
   // TShock：REST 端口在听，或者本机有匹配这台实例的 TShock.Server 进程，才算在跑。
   // 不能看对外游戏端口：云上 7777/7779 由 Dimensions 代理监听，TShock 关了它还在。
-  if (await probeServerPort(s.host || '127.0.0.1', Number(s.restPort || 7878))) return true;
+  if (await probeServerPort(s.host || '127.0.0.1', Number(s.restPort || 7878), { allowConnect: true })) return true;
   try { return (await instanceProcs(s)).length > 0; } catch { return false; }
 }
 
@@ -5291,6 +5504,7 @@ route('GET', '/api/backups', async (req, res) => {
 
 route('GET', '/api/backups/files', async (req, res, url) => {
   const name = url.searchParams.get('name') || '';
+  if (!name || /[\\/]/.test(name) || name.includes('..')) return sendJson(res, 400, { ok: false, error: '备份名不合法' });
   try {
     const dir = store.safeJoin(config.paths.backups, name);
     const files = [];
@@ -5299,7 +5513,7 @@ route('GET', '/api/backups/files', async (req, res, url) => {
       if (!fs.existsSync(sub)) continue;
       for (const f of fs.readdirSync(sub)) {
         const full = path.join(sub, f);
-        if (fs.statSync(full).isFile()) files.push({ kind, name: f, size: fs.statSync(full).size });
+        if (!store.isSymlink(full) && store.validSaveName(f, kind) && fs.statSync(full).isFile()) files.push({ kind, name: f, size: fs.statSync(full).size });
       }
     }
     sendJson(res, 200, { ok: true, files });
@@ -5323,7 +5537,8 @@ route('POST', '/api/backups/delete', async (req, res) => {
 
 route('POST', '/api/backups/create', async (req, res) => {
   const body = await readBody(req);
-  const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds : ['worlds', 'players'];
+  const kinds = (Array.isArray(body.kinds) ? body.kinds.filter((k) => k === 'worlds' || k === 'players') : []);
+  if (!kinds.length) kinds.push('worlds', 'players');
   const actBk = activeServerOf(config);
   if (actBk && actBk.remote) {
     try {
@@ -5336,6 +5551,7 @@ route('POST', '/api/backups/create', async (req, res) => {
         fs.mkdirSync(path.join(target, kind), { recursive: true });
         for (const f of listed.files) {
           const r = await remoteReadFile(actBk, kind, f.name);
+          if (!store.validSaveName(f.name, kind)) continue;
           fs.writeFileSync(path.join(target, kind, f.name), r.buf);
           copied.push({ kind, name: f.name, size: r.buf.length });
         }
@@ -5386,6 +5602,8 @@ route('POST', '/api/backups/restore', async (req, res) => {
   try {
     const actRs = activeServerOf(config);
     const kindRs = body.kind === 'players' ? 'players' : 'worlds';
+    if (!store.validSaveName(String(body.name || ''), kindRs)) throw new Error('文件名不合法，只接受 ' + (kindRs === 'players' ? '.plr' : '.wld') + ' 文件');
+    if (!body.backup || /[\\/]/.test(String(body.backup)) || String(body.backup).includes('..')) throw new Error('备份名不合法');
     if (kindRs === 'worlds') {
       if (!actRs) throw new Error('还没有接入世界，分不清这张图是不是正在运行，没恢复覆盖');
       const guard = await assertMapNotInUse(actRs, String(body.name || ''));
@@ -5394,7 +5612,7 @@ route('POST', '/api/backups/restore', async (req, res) => {
     let result;
     if (actRs && actRs.remote) {
       const src = store.safeJoin(path.join(store.safeJoin(config.paths.backups, String(body.backup || '')), kindRs), String(body.name || ''));
-      if (!fs.existsSync(src)) throw new Error('备份里没有这个文件');
+      if (store.isSymlink(src) || !fs.existsSync(src) || !fs.statSync(src).isFile()) throw new Error('备份里没有这个文件');
       const r = await remoteWriteFile(actRs, kindRs, String(body.name || ''), fs.readFileSync(src), true);
       result = { restored: body.name, destDir: r.dir, source: instanceSource(actRs) };
     } else {
@@ -5531,7 +5749,7 @@ route('POST', '/api/store/download', async (req, res) => {
       const base = path.basename(u.pathname) || '';
       const hint = String(body.name || '');
       if (!/\.(dll|zip)$/i.test(base) && !/\.(dll|zip)$/i.test(hint)) throw new Error('只接受 .dll 或 .zip 的下载地址');
-      const resp = await fetch(u, { signal: AbortSignal.timeout(30000) });
+      const resp = await fetchPublic(u, { signal: AbortSignal.timeout(30000) });
       if (!resp.ok) throw new Error(`下载失败：HTTP ${resp.status}`);
       const buf = Buffer.from(await resp.arrayBuffer());
       if (buf.length > 20 * 1024 * 1024) throw new Error('文件超过 20 MB，拒绝落盘');
@@ -5814,7 +6032,7 @@ function detectFingerprint() {
     machines: remoteMachines().map((m) => [m.id, m.name, m.host, m.port, m.user, m.startCmd, m.stopCmd, m.statusCmd, m.proxy, m.paused]),
     tshock: [config.tshock && config.tshock.dir, config.tshock && config.tshock.restPort, config.tshock && config.tshock.serverPort, !!(config.tshock && config.tshock.token)],
     paths: config.paths,
-    passwordLen: String(config.panelPassword || '').length,
+    passwordLen: Number(config.panelPasswordLen || 0) || (config.panelPasswordHash ? 10 : String(config.panelPassword || '').length),
   };
   return crypto.createHash('sha256').update(JSON.stringify(slice)).digest('hex');
 }
@@ -7055,10 +7273,15 @@ function agentTools() {
         let cmd = String(a.command || '').trim();
         if (!cmd) return { ok: false, error: '命令是空的' };
         if (!cmd.startsWith('/')) cmd = '/' + cmd;
+        if (!validGameCmd(cmd)) return { ok: false, error: '命令不合法：只能一行、最多 1000 字、不能带控制字符' };
+        if (currentMode() !== 'demo') {
+          const target = await verifyActiveRestTarget();
+          if (!target.ok) return { ok: false, error: target.error };
+        }
         const r = await callTs('/v3/server/rawcmd', { cmd });
         if (!r.ok) return { ok: false, error: r.error || '服务器没接受这条命令' };
         const resp = (r.data && (r.data.response || r.data.status)) || '';
-        return { ok: true, note: '已执行 ' + cmd + (resp ? '：' + String(resp).slice(0, 120) : ''), data: r.data };
+        return { ok: true, note: '已执行 ' + redactCmd(cmd) + (resp ? '：' + String(resp).slice(0, 120) : ''), data: r.data };
       },
     },
     {
@@ -7069,7 +7292,7 @@ function agentTools() {
       run: async (a) => {
         const line = String(a.line == null ? '' : a.line);
         proc.sendInput(line);
-        return { ok: true, note: '已输入：' + line.slice(0, 80) };
+        return { ok: true, note: '已输入：' + redactCmd(line).slice(0, 80) };
       },
     },
     {
@@ -7386,7 +7609,7 @@ function agentTools() {
       run: async (a) => {
         const key = String(a.key || '').trim();
         // 递归打码：任何层级的 password/token/secret/apiKey/dsn 都不给模型看原文
-        const SECRET_KEY = /(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|dsn|credential)/i;
+        const SECRET_KEY = /(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|dsn|credential|salt|hash)/i;
         const mask = (o) => {
           if (Array.isArray(o)) return o.map(mask);
           if (!o || typeof o !== 'object') return o;
@@ -7396,6 +7619,7 @@ function agentTools() {
           }
           return c;
         };
+        if (key && key.split('.').some((seg) => SECRET_KEY.test(seg))) return { ok: true, note: key + ' = ***（密钥不给模型看）', key, value: '***' };
         if (!key) return { ok: true, note: '面板配置概览', config: mask(config) };
         let cur = config;
         for (const seg of key.split('.')) {
@@ -7501,7 +7725,7 @@ function agentTools() {
         let local = '';
         let base = String(a.name || '').trim();
         if (/^https?:\/\//i.test(src)) {
-          const res = await fetch(src, { signal: AbortSignal.timeout(120000) });
+          const res = await fetchPublic(src, { signal: AbortSignal.timeout(120000) });
           if (!res.ok) return { ok: false, error: '下载失败：HTTP ' + res.status };
           const buf = Buffer.from(await res.arrayBuffer());
           if (!base) {
@@ -7570,9 +7794,9 @@ function agentTools() {
 const agentSessions = new Map();
 const AGENT_SESSION_TTL = 30 * 60 * 1000;
 
-function saveAgentSession(history) {
+function saveAgentSession(history, pending, permission) {
   const sid = crypto.randomBytes(12).toString('hex');
-  agentSessions.set(sid, { history, at: Date.now() });
+  agentSessions.set(sid, { history, pending: pending || null, permission: permission || 'confirm', at: Date.now() });
   if (agentSessions.size > 60) {
     const old = Array.from(agentSessions.entries())
       .sort((a, b) => a[1].at - b[1].at)
@@ -8107,11 +8331,18 @@ route('POST', '/api/ai/nl2cmd', async (req, res) => {
     { maxTokens: 300, temperature: 0 }
   );
   if (!r.ok) return sendJson(res, 502, { ok: false, error: r.error });
-  const commands = String(r.content || '').split(/\n+/).map((x) => x.trim().replace(/^`+|`+$/g, '')).filter((x) => x.startsWith('/')).slice(0, 10);
-  if (!commands.length) return sendJson(res, 200, { ok: false, error: '没翻出命令，换个说法试试，例如「把时间调到晚上」' });
-  const dangerous = commands.some((c) => /^\/(ban|kick|butcher|kill|stop|exit|reload|user|group|world)/i.test(c));
-  audit(req, 'ai.nl2cmd', { text, commands }, 'ok');
-  sendJson(res, 200, { ok: true, commands, dangerous });
+  // AI 输出不可信：只收一行一条、命令名合法、无 shell/多命令分隔符的；其余进 rejected 明示被拦
+  const rawCmds = String(r.content || '').split(/\n+/).map((x) => x.trim().replace(/^`+|`+$/g, '')).filter((x) => x.startsWith('/')).slice(0, 10);
+  const commands = [];
+  const rejected = [];
+  for (const c of rawCmds) {
+    if (validGameCmd(c) && c.length <= 300 && /^\/[A-Za-z][A-Za-z0-9_-]*(\s|$)/.test(c) && !/[;|&$`\\]/.test(c)) commands.push(c);
+    else rejected.push(c.slice(0, 80));
+  }
+  if (!commands.length) return sendJson(res, 200, { ok: false, error: '没翻出命令，换个说法试试，例如「把时间调到晚上」', rejected });
+  const dangerous = commands.some((c) => /^\/(ban|unban|kick|butcher|kill|stop|exit|off|restart|shutdown|reload|user|group|perm|sudo|world|createaccount|register|login|password|passwd|auth|give|item|heal|buff|tp|teleport|mute|unmute|clear|settle|hardmode|save|autosave)\b/i.test(c));
+  audit(req, 'ai.nl2cmd', { text, commands: commands.map(redactCmd), rejected: rejected.length }, 'ok');
+  sendJson(res, 200, { ok: true, commands, dangerous, rejected, reply: dangerous ? '这些命令会动玩家/世界数据，执行前看清楚。' : '生成好了，点命令执行。' });
 });
 route('POST', '/api/ai/test', async (req, res) => {
   const b = await readBody(req);
@@ -8372,11 +8603,11 @@ route('POST', '/api/ai/agent/start', async (req, res) => {
   const text = String(body.text || '').trim();
   if (!text) return sendJson(res, 400, { ok: false, error: '说点什么' });
   if (text.length > 2000) return sendJson(res, 400, { ok: false, error: '一次说太多，拆成几句' });
-  const permission = ['readonly', 'confirm', 'full'].includes(body.permission) ? body.permission : config.ai.permission || 'confirm';
+  const permission = ['readonly', 'confirm', 'full'].includes(config.ai.permission) ? config.ai.permission : 'confirm';
   const r = await agentInstance().run({ history: [{ role: 'user', content: text }], permission });
   audit(req, 'ai.agent.start', { text: text.slice(0, 200), permission }, r.ok ? 'ok' : r.error);
   const out = packResult(r);
-  if (out.needConfirm) out.sid = saveAgentSession(r.history);
+  if (out.needConfirm) out.sid = saveAgentSession(r.history, r.needConfirm, permission);
   sendJson(res, r.ok ? 200 : 502, out);
 });
 
@@ -8385,19 +8616,21 @@ route('POST', '/api/ai/agent/continue', async (req, res) => {
   const s = takeAgentSession(body.sid);
   if (!s) return sendJson(res, 400, { ok: false, error: '这一步过期了（超过 30 分钟或面板重启过），把需求再说一遍' });
   const allow = !!body.allow;
-  const permission = ['readonly', 'confirm', 'full'].includes(body.permission) ? body.permission : config.ai.permission || 'confirm';
+  const permission = s.permission || 'confirm';
+  const pending = s.pending || null;
   let history = s.history;
   let approved = null;
   if (allow) {
-    approved = { tool: String(body.tool || ''), args: body.args || {}, thought: String(body.thought || '') };
+    if (!pending || !pending.tool) return sendJson(res, 400, { ok: false, error: '没有待确认的动作' });
+    approved = { tool: pending.tool, args: pending.args || {}, thought: pending.thought || '' };
   } else {
-    history = history.concat([{ role: 'user', content: '【系统】用户拒绝了「' + String(body.tool || '') + '」这一步，别再重复它，换个办法或者问他为什么' }]);
+    history = history.concat([{ role: 'user', content: '【系统】用户拒绝了「' + String((pending && pending.tool) || '') + '」这一步，别再重复它，换个办法或者问他为什么' }]);
   }
   agentSessions.delete(String(body.sid));
   const r = await agentInstance().run({ history, permission, approved });
-  audit(req, 'ai.agent.continue', { allow, tool: body.tool || '' }, r.ok ? 'ok' : r.error);
+  audit(req, 'ai.agent.continue', { allow, tool: (pending && pending.tool) || '' }, r.ok ? 'ok' : r.error);
   const out = packResult(r);
-  if (out.needConfirm) out.sid = saveAgentSession(r.history);
+  if (out.needConfirm) out.sid = saveAgentSession(r.history, r.needConfirm, permission);
   sendJson(res, r.ok ? 200 : 502, out);
 });
 
@@ -8719,6 +8952,55 @@ route('POST', '/api/panel/firewall', async (req, res) => {
 function tshockCfgPath(dir) {
   return path.join(dir, 'tshock', 'config.json');
 }
+/* dir 校验：必须存在、非根目录、config 真实路径落在 dir/tshock 内（防符号链接逃逸） */
+function validateTshockDir(raw) {
+  const dir = String(raw || '').trim();
+  if (!dir || dir.includes('\0')) return { ok: false, error: '先填 TShock 服务器根目录' };
+  let real;
+  try { real = fs.realpathSync(path.resolve(dir)); } catch { return { ok: false, error: '目录不存在：' + dir }; }
+  if (real === path.parse(real).root) return { ok: false, error: '目录不能是根目录' };
+  try { if (!fs.statSync(real).isDirectory()) return { ok: false, error: '不是目录：' + dir }; } catch { return { ok: false, error: '目录读不到：' + dir }; }
+  const cfg = path.join(real, 'tshock', 'config.json');
+  if (fs.existsSync(cfg)) {
+    let cfgReal;
+    try { cfgReal = fs.realpathSync(cfg); } catch { return { ok: false, error: 'config.json 读不到' }; }
+    if (path.dirname(cfgReal) !== path.join(real, 'tshock')) return { ok: false, error: 'tshock/config.json 是指向目录外的链接，拒绝' };
+  }
+  return { ok: true, dir: real, configPath: cfg };
+}
+/* connect host 校验：只许主机名/IP，堵云元数据与 URL 注入。
+   私网/回环/链路本地默认拦截（防拿面板探内网、打面板自己），白名单例外：
+   ① 本机 REST 默认口 127.0.0.1:7878（面板与 TShock 同机部署的正常用法）；
+   ② 已写进配置的 host:port（config.tshock 与 config.servers，含 SSH 隧道口），
+      这些是服主自己配好的连接，自动续令牌也要走它。
+   其余私网地址要连，先在服务器配置里登记，或改用公网 IP/域名。 */
+function tshockHostWhitelisted(host, port) {
+  const low = host.toLowerCase();
+  if ((low === '127.0.0.1' || low === 'localhost') && port === 7878) return true;
+  const known = [];
+  if (config && config.tshock) known.push(config.tshock);
+  if (config && Array.isArray(config.servers)) known.push(...config.servers);
+  return known.some((s) => s && String(s.host || '').toLowerCase() === low && Number(s.restPort) === port);
+}
+function validateTshockHost(raw, rawPort) {
+  const host = String(raw || '127.0.0.1').trim();
+  const port = Number(rawPort || 7878);
+  if (!/^[A-Za-z0-9._-]+$/.test(host) || host.length > 253) return { ok: false, error: '主机名/IP 格式不对' };
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: '端口不对' };
+  const low = host.toLowerCase().replace(/\.$/, '');
+  if (low === 'metadata.google.internal' || low.startsWith('169.254.'))
+    return { ok: false, error: '这个地址不许连' };
+  // 纯数字/十六进制拼写（0x7f000001、2130706433）会被 URL 解析器当 IP，一律拒
+  if (/^[0-9a-fx.]+$/i.test(host) && /\d/.test(host) && !/^\d+\.\d+\.\d+\.\d+$/.test(host))
+    return { ok: false, error: '这个地址不许连' };
+  const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(host);
+  const priv = isIp
+    ? isPrivateIp(host)
+    : low === 'localhost' || ['.localhost', '.local', '.internal', '.intranet', '.home', '.lan', '.corp', '.private'].some((s) => low.endsWith(s)) || !low.includes('.');
+  if (priv && !tshockHostWhitelisted(host, port))
+    return { ok: false, error: '这个地址不许连（私网/本机地址已拦截；本机 REST 请用 127.0.0.1:7878，远程机器请填公网 IP/域名）' };
+  return { ok: true, host, port, priv };
+}
 
 /* 长期令牌：把令牌写进 TShock 的 ApplicationRestTokens，
    这样游戏重启后令牌依然有效，面板不用重新连接。
@@ -8731,7 +9013,7 @@ function longTermCfgCandidates(dirHint) {
   const act = activeServerOf(config);
   if (act) { add(act.dataDir); add(act.dir); }
   add(config.tshock.dir);
-  return dirs.map((d) => tshockCfgPath(d));
+  return dirs.map((d) => validateTshockDir(d)).filter((v) => v.ok).map((v) => v.configPath);
 }
 function longTermSnippet(token, username) {
   return JSON.stringify({ ApplicationRestTokens: { [token]: { Username: username || 'superadmin', UserGroupName: 'superadmin' } } }, null, 2);
@@ -8775,9 +9057,10 @@ function currentLongTermState() {
 }
 
 route('GET', '/api/tshock/detect', async (req, res, url) => {
-  const dir = String(url.searchParams.get('dir') || config.tshock.dir || '').trim();
-  if (!dir) return sendJson(res, 400, { ok: false, error: '先填 TShock 服务器根目录（有 TShock.Server.exe 那层）' });
-  const p = tshockCfgPath(dir);
+  const v = validateTshockDir(url.searchParams.get('dir') || config.tshock.dir || '');
+  if (!v.ok) return sendJson(res, 400, { ok: false, error: v.error });
+  const dir = v.dir;
+  const p = v.configPath;
   if (!fs.existsSync(p)) {
     return sendJson(res, 404, {
       ok: false,
@@ -8812,10 +9095,12 @@ route('GET', '/api/tshock/detect', async (req, res, url) => {
 
 route('POST', '/api/tshock/enable-rest', async (req, res) => {
   const body = await readBody(req);
-  const dir = String(body.dir || config.tshock.dir || '').trim();
+  const v = validateTshockDir(body.dir || config.tshock.dir || '');
   const port = Number(body.port || 7878);
-  if (!dir) return sendJson(res, 400, { ok: false, error: '先填 TShock 服务器根目录' });
-  const p = tshockCfgPath(dir);
+  if (!v.ok) return sendJson(res, 400, { ok: false, error: v.error });
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return sendJson(res, 400, { ok: false, error: '端口不对' });
+  const dir = v.dir;
+  const p = v.configPath;
   if (!fs.existsSync(p)) return sendJson(res, 404, { ok: false, error: `没找到 ${p}，服务器还没启动过` });
   let j;
   try {
@@ -8845,11 +9130,21 @@ route('POST', '/api/tshock/enable-rest', async (req, res) => {
 
 route('POST', '/api/tshock/connect', async (req, res) => {
   const body = await readBody(req);
-  const host = String(body.host || '127.0.0.1').trim();
-  const port = Number(body.port || 7878);
+  const hv = validateTshockHost(body.host, body.port);
+  if (!hv.ok) return sendJson(res, 400, { ok: false, error: hv.error });
+  const host = hv.host;
+  const port = hv.port;
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
   if (!username || !password) return sendJson(res, 400, { ok: false, error: '要填 TShock 账号和密码（一般是 superadmin）' });
+  // 域名再过 DNS 层：解析到私网/回环（rebinding）同样拦截；白名单私网已在 validate 放行
+  if (!hv.priv && !/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    try {
+      await assertNotPrivateUrl(`http://${host}:${port}/`, 'TShock 地址');
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: '这个地址不许连（域名解析到私网/本机地址，已拦截）' });
+    }
+  }
 
   let token = '';
   try {
@@ -8857,7 +9152,7 @@ route('POST', '/api/tshock/connect', async (req, res) => {
     const r = await fetch(u, { headers: { 'User-Agent': 'tshock-plaza' }, signal: AbortSignal.timeout(10000) });
     const text = await r.text();
     if (r.status === 401) return sendJson(res, 400, { ok: false, error: '账号或密码不对' });
-    if (!r.ok) return sendJson(res, 502, { ok: false, error: `TShock 返回 HTTP ${r.status}：${text.slice(0, 120)}` });
+    if (!r.ok) return sendJson(res, 502, { ok: false, error: `TShock 返回 HTTP ${r.status}` });
     let j = null;
     try {
       j = JSON.parse(text);
@@ -8865,7 +9160,7 @@ route('POST', '/api/tshock/connect', async (req, res) => {
       /* ignore */
     }
     token = (j && (j.token || (j.response && j.response.token))) || '';
-    if (!token) return sendJson(res, 502, { ok: false, error: '没拿到 token，返回内容是：' + text.slice(0, 160) });
+    if (!token) return sendJson(res, 502, { ok: false, error: '没拿到 token，检查 REST 是否开启' });
   } catch (err) {
     const code = (err && err.cause && err.cause.code) || '';
     const raw = `${code} ${err && err.message ? err.message : ''}`;
@@ -8882,10 +9177,10 @@ route('POST', '/api/tshock/connect', async (req, res) => {
   config.tshock.host = host;
   config.tshock.restPort = port;
   config.tshock.token = token;
-  // 记住账号（密码做一层 base64，只是别让 config.json 直接明文摆着），
-  // 之后服务器重启，面板自己就能换新令牌，不用你再来点一次。
+  // 记住账号（密码 AES-256-GCM 加密存），服务器重启后自动换新令牌。
   config.tshock.user = username;
-  config.tshock.secret = Buffer.from(password, 'utf8').toString('base64');
+  config.tshock.secretEnc = encryptTshockSecret(password);
+  delete config.tshock.secret;
   config.tshock.mode = 'live';
   if (config.tshock.dir) {
     const w = path.join(config.tshock.dir, 'Worlds');
@@ -9289,8 +9584,9 @@ function serveStatic(req, res, pathname) {
   let rel;
   try { rel = decodeURIComponent(pathname); } catch { res.writeHead(400); return res.end('bad request'); }
   if (rel === '/' || rel === '') rel = '/index.html';
-  // 安全：备份/隐藏文件不对外（public 里散落的 .bak 曾可公网下载）
-  if (/(^|\/)\./.test(rel) || /\.bak($|[-.])/i.test(rel)) { res.writeHead(404); return res.end('not found'); }
+  // 安全：备份/隐藏文件不对外（public 里散落的 .bak 曾可公网下载）；
+  // 例外：/.well-known/security.txt 是公开的漏洞报送说明，本来就是给人看的。
+  if (rel !== '/.well-known/security.txt' && (/(^|\/)\./.test(rel) || /\.bak($|[-.])/i.test(rel))) { res.writeHead(404); return res.end('not found'); }
   const full = path.join(PUBLIC_DIR, path.normalize(rel));
   if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + path.sep)) {
     res.writeHead(403);
@@ -9385,21 +9681,33 @@ if (!pathname.startsWith('/api/')) {
   // CSRF / DNS rebinding：写请求三道校验
   // 1) Origin（或 Referer）与 Host 不一致拒；2) Sec-Fetch-Site 跨站/同站（子域）拒；
   // 3) Host 白名单（攻击者域名解析到本机时前两道都看不出来，只有 Host 能分辨）
+  if (!writeHostAllowed(req)) {
+    return sendJson(res, 403, { ok: false, error: '这个域名不在面板的 Host 白名单里。把域名填进 config.json 的 allowedHosts（或 publicHost），或用 127.0.0.1 打开面板。' });
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     const originLike = req.headers.origin || req.headers.referer || '';
+    // 浏览器写请求必带 Origin；无 Origin 的跨站简单请求/剥离场景一律拒。
+    // 本机直连脚本（loopback 且无转发头）豁免，方便本地自动化。
+    const localScript = isLoopbackReq(req) && !isProxiedReq(req);
+    if (!originLike && !localScript) {
+      return sendJson(res, 403, { ok: false, error: '跨站请求已被拒绝' });
+    }
     if (originLike) {
-      let originHost = '';
-      try { originHost = new URL(originLike).host; } catch { originHost = 'invalid'; }
-      if (originHost !== req.headers.host) {
+      let ou = null;
+      try { ou = new URL(originLike); } catch { ou = null; }
+      const wantScheme = isHttpsReq(req) ? 'https:' : 'http:';
+      if (!ou || ou.host !== req.headers.host || (ou.protocol !== wantScheme && !localScript)) {
         return sendJson(res, 403, { ok: false, error: '跨站请求已被拒绝' });
       }
     }
     const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (secFetchSite === 'cross-site' || secFetchSite === 'same-site') {
+    if (secFetchSite && secFetchSite !== 'same-origin') {
       return sendJson(res, 403, { ok: false, error: '跨站请求已被拒绝' });
     }
-    if (!writeHostAllowed(req)) {
-      return sendJson(res, 403, { ok: false, error: '这个域名不在面板的 Host 白名单里。把域名填进 config.json 的 allowedHosts（或 publicHost），或用 127.0.0.1 打开面板。' });
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    const hasBody = Number(req.headers['content-length'] || 0) > 0 || !!req.headers['transfer-encoding'];
+    if (hasBody && !ct.startsWith('application/json') && !localScript) {
+      return sendJson(res, 403, { ok: false, error: '跨站请求已被拒绝' });
     }
   }
   const handler = routes.find((r) => r.method === req.method && r.pathname === pathname);
@@ -9419,7 +9727,7 @@ if (!pathname.startsWith('/api/')) {
     // /api/backups/files、/api/remote-machines/deploy/status 这类真实接口不在白名单，未登录直接 401。
     if (isRead && GUEST_ALLOW.has(pathname) && url.searchParams.get('force') !== '1') {
       const demoData = guestDemo(pathname, url);
-      if (demoData) return sendJson(res, 200, demoData);
+      if (demoData) return sendJson(res, 200, stripGuestFields(demoData));
     }
     audit(req, 'guest.block', { method: req.method, path: pathname }, 'needLogin');
     return sendJson(res, 401, {
@@ -9434,7 +9742,7 @@ if (!pathname.startsWith('/api/')) {
 
   // 首次使用还没设置自己的密码：登录后只放行改密码/看信息/退出，设完才能用其他功能。
   // 参观模式（未登录）不受影响，上面已按演示数据处理。
-  if (passwordOn() && !config.panelPasswordSet && getSession(req)) {
+  if (passwordOnFor(req) && !config.panelPasswordSet && getSession(req)) {
     const allow = ['/api/password', '/api/info', '/api/logout', '/api/password/state', '/api/edition', '/api/ui'];
     if (!allow.includes(pathname)) {
       return sendJson(res, 403, { ok: false, error: '第一次使用，先设置你自己的面板密码', mustSetPassword: true });
@@ -9446,7 +9754,7 @@ if (!pathname.startsWith('/api/')) {
   if (sess && sess.renewCookie) {
     const rec = sessions.get(sess.key);
     if (rec) rec.renewCookie = false;
-    res.setHeader('Set-Cookie', `plaza_sid=${sess.sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL / 1000}` + (isHttpsReq(req) ? '; Secure' : ''));
+    res.setHeader('Set-Cookie', sessionCookie(req, sess.sid, Math.min(SESSION_TTL, Math.max(0, (rec.expires || 0) - Date.now())) / 1000));
   }
   try {
     await handler.handler(req, res, url);
@@ -9488,7 +9796,7 @@ function listen(port, attempt = 0) {
       console.log('  监听范围   ' + config.panelHost + '（同网段设备可访问；进不来先看防火墙有没有放行 ' + port + '）');
     }
     // 密码只在交互终端显示；systemd/journal 等非 TTY 输出打码，避免明文进日志
-    console.log('  访问密码   ' + (process.stdout.isTTY ? config.panelPassword : '********（已设置，见 config.json）') + (config.panelPasswordSet ? '   （改 config.json 里 panelPassword）' : '   （第一次使用：用这个临时密码登录后，会强制弹出设置你自己的密码）'));
+    console.log('  访问密码   ' + (tempPanelPassword && process.stdout.isTTY ? tempPanelPassword : '********（哈希存储，不显示）') + (config.panelPasswordSet ? '   （忘了：在 config.json 加 panelPassword 明文重启即重置）' : '   （第一次使用：用这个临时密码登录后，会强制弹出设置你自己的密码）'));
     console.log('  运行模式   ' + (currentMode() === 'demo' ? '演示模式（无真实服务器，数据是假的）' : '真实服务器'));
     console.log('  TShock     ' + config.tshock.host + ':' + config.tshock.restPort + (config.tshock.token ? '（令牌已配置）' : '（还没配令牌）'));
     console.log('  存档目录   世界：' + (config.paths.worlds || '未设置'));

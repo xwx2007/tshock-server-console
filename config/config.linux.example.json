@@ -1,7 +1,7 @@
 {
   "panelPort": 8791,
   "panelHost": "127.0.0.1",
-  "panelPassword": "",
+  "panelPasswordHash": null,
   "pollMs": 5000,
   "tshock": {
     "mode": "auto",

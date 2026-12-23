@@ -1,5 +1,26 @@
 # 更新日志
 
+## v1.2.11
+
+安全审计收口版：多轮逐行审计的修复集中发布——面板密码改 scrypt 哈希、服务器密码改 AES-256-GCM 加密、出站请求统一 SSRF 私网拦截、登录锁定与 CSRF/会话加固、插件与 zip 路径穿越封堵、危险命令服务端二次确认。界面支持简体中文、繁體中文、English、Русский、Español、Français、Deutsch、Português、한국어、Tiếng Việt 十种语言。README 同步三层模型（云服务器 → TShock 版本 → 世界服）与新截图。
+
+### 改进
+- **README 与截图更新**：按云服务器 → TShock 版本 → 世界服三层模型重写介绍，换上创造世界/全部世界/插件/版本库等新截图，补安全专节与十种语言说明。
+- **打包白名单补齐**：Linux/Windows 打包白名单加入 `public/robots.txt` 与 `public/.well-known/security.txt`，现成包里也能访问这两个文件。
+
+### 修复
+- **手机折叠按钮错位**：总控制台等卡片标题在手机上换行后，展开/收起药丸掉到副标题下面压字；现固定在标题行右上角，副标题独占下一整行。
+
+### 安全
+- **逐行审计收口**：面板插件 id 严格校验+入口路径 containment，`uninstall`/`install` 不能再用 `../../` 递归删任意目录；诊断/环境自检/远程探活不再 TCP connect 游戏端口（只读监听表，防卡死泰拉瑞亚 accept 循环）；`/api/tshock/connect` 主机/端口校验、堵云元数据地址、错误不回显响应体，服务器密码改 AES-256-GCM 加密存储（旧 base64 自动迁移）；`tshock/detect`、`enable-rest` 的 dir 校验存在性与符号链接 containment；AI Agent 批准动作与权限档位改服务端会话保存，客户端回传的 tool/args/permission 不再被信任；角色管理缺 UUID/KnownIPs/Usergroup 列时明确报错不 500；`showScanResult` 选择器转义。
+- **出站 SSRF 私网拦截**：AI 端点 baseURL、更新源 feed、插件源/远程插件下载统一走 `lib/ssrf.js`，私网/回环/链路本地/云元数据地址与 DNS rebinding 一律拦截（存+用两处、重定向逐跳校验、跨源摘鉴权头）；已有私网端点不崩、发请求时明示拦截。AI 历史消息 `tool_calls` 参数脱敏。`dialog` 不再拼 shell、PS1 模板函数式替换；封禁列表分页（第 501 条后也能改删）；Windows 打包改逐文件白名单，内部文档/配置/密钥不进包。
+- **鉴权/CSRF/会话复查收口**：登录锁定只按 IP（忽略请求体 username，防轮换字段绕锁定）；改密验当前密码加限流+延迟，改密轮换当前会话、重置密码后旧会话自动作废；会话落盘原子写+形状校验，cookie 改 SameSite=Strict、重复同名 cookie 作废、注销同属性清除；Host 白名单扩到全部 API（含 GET，堵 DNS rebinding 读数据），写请求要求 Origin 匹配（含 scheme）+ JSON Content-Type + Sec-Fetch 白名单；AI 配置读取按完整键路径打码（叶子密钥/密码哈希不再原文给模型）；密码哈希参数严格校验。
+- **源码审计收口（配置字段不当代码执行）**：远程扫描/列目录去掉 `eval echo`，路径只认 `~`、`~/`、`$HOME`、`$HOME/` 前缀无副作用展开，rootDir 里填 `$(...)` 不会在远端执行；原版服 Linux 启动不再拼 bash 脚本，参数数组直传 + FIFO/日志 fd，extraArgs 里的 `$(...)` 只当普通字符串。面板密码改 scrypt 哈希存储（config 只存哈希，旧明文启动自动迁移、旧密码照常登录，临时密码只留内存终端打印；忘了密码在 config 加明文重启即重置）。`safeJoin` 解析符号链接防目录内链接逃逸；`/api/cmd` 与实例命令的危险命令服务端二次确认（不带 confirmDanger 不执行）；AI 全权档危险工具仍必须用户点允许。zip 读取防 zip-slip（穿越/绝对路径条目跳过）与 zip 炸弹（单条目/总解压 256MB 上限、条目数上限），外部解压前预检条目名与符号链接，打包名清洗。
+- **登录锁定按 IP+账号**：此前已按来源 IP 计数（非全局），现锁定键明确为「来源 IP + 账号」，攻击者刷错误密码只锁自己，锁不到服主；无账号体系时账号记为 panel，将来多账号自动分开。
+- **参观/demo 字段裁剪**：未登录演示响应递归去掉 restPort、目录、libraryId、canRemoteControl、machineId、SSH 命令/指纹、玩家 IP 等运维字段，只留展示需要的。
+- **security.txt / robots.txt**：面板新增 `/.well-known/security.txt`（漏洞报送入口）与 `robots.txt`（全站禁止抓取）。
+- **登录后写接口审计收口**：`/api/cmd` 与 AI 命令先绑目标世界（REST 串世界不发）、命令限一行限长拒控制字符，stdin 同理防多命令注入，审计日志里带密码的命令打码；上传/恢复/备份下载统一验存档文件名与扩展名、不跟随符号链接、临时文件独占创建，人物存档覆盖在运行/状态未知时拒绝；备份 label/kinds 白名单防路径穿越；`ai/nl2cmd` 输出逐条校验（多命令分隔符拦下并明示），危险命令判定扩到 off/restart/give/tp 等，执行前确认。
+
 ## v1.2.10
 
 多机器管理与安全收口版：面板可独立部署在一台没有世界的机器上，统一机器模型管全部云服务器与世界；远程机器支持 SSH 密码登录与连接后自动检测，删世界/双开/广播串世界等严重问题改 fail-closed。界面支持简体中文、繁體中文、English、Русский、Español、Français、Deutsch、Português、한국어、Tiếng Việt 十种语言，物品名随界面语言显示。

@@ -5,7 +5,7 @@
   "publicHost": "",
   "autoFirewallMode": "none",
   "autoFirewallPorts": [],
-  "panelPassword": "",
+  "panelPasswordHash": null,
   "tshock": {
     "host": "127.0.0.1",
     "serverPort": 7777,

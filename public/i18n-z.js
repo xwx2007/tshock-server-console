@@ -38,4 +38,14 @@
   D["pt"] = Object.assign(D["pt"] || {}, {"当前面板密码": "Senha atual do painel", "改密码要先填现在的密码": "Digite a senha atual para trocar", "先填当前密码": "Primeiro a senha atual", "改密码要先填现在的面板密码": "Trocar exige a senha atual do painel", "新密码至少 10 位": "Nova senha com pelo menos 10 caracteres", "至少 10 位": "Pelo menos 10 caracteres", "新密码（至少 10 位）": "Nova senha (pelo menos 10 caracteres)"});
   D["ko"] = Object.assign(D["ko"] || {}, {"当前面板密码": "현재 패널 비밀번호", "改密码要先填现在的密码": "변경하려면 현재 비밀번호 입력", "先填当前密码": "현재 비밀번호 먼저 입력", "改密码要先填现在的面板密码": "변경하려면 현재 패널 비밀번호 필요", "新密码至少 10 位": "새 비밀번호는 최소 10자", "至少 10 位": "최소 10자", "新密码（至少 10 位）": "새 비밀번호 (최소 10자)"});
   D["vi"] = Object.assign(D["vi"] || {}, {"当前面板密码": "Mật khẩu panel hiện tại", "改密码要先填现在的密码": "Nhập mật khẩu hiện tại để đổi", "先填当前密码": "Nhập mật khẩu hiện tại trước", "改密码要先填现在的面板密码": "Đổi mật khẩu cần mật khẩu panel hiện tại", "新密码至少 10 位": "Mật khẩu mới ít nhất 10 ký tự", "至少 10 位": "Ít nhất 10 ký tự", "新密码（至少 10 位）": "Mật khẩu mới (ít nhất 10 ký tự)"});
+  /* bans 分页 */
+  D["zh-TW"] = Object.assign(D["zh-TW"] || {}, {"上一页": "上一頁", "下一页": "下一頁"});
+  D["en"] = Object.assign(D["en"] || {}, {"上一页": "Previous", "下一页": "Next"});
+  D["ru"] = Object.assign(D["ru"] || {}, {"上一页": "Назад", "下一页": "Вперёд"});
+  D["es"] = Object.assign(D["es"] || {}, {"上一页": "Anterior", "下一页": "Siguiente"});
+  D["fr"] = Object.assign(D["fr"] || {}, {"上一页": "Précédent", "下一页": "Suivant"});
+  D["de"] = Object.assign(D["de"] || {}, {"上一页": "Zurück", "下一页": "Weiter"});
+  D["pt"] = Object.assign(D["pt"] || {}, {"上一页": "Anterior", "下一页": "Seguinte"});
+  D["ko"] = Object.assign(D["ko"] || {}, {"上一页": "이전", "下一页": "다음"});
+  D["vi"] = Object.assign(D["vi"] || {}, {"上一页": "Trước", "下一页": "Tiếp"});
 })();

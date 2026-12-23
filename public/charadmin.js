@@ -48,6 +48,8 @@
  *   GET  /api/charadmin/manage/:kind
  *        kind ∈ regions|houses|warps|bans|homes|ips|uuids|tempgroups
  *        -> { ok, items:[{id, ...字段}] }
+ *        bans 分页：?page=1&pageSize=50（page=last 跳末页），回
+ *        { items, total, page, pageSize, totalPages, hasMore }
  *   POST /api/charadmin/manage/:kind
  *        { action:'create'|'update'|'delete', id, item:{...字段},
  *          syncAllMachines, machineIds }
@@ -305,13 +307,13 @@
   function num(v, dflt) { var n = Number(v); return isFinite(n) ? n : (dflt || 0); }
   function pct(cur, max) { return max ? Math.max(0, Math.min(100, (num(cur) / num(max)) * 100)) : 0; }
   function bar(cur, max, cls) {
-    return '<div class="hpbar ' + (cls || '') + '" style="max-width:none;flex:1 1 120px"><i style="width:' + pct(cur, max) + '%"></i></div>';
+    return '<div class="hpbar ' + (cls || '') + '" data-u="u113"><i data-dyn-style="width:' + pct(cur, max) + '%"></i></div>';
   }
 
   var state = {
     root: null, characters: [], machines: [], world: null, buffs: [], warps: [],
     query: '', onlineOnly: false, syncAll: false, machineSel: {},
-    economy: null, economyQuery: '', manage: {}, loaded: {}, remote: false, remoteNote: '',
+    economy: null, economyQuery: '', manage: {}, managePage: {}, loaded: {}, remote: false, remoteNote: '',
     openItems: {}, selectedSlot: null, busy: false
   };
   var COLLAPSE_KEY = 'plaza.charadmin.collapsed';
@@ -477,7 +479,7 @@
   }
   function syncBarHtml() {
     var machines = state.machines.length ? state.machines : [{ id: 'local', name: tt('本机') }];
-    return '<div class="card ca-card" data-c-col-ready="1"><div class="mini muted" style="margin-bottom:8px"><b>' + esc(tt('同步目标')) + '</b> · ' + esc(tt('保存时同步到下面勾选的机器；不勾就只改当前实例')) + '</div><div class="ca-sync">' +
+    return '<div class="card ca-card" data-c-col-ready="1"><div class="mini muted" data-u="u24"><b>' + esc(tt('同步目标')) + '</b> · ' + esc(tt('保存时同步到下面勾选的机器；不勾就只改当前实例')) + '</div><div class="ca-sync">' +
       '<label class="ca-check"><input type="checkbox" data-ca-sync-all ' + (state.syncAll ? 'checked' : '') + ' /> <b>' + esc(tt('同步全部机器')) + '</b></label>' +
       machines.map(function (m) {
         return '<label class="ca-check"><input type="checkbox" data-ca-machine="' + esc(m.id) + '" ' +
@@ -485,7 +487,7 @@
           (m.online === false ? ' <span class="tag red">' + esc(tt('离线')) + '</span>' : '') + '</label>';
       }).join('') +
       '<button class="btn small ghost" type="button" data-ca-refresh>' + esc(tt('刷新')) + '</button>' +
-      '</div><div class="mini muted" style="margin-top:8px">' + esc(tt('勾选后，本页每次保存都会同步到全部机器；也可以只勾下面几台。')) + '</div></div>';
+      '</div><div class="mini muted" data-u="u22">' + esc(tt('勾选后，本页每次保存都会同步到全部机器；也可以只勾下面几台。')) + '</div></div>';
   }
   function skeletonHtml() {
     var manageCards = MANAGE_KINDS.map(function (m) {
@@ -529,7 +531,7 @@
       ' data-ca-slot data-char="' + esc(c.id) + '" data-section="' + esc(section.key) + '" data-slot="' + slotIdx + '"' +
       ' title="' + esc(title) + '">' +
       (disp ? '<div class="nm">' + esc(disp) + '</div>' +
-        (it.name ? '<img class="ic" loading="lazy" alt="" src="/api/item-icon?name=' + encodeURIComponent(it.name) + '" onerror="this.remove()">' : '') +
+        (it.name ? '<img class="ic" loading="lazy" alt="" src="/api/item-icon?name=' + encodeURIComponent(it.name) + '" data-remove-on-error="1">' : '') +
         '<div class="ct">×' + esc(it.stack || 1) + '</div>' + (it.prefix ? '<div class="pfx">+' + esc(it.prefix) + '</div>' : '')
         : '<div class="nm">' + esc(slotIdx + 1) + '</div>') +
       '</button>';
@@ -541,7 +543,7 @@
       (c[s.section] || []).forEach(function (x) { if (x.slot === s.slot) cur = x; });
     }
     var itemVal = cur ? (cur.name || (cur.netID !== '' ? String(cur.netID) : '')) : '';
-    return '<div data-ca-slot-editor-wrap="' + esc(c.id) + '"><div class="grid g3" style="gap:10px" data-ca-slot-editor="' + esc(c.id) + '">' +
+    return '<div data-ca-slot-editor-wrap="' + esc(c.id) + '"><div class="grid g3" data-u="u32" data-ca-slot-editor="' + esc(c.id) + '">' +
       field('物品（英文名或数字 ID）', '<input data-ca-slot-item list="caItemList" value="' + esc(itemVal) + '" autocomplete="off" />') +
       field('数量', '<input data-ca-slot-stack type="number" min="0" max="9999" value="' + esc(cur ? cur.stack : 1) + '" />') +
       field('前缀 ID', '<input data-ca-slot-prefix type="number" min="0" max="255" value="' + esc(cur ? cur.prefix : 0) + '" />') +
@@ -585,7 +587,7 @@
       '<span class="mini muted">' + esc(c.hp) + ' / ' + esc(c.maxHp || '?') + '</span></div>' +
       '<div class="ca-bar-row"><span class="ca-bar-lab">' + esc(tt('魔力')) + '</span>' + bar(c.mp, c.maxMp, 'mana') +
       '<span class="mini muted">' + esc(c.mp) + ' / ' + esc(c.maxMp || '?') + '</span></div>' +
-      '<div class="grid g4" style="gap:10px">' +
+      '<div class="grid g4" data-u="u32">' +
       field('当前生命', '<input data-ca-hp type="number" value="' + esc(c.hp) + '" />') +
       field('生命上限', '<input data-ca-maxhp type="number" min="0" value="' + esc(c.maxHp) + '" />') +
       field('当前魔力', '<input data-ca-mp type="number" value="' + esc(c.mp) + '" />') +
@@ -597,7 +599,7 @@
       '<a class="btn small ghost" href="#/bans">' + esc(tt('封禁去「封禁」页')) + '</a>' +
       '</div></div>' +
       /* 字段 */
-      '<div class="ca-sec"><b>' + esc(tt('角色字段')) + '</b><div class="grid g3" style="gap:10px">' +
+      '<div class="ca-sec"><b>' + esc(tt('角色字段')) + '</b><div class="grid g3" data-u="u32">' +
       field('角色名', '<input data-ca-f-name value="' + esc(c.name) + '" autocomplete="off" />') +
       field('账号', '<input data-ca-f-account value="' + esc(c.account) + '" autocomplete="off" />') +
       field('用户组', '<input data-ca-f-group value="' + esc(c.group) + '" autocomplete="off" />') +
@@ -643,7 +645,7 @@
       return '<details class="ca-item" data-ca-item="eco:' + esc(id) + '"' + (open ? ' open' : '') + '>' +
         '<summary><b>' + esc(name) + '</b><span class="tag gold">' + esc(tt('余额')) + ' ' + esc(a.balance != null ? a.balance : 0) +
         (eco.currency ? ' ' + esc(eco.currency) : '') + '</span></summary>' +
-        '<div class="ca-body"><div class="grid g3" style="gap:10px">' +
+        '<div class="ca-body"><div class="grid g3" data-u="u32">' +
         field('金额', '<input data-ca-eco-amount type="number" value="0" />') +
         field('转账给', '<input data-ca-eco-to autocomplete="off" />') +
         field('余额', '<input value="' + esc(a.balance != null ? a.balance : 0) + '" readonly />') +
@@ -667,7 +669,7 @@
   function manageFieldHtml(f, val, prefix) {
     var attr = 'data-ca-mf="' + esc(f.k) + '"';
     if (f.type === 'checkbox') {
-      return '<label class="ca-check" style="align-self:end;padding-bottom:10px"><input type="checkbox" ' + attr + ' ' + (val ? 'checked' : '') + ' /> ' + esc(tt(f.label)) + '</label>';
+      return '<label class="ca-check" data-u="u114"><input type="checkbox" ' + attr + ' ' + (val ? 'checked' : '') + ' /> ' + esc(tt(f.label)) + '</label>';
     }
     if (f.type === 'select') {
       return field(f.label, '<select ' + attr + '>' + f.options.map(function (o) {
@@ -682,34 +684,64 @@
       ((item.owner || item.player || '') + (item.group ? ' → ' + item.group : '')) ||
       (item.id != null ? '#' + item.id : kind);
   }
+  /* bans 分页条：只有封禁走分页（每页 50 条），其余分类一次拉完不显示 */
+  function managePagerHtml(kind) {
+    var p = state.managePage[kind];
+    if (!p || !(p.totalPages > 1)) return '';
+    var page = num(p.page, 1);
+    return '<div class="btn-row" data-u="u115">' +
+      '<button class="btn small" type="button" data-ca-manage-page="' + esc(kind) + '" data-page="' + (page - 1) + '"' +
+      (page <= 1 ? ' disabled' : '') + '>' + esc(tt('上一页')) + '</button>' +
+      '<span class="mini muted">' + page + ' / ' + num(p.totalPages, 1) + ' · ' + num(p.total) + '</span>' +
+      '<button class="btn small" type="button" data-ca-manage-page="' + esc(kind) + '" data-page="' + (page + 1) + '"' +
+      (page >= p.totalPages ? ' disabled' : '') + '>' + esc(tt('下一页')) + '</button></div>';
+  }
   function paintManage(kind) {
     var box = state.root && state.root.querySelector('[data-ca-manage="' + kind + '"]');
     if (!box) return;
     var def = MANAGE_KINDS.filter(function (m) { return m.kind === kind; })[0];
     var items = asList(state.manage[kind]);
+    var pager = managePagerHtml(kind);
     var createForm = '<div class="ca-sec"><b>' + esc(tt('新建一条')) + '</b>' +
-      '<div class="grid g3" style="gap:10px" data-ca-manage-create="' + esc(kind) + '">' +
+      '<div class="grid g3" data-u="u32" data-ca-manage-create="' + esc(kind) + '">' +
       def.fields.map(function (f) { return manageFieldHtml(f, f.type === 'select' ? f.options[0] : ''); }).join('') +
       '</div><button class="btn small primary" type="button" data-ca-manage-create-btn="' + esc(kind) + '">' + esc(tt('新建一条')) + '</button></div>';
-    box.innerHTML = (items.length ? items.map(function (item) {
+    box.innerHTML = pager + (items.length ? items.map(function (item) {
       var id = item.id != null ? String(item.id) : manageItemTitle(kind, item);
       var open = !!state.openItems['mg:' + kind + ':' + id];
       return '<details class="ca-item" data-ca-item="mg:' + esc(kind) + ':' + esc(id) + '"' + (open ? ' open' : '') + '>' +
         '<summary><b>' + esc(manageItemTitle(kind, item)) + '</b>' +
         (item.reason ? '<span class="mini muted">' + esc(item.reason) + '</span>' : '') +
         (item.expires ? '<span class="tag">' + esc(tt('到期时间')) + ' ' + esc(item.expires) + '</span>' : '') + '</summary>' +
-        '<div class="ca-body"><div class="grid g3" style="gap:10px" data-ca-manage-edit="' + esc(kind) + '" data-id="' + esc(id) + '">' +
+        '<div class="ca-body"><div class="grid g3" data-u="u32" data-ca-manage-edit="' + esc(kind) + '" data-id="' + esc(id) + '">' +
         def.fields.map(function (f) { return manageFieldHtml(f, item[f.k]); }).join('') +
         '</div><div class="btn-row">' +
         '<button class="btn small primary" type="button" data-ca-manage-save="' + esc(kind) + '" data-id="' + esc(id) + '">' + esc(tt('保存这一条')) + '</button>' +
         '<button class="btn small danger" type="button" data-ca-manage-del="' + esc(kind) + '" data-id="' + esc(id) + '">' + esc(tt('删除这一条')) + '</button>' +
         '</div></div></details>';
-    }).join('') : '<div class="empty">' + esc(tt('还没有记录，展开后在下面新建。')) + '</div>') + createForm;
+    }).join('') : '<div class="empty">' + esc(tt('还没有记录，展开后在下面新建。')) + '</div>') + pager + createForm;
   }
-  async function loadManage(kind) {
-    var r = await api('/api/charadmin/manage/' + encodeURIComponent(kind));
+  /* page 只对 bans 有意义：数字页码、'last' 跳末页（新建后看新条），
+     不传则停留在当前页重拉（保存/删除后用）；后端页码超界自动落末页 */
+  async function loadManage(kind, page) {
+    var path = '/api/charadmin/manage/' + encodeURIComponent(kind);
+    if (kind === 'bans') {
+      var cur = state.managePage.bans;
+      var target = page != null ? page : (cur && cur.page ? cur.page : 1);
+      path += '?page=' + encodeURIComponent(target) + '&pageSize=50';
+    }
+    var r = await api(path);
     if (!r || !r.ok) { toast(tt('读取失败'), (r && r.error) || tt('未知错误'), 'err'); state.manage[kind] = []; }
-    else { var d = unwrap(r); state.manage[kind] = asList(d.items || d[kind] || d.list); }
+    else {
+      var d = unwrap(r);
+      state.manage[kind] = asList(d.items || d[kind] || d.list);
+      if (kind === 'bans' && d.totalPages != null) {
+        state.managePage.bans = {
+          page: num(d.page, 1), pageSize: num(d.pageSize, 50),
+          total: num(d.total), totalPages: num(d.totalPages, 1)
+        };
+      }
+    }
     state.loaded['manage:' + kind] = true;
     paintManage(kind);
   }
@@ -739,15 +771,15 @@
       [['04:30', '黎明 04:30'], ['12:00', '正午 12:00'], ['18:00', '黄昏 18:00'], ['00:00', '午夜 00:00']].map(function (t) {
         return '<button class="btn small" type="button" data-ca-world-time="' + t[0] + '">' + esc(tt(t[1])) + '</button>';
       }).join('') + '</div>' +
-      '<div class="search-row" style="margin-top:10px"><input data-ca-world-custom-time placeholder="' + esc(tt('自定义时间，例如 13:45')) + '" autocomplete="off" />' +
+      '<div class="search-row" data-u="u18"><input data-ca-world-custom-time placeholder="' + esc(tt('自定义时间，例如 13:45')) + '" autocomplete="off" />' +
       '<button class="btn" type="button" data-ca-world-custom-time-btn>' + esc(tt('设置时间')) + '</button></div></div>' +
       '<div class="ca-sec"><b>' + esc(tt('天气与事件')) + '</b>' +
       toggles.map(function (t) {
-        return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px"><span>' + esc(tt(t[1])) + '</span>' +
+        return '<div data-u="u116"><span>' + esc(tt(t[1])) + '</span>' +
           '<span class="btn-row"><button class="btn small" type="button" data-ca-world-toggle="' + t[0] + '" data-enabled="1">' + esc(tt('开启')) + '</button>' +
           '<button class="btn small ghost" type="button" data-ca-world-toggle="' + t[0] + '" data-enabled="0">' + esc(tt('关闭')) + '</button></span></div>';
       }).join('') +
-      '<div class="grid g3" style="gap:10px">' +
+      '<div class="grid g3" data-u="u32">' +
       field('入侵事件', '<select data-ca-world-invasion>' + invasions.map(function (i) { return '<option>' + esc(i) + '</option>'; }).join('') + '</select>') +
       field('发起入侵', '<button class="btn block" type="button" data-ca-world-invasion-btn>' + esc(tt('发起入侵')) + '</button>') +
       field('召唤 Boss', '<select data-ca-world-boss>' + bosses.map(function (b) { return '<option>' + esc(b) + '</option>'; }).join('') + '</select>') +
@@ -758,21 +790,21 @@
       '<button class="btn small" type="button" data-ca-world-act="settle">' + esc(tt('液体沉降')) + '</button>' +
       '<button class="btn small primary" type="button" data-ca-world-act="save">' + esc(tt('立即保存世界')) + '</button></div></div>' +
       '<div class="ca-sec"><b>' + esc(tt('世界难度')) + '</b>' +
-      '<div class="note" style="margin:8px 0 0">' +
+      '<div class="note" data-u="u75">' +
       esc(tt('随时可改，立即生效并自动存档。只改当前实例；同步目标里勾了几台，就同时改那几台。旅途模式需要旅途角色才能进。')) +
       '</div>' +
-      '<div class="grid g2" style="gap:10px;margin-top:10px">' +
+      '<div class="grid g2" data-u="u89">' +
       field('世界难度', '<select data-ca-world-difficulty>' +
         [['normal', '普通'], ['expert', '专家'], ['master', '大师'], ['journey', '旅途']].map(function (d) {
           return '<option value="' + d[0] + '">' + esc(tt(d[1])) + '（' + d[0] + '）</option>';
         }).join('') + '</select>') +
       field('应用难度', '<button class="btn block primary" type="button" data-ca-world-difficulty-btn>' + esc(tt('应用难度')) + '</button>') +
       '</div></div>' +
-      '<div class="ca-sec"><div class="grid g2" style="gap:10px">' +
+      '<div class="ca-sec"><div class="grid g2" data-u="u32">' +
       field('风速', '<input data-ca-world-wind type="number" step="0.1" value="0" />') +
       field('设置风速', '<button class="btn block" type="button" data-ca-world-wind-btn>' + esc(tt('设置风速')) + '</button>') +
       '</div>' +
-      '<div class="note warn" style="margin-top:12px">' + esc(tt('这些会真的改变世界进程，先跟玩家打个招呼。')) + '</div></div>';
+      '<div class="note warn" data-u="u16">' + esc(tt('这些会真的改变世界进程，先跟玩家打个招呼。')) + '</div></div>';
   }
 
   /* ---------------- 动作 ---------------- */
@@ -961,13 +993,21 @@
         if (await post('/api/charadmin/economy', ecoBody)) loadEconomy();
         return;
       }
+      var mgPage = t.closest('[data-ca-manage-page]');
+      if (mgPage) {
+        if (!mgPage.disabled) loadManage(mgPage.dataset.caManagePage, num(mgPage.dataset.page, 1));
+        return;
+      }
       var mgCreate = t.closest('[data-ca-manage-create-btn]');
       if (mgCreate) {
         var kind1 = mgCreate.dataset.caManageCreateBtn;
         var def1 = MANAGE_KINDS.filter(function (m) { return m.kind === kind1; })[0];
         var box1 = view.querySelector('[data-ca-manage-create="' + kind1 + '"]');
         if (await post('/api/charadmin/manage/' + encodeURIComponent(kind1),
-          { action: 'create', item: collectManage(box1, def1) })) loadManage(kind1);
+          { action: 'create', item: collectManage(box1, def1) })) {
+          /* 新封禁排在末尾，跳末页才看得到刚建的那条 */
+          loadManage(kind1, kind1 === 'bans' ? 'last' : undefined);
+        }
         return;
       }
       var mgSave = t.closest('[data-ca-manage-save]');
@@ -1045,8 +1085,8 @@
       /* 远程世界：离线编辑整页隐藏，只留说明与在线操作入口，不再逐项报读取失败 */
       view.innerHTML = '<div class="ca-wrap"><div class="card ca-card" data-c-col-ready="1">' +
         '<h3><span class="dot"></span>' + esc(tt('远程世界')) + '</h3>' +
-        '<div class="note" style="margin-top:0">' + esc(state.remoteNote || tt('当前世界在远程机器上，离线编辑已隐藏；世界控制和在线操作走 REST 在线执行。')) + '</div>' +
-        '<div class="btn-row" style="margin-top:12px">' +
+        '<div class="note" data-u="u117">' + esc(state.remoteNote || tt('当前世界在远程机器上，离线编辑已隐藏；世界控制和在线操作走 REST 在线执行。')) + '</div>' +
+        '<div class="btn-row" data-u="u16">' +
         '<a class="btn small primary" href="#/world">' + esc(tt('去世界管理（世界控制 / 命令框）')) + '</a>' +
         '<a class="btn small ghost" href="#/players">' + esc(tt('在线操作去「在线玩家」页')) + '</a>' +
         '<button class="btn small ghost" type="button" data-ca-refresh>' + esc(tt('刷新')) + '</button>' +

@@ -1,5 +1,5 @@
 /* 轻量 Sentry 前端报错上报（零依赖小文件，defer 加载不挡登录页）。
-   DSN 由后端 /api/sentry-config 下发（config.sentryDsn）；没配置时接口返回空，
+   DSN 由后端 /api/sentry-config 登录后下发（config.sentryDsn）；没配置/未登录时拿不到，
    本脚本直接退出、不装监听、不发请求，别人不用 Sentry 时零影响。 */
 (function () {
   'use strict';
@@ -63,10 +63,15 @@
     } catch (e) { /* 上报失败绝不影响面板本身 */ }
   }
 
-  fetch('/api/sentry-config', { credentials: 'same-origin' })
+  var started = false;
+  // DSN 登录后才下发：未登录时接口回 401，本脚本先退出；登录成功后 app.js 会再调一次
+  window.__panelSentryInit = function () {
+    if (started) return;
+    fetch('/api/sentry-config', { credentials: 'same-origin' })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (cfg) {
-      if (!cfg || !cfg.dsn) return; // 没配 Sentry：什么都不做
+      if (!cfg || !cfg.dsn || started) return; // 没配 Sentry / 还没登录：什么都不做
+      started = true;
       dsn = cfg.dsn;
       release = cfg.release || '';
       window.addEventListener('error', function (ev) {
@@ -83,4 +88,6 @@
       };
     })
     .catch(function () {});
+  };
+  window.__panelSentryInit();
 })();

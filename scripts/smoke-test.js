@@ -27,7 +27,7 @@ function check(name, ok, extra) {
 async function req(method, p, body, cookie, extraHeaders) {
   const r = await fetch(BASE + p, {
     method,
-    headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(extraHeaders || {}) },
+    headers: { 'content-type': 'application/json', origin: BASE, ...(cookie ? { cookie } : {}), ...(extraHeaders || {}) },
     body: body ? JSON.stringify(body) : undefined,
     redirect: 'manual',
   });
@@ -72,12 +72,16 @@ async function main() {
   // 示例配置必须是空密码 + 未设置，防占位密码随包分发
   for (const f of ['config.example.json', 'config/config.linux.example.json']) {
     const ex = JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8'));
-    check('示例配置空密码 ' + f, ex.panelPassword === '' && ex.panelPasswordSet === false,
+    check('示例配置无明文密码 ' + f, !ex.panelPassword && ex.panelPasswordSet === false,
       'panelPassword=' + JSON.stringify(ex.panelPassword) + ' set=' + ex.panelPasswordSet);
   }
 
   try {
     await waitUp(child, 15000);
+    // 旧明文密码启动迁移：config 只剩 scrypt 哈希，明文被删（旧密码下面登录仍应成功）
+    const migratedCfg = JSON.parse(fs.readFileSync(path.join(tmp, 'config.json'), 'utf8'));
+    check('面板密码迁移为哈希', !migratedCfg.panelPassword && migratedCfg.panelPasswordHash && migratedCfg.panelPasswordHash.algo === 'scrypt',
+      'plain=' + JSON.stringify(migratedCfg.panelPassword));
     check('面板能起来', true);
 
     const home = await req('GET', '/');
@@ -159,12 +163,15 @@ async function main() {
     const kickedInfo = await req('GET', '/api/info', null, cookie2);
     check('改密后其他会话被吊销', kickedInfo.json && kickedInfo.json.needsLogin === true);
     const meInfo = await req('GET', '/api/info', null, cookie);
-    check('改密后当前会话保留', meInfo.json && !meInfo.json.needsLogin);
+    check('改密后旧会话作废', meInfo.json && meInfo.json.needsLogin === true);
+    const newCookie = (changed.setCookie || '').split(';')[0];
+    const newInfo = await req('GET', '/api/info', null, newCookie);
+    check('改密后新会话有效', !!newCookie && newInfo.json && !newInfo.json.needsLogin);
     // 经反代不许关密码；跨站 Sec-Fetch 写请求被拒
-    const proxiedOff = await req('POST', '/api/password/enabled', { enabled: false }, cookie,
-      { 'x-forwarded-for': '203.0.113.7', 'x-forwarded-proto': 'https' });
+    const proxiedOff = await req('POST', '/api/password/enabled', { enabled: false }, newCookie,
+      { 'x-forwarded-for': '203.0.113.7', 'x-forwarded-proto': 'https', origin: 'https://127.0.0.1:' + PORT });
     check('带转发头禁止关密码', proxiedOff.status === 409, 'status=' + proxiedOff.status);
-    const crossSite = await req('POST', '/api/password/enabled', { enabled: true }, cookie,
+    const crossSite = await req('POST', '/api/password/enabled', { enabled: true }, newCookie,
       { 'sec-fetch-site': 'cross-site' });
     check('Sec-Fetch 跨站写请求被拒', crossSite.status === 403, 'status=' + crossSite.status);
     // Host 白名单：伪造陌生域名 Host 的写请求被拒（DNS rebinding 防线）
@@ -172,7 +179,7 @@ async function main() {
       const http = require('http');
       const body = JSON.stringify({ enabled: true });
       const r = http.request({ host: '127.0.0.1', port: PORT, path: '/api/password/enabled', method: 'POST',
-        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+        headers: { 'content-type': 'application/json', origin: BASE, 'content-length': Buffer.byteLength(body),
           host: 'evil.example.com', cookie } }, (resp) => { resp.resume(); resp.on('end', () => resolve(resp.statusCode)); });
       r.on('error', () => resolve(0));
       r.end(body);
@@ -192,10 +199,41 @@ async function main() {
       saw429 = batch.some((r) => r.status === 429);
     }
     check('未登录请求限流触发 429', saw429);
-    // 版本单源：/api/info 与 package.json、首页页脚一致
+    // 版本不外露：未登录 /api/info 与首页都不带版本号；登录后 info 版本与 package.json 一致
     const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
-    check('版本一致 info=' + pkgVer, info.json && info.json.version === pkgVer);
-    check('版本一致页脚 v' + pkgVer, home.text.includes('v' + pkgVer));
+    check('未登录 info 不带版本', info.json && !info.json.version);
+    check('首页不写死版本', !home.text.includes('v' + pkgVer));
+    const infoVer = await req('GET', '/api/info', null, newCookie);
+    check('登录后版本一致 info=' + pkgVer, infoVer.json && infoVer.json.version === pkgVer);
+    // Sentry DSN 登录后才下发
+    const sentryAnon = await req('GET', '/api/sentry-config', null, null, { 'x-forwarded-for': '203.0.113.11' });
+    check('未登录 sentry-config 401', sentryAnon.status === 401, 'status=' + sentryAnon.status);
+    const sentryAuth = await req('GET', '/api/sentry-config', null, newCookie);
+    check('登录后 sentry-config 200', sentryAuth.status === 200 && sentryAuth.json && sentryAuth.json.ok === true);
+    // tshock/connect SSRF：私网/回环非白名单口/链路本地一律 400，不真发连接
+    for (const [h, p] of [['127.0.0.1', 8791], ['192.168.1.1', 7878], ['10.0.0.1', 7878], ['169.254.169.254', 80], ['localhost', 8791]]) {
+      const r = await req('POST', '/api/tshock/connect', { host: h, port: p, username: 'x', password: 'y' }, newCookie);
+      check(`connect 拦截 ${h}:${p}`, r.status === 400, 'status=' + r.status);
+    }
+    // 本机 REST 白名单口 127.0.0.1:7878 不被 SSRF 拦（连不上回 502，不是 400）
+    const localRest = await req('POST', '/api/tshock/connect',
+      { host: '127.0.0.1', port: 7878, username: 'x', password: 'y' }, newCookie);
+    check('connect 本机 REST 白名单放行', localRest.status !== 400, 'status=' + localRest.status);
+    // 登录锁定按 IP：一个 IP 错 5 次被锁，另一个 IP 仍可登录（转发头模拟反代真实 IP）
+    for (let i = 0; i < 5; i++) {
+      await req('POST', '/api/login', { password: 'wrong-password' }, null, { 'x-forwarded-for': '203.0.113.20' });
+    }
+    const lockedIp = await req('POST', '/api/login', { password: 'new-smoke-password-1' }, null,
+      { 'x-forwarded-for': '203.0.113.20' });
+    check('错 5 次的 IP 被锁定', lockedIp.status === 429, 'status=' + lockedIp.status);
+    const otherIp = await req('POST', '/api/login', { password: 'new-smoke-password-1' }, null,
+      { 'x-forwarded-for': '203.0.113.21' });
+    check('其他 IP 不受锁定影响', otherIp.status === 200, 'status=' + otherIp.status);
+    // 参观 demo 标记：vanilla/stats 未登录只回演示数据且带 _demo
+    const vAnon = await req('GET', '/api/vanilla/status', null, null, { 'x-forwarded-for': '203.0.113.12' });
+    check('未登录 vanilla/status 为 demo', vAnon.status === 200 && vAnon.json && vAnon.json._demo === true);
+    const sAnon = await req('GET', '/api/stats/online', null, null, { 'x-forwarded-for': '203.0.113.13' });
+    check('未登录 stats/online 为 demo', sAnon.status === 200 && sAnon.json && sAnon.json._demo === true);
     for (const f of ['commands.js', 'permissions.js', 'items.js']) {
       const r = await req('GET', '/data/' + f);
       check('数据文件 /data/' + f + ' 200', r.status === 200 && r.text.length > 1000, 'status=' + r.status);
